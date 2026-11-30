@@ -43,12 +43,14 @@ use App\Services\TwoFactorService;
 use App\Support\SchemaGuard;
 use Dedoc\Scramble\Attributes\Response as OpenApiResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -902,6 +904,14 @@ class AuthController extends Controller
                 $payload = app(JwtService::class)->verify($token);
                 $currentSid = $payload['sid'] ?? null;
             }
+        }
+
+        if (! $request->boolean('include_current') && ! $currentSid && ! $currentTokenId) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'CURRENT_SESSION_UNIDENTIFIED',
+                'message' => 'Cannot terminate other sessions because the current session could not be reliably identified.',
+            ], 409);
         }
 
         $revokedSessions = 0;
@@ -1920,12 +1930,12 @@ class AuthController extends Controller
             'language' => 'required|string|in:en,km',
         ]);
 
-        if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'preferred_language')) {
+        if (Schema::hasColumn('users', 'preferred_language')) {
             $user->preferred_language = $validated['language'];
             $user->save();
         }
 
-        \Illuminate\Support\Facades\App::setLocale($validated['language']);
+        App::setLocale($validated['language']);
 
         return $this->successResponse(
             message: __('messages.language_updated'),

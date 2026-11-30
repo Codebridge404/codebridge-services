@@ -82,6 +82,10 @@ class DeviceSessionService
     {
         $secure = $request->isSecure() || (bool) config('session.secure', false);
         $sameSite = (string) config('session.same_site', 'lax');
+        $originHost = parse_url((string) $request->header('Origin', ''), PHP_URL_HOST);
+        if ($secure && is_string($originHost) && $originHost !== '' && strcasecmp($originHost, $request->getHost()) !== 0) {
+            $sameSite = 'none';
+        }
         $domain = config('session.domain');
 
         return cookie(

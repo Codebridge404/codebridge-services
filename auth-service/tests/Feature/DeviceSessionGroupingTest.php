@@ -10,6 +10,7 @@ use App\Services\TwoFactorService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class DeviceSessionGroupingTest extends TestCase
@@ -418,5 +419,48 @@ class DeviceSessionGroupingTest extends TestCase
             ->assertJsonPath('data.0.location', 'Phnom Penh, KH')
             ->assertJsonPath('data.0.sessions.0.login_ip', '187.13.136.64')
             ->assertJsonPath('data.0.sessions.0.ip_address', '103.10.10.10');
+    }
+
+    public function test_logout_all_devices_fails_closed_when_current_session_unidentified_and_individual_session_revocation_works(): void
+    {
+        $user = User::factory()->create(['password' => bcrypt('Password123!')]);
+
+        // Two logins from the same browser installation ID -> grouped under 1 device with 2 sessions
+        $login1 = $this->withHeaders(['User-Agent' => $this->macUa, 'X-Device-Id' => 'multi-tab-device-1111'])
+            ->postJson('/api/v1/auth/login', ['email' => $user->email, 'password' => 'Password123!'])
+            ->assertOk();
+        $login2 = $this->withHeaders(['User-Agent' => $this->macUa, 'X-Device-Id' => 'multi-tab-device-1111'])
+            ->postJson('/api/v1/auth/login', ['email' => $user->email, 'password' => 'Password123!'])
+            ->assertOk();
+
+        $token1 = $login1->json('access_token');
+        $token2 = $login2->json('access_token');
+
+        $list = $this->withToken($token2)
+            ->withHeader('X-Device-Id', 'multi-tab-device-1111')
+            ->getJson('/api/v1/auth/sessions')
+            ->assertOk();
+
+        $this->assertCount(1, $list->json('data'));
+        $sessions = $list->json('data.0.sessions');
+        $this->assertCount(2, $sessions);
+
+        $otherSessionUuid = collect($sessions)->firstWhere('is_current', false)['id'];
+
+        // Revoke individual session -> only that session is terminated, token2 stays active
+        $this->withToken($token2)
+            ->deleteJson("/api/v1/auth/sessions/{$otherSessionUuid}")
+            ->assertOk();
+
+        $this->withToken($token1)->getJson('/api/v1/auth/sessions')->assertStatus(401);
+        $this->withToken($token2)->getJson('/api/v1/auth/sessions')->assertOk();
+
+        // Acting without an identifiable session/token -> logout-all-devices fails closed (409)
+        app('auth')->forgetGuards();
+        Sanctum::actingAs($user, ['*']);
+        $this->withoutHeader('Authorization')
+            ->postJson('/api/v1/auth/logout-all-devices')
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'CURRENT_SESSION_UNIDENTIFIED');
     }
 }
