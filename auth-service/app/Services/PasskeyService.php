@@ -58,6 +58,39 @@ class PasskeyService
     }
 
     /**
+     * Resolve the effective RP ID for the current request's verified allowed Origin.
+     */
+    public function resolveRpId(): string
+    {
+        $configuredRpId = (string) config('webauthn.rp.id', 'localhost');
+        $request = app()->bound('request') ? request() : null;
+        $origin = $request?->header('Origin');
+
+        if (is_string($origin) && $origin !== '') {
+            $allowed = array_map(
+                fn ($o) => rtrim(strtolower(trim((string) $o)), '/'),
+                config('webauthn.allowed_origins', [])
+            );
+            $normalizedOrigin = rtrim(strtolower(trim($origin)), '/');
+
+            if (in_array($normalizedOrigin, $allowed, true)) {
+                $originHost = parse_url($normalizedOrigin, PHP_URL_HOST);
+                if (is_string($originHost) && $originHost !== '') {
+                    $rpLower = strtolower($configuredRpId);
+                    $hostLower = strtolower($originHost);
+                    if ($hostLower === $rpLower || str_ends_with($hostLower, '.'.$rpLower)) {
+                        return $configuredRpId;
+                    }
+
+                    return $hostLower;
+                }
+            }
+        }
+
+        return $configuredRpId;
+    }
+
+    /**
      * Generate WebAuthn passkey registration options for an authenticated user.
      */
     public function generateRegistrationOptions(User $user, string $sessionId): array
@@ -66,7 +99,7 @@ class PasskeyService
             throw new \InvalidArgumentException('An authenticated session is required for passkey registration.');
         }
 
-        $rpId = config('webauthn.rp.id', 'localhost');
+        $rpId = $this->resolveRpId();
         $rpName = config('webauthn.rp.name', 'CodeBridges SmartPOS');
 
         $rpEntity = PublicKeyCredentialRpEntity::create(
@@ -230,8 +263,8 @@ class PasskeyService
             throw new \RuntimeException('Malformed authenticator data payload.');
         }
 
-        // WebAuthn Level 3 Step 14: Verify that rpIdHash in authData strictly matches the configured RP ID
-        $expectedRpId = config('webauthn.rp.id', 'localhost');
+        // WebAuthn Level 3 Step 14: Verify that rpIdHash in authData strictly matches the resolved RP ID
+        $expectedRpId = $this->resolveRpId();
         $expectedRpIdHash = hash('sha256', $expectedRpId, true);
         $authDataRpIdHash = substr($authDataBytes, 0, 32);
 
@@ -294,7 +327,7 @@ class PasskeyService
      */
     public function generateAuthenticationOptions(?string $email = null): array
     {
-        $rpId = config('webauthn.rp.id', 'localhost');
+        $rpId = $this->resolveRpId();
         $challenge = random_bytes(config('webauthn.challenge_length', 32));
         $encodedChallenge = rtrim(strtr(base64_encode($challenge), '+/', '-_'), '=');
 
@@ -421,8 +454,8 @@ class PasskeyService
             throw new \RuntimeException('User verification (biometric or PIN) is required.');
         }
 
-        // Verify RP ID hash strictly matches config('webauthn.rp.id')
-        $expectedRpId = config('webauthn.rp.id', 'localhost');
+        // Verify RP ID hash strictly matches resolved RP ID
+        $expectedRpId = $this->resolveRpId();
         $expectedRpIdHash = hash('sha256', $expectedRpId, true);
         $authDataRpIdHash = substr($authDataBytes, 0, 32);
 

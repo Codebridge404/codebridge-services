@@ -1164,4 +1164,34 @@ class PasskeyAuthenticationTest extends TestCase
 
         $this->assertSame(0, PasskeyCredential::where('user_id', $user->id)->active()->count());
     }
+
+    public function test_passkey_options_adapt_rp_id_to_verified_allowed_origin(): void
+    {
+        config([
+            'webauthn.rp.id' => 'staging-codebridge-api.servicefixit.me',
+            'webauthn.allowed_origins' => [
+                'https://codebridgesfront.codebridge2026.workers.dev',
+                'http://localhost:3000',
+            ],
+        ]);
+
+        $user = User::factory()->create(['email' => 'workers_origin@codebridges.io']);
+        Sanctum::actingAs($user, ['*']);
+        $grantToken = $this->passkeyService->createReauthGrant($user, 'sess_workers', 'passkey_enrollment', 600);
+
+        $this->withHeaders([
+            'X-Session-Id' => 'sess_workers',
+            'Origin' => 'https://codebridgesfront.codebridge2026.workers.dev',
+        ])->postJson('/api/v1/auth/passkeys/registration/options', [
+            'grant_token' => $grantToken,
+        ])->assertOk()
+            ->assertJsonPath('data.options.rp.id', 'codebridgesfront.codebridge2026.workers.dev');
+
+        $this->withHeaders([
+            'Origin' => 'https://codebridgesfront.codebridge2026.workers.dev',
+        ])->postJson('/api/v1/auth/passkeys/authentication/options', [
+            'email' => $user->email,
+        ])->assertOk()
+            ->assertJsonPath('data.options.rpId', 'codebridgesfront.codebridge2026.workers.dev');
+    }
 }
