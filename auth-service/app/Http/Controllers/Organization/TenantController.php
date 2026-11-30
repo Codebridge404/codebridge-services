@@ -737,8 +737,17 @@ class TenantController extends Controller
                 }
                 DB::table('user_sessions')->where('tenant_id', $id)->delete();
             }
+            if (SchemaGuard::hasTable('security_events')) {
+                DB::table('security_events')->where('tenant_id', $id)->delete();
+            }
             if (SchemaGuard::hasTable('notification_providers')) {
                 DB::table('notification_providers')->where('tenant_id', $id)->delete();
+            }
+            if (SchemaGuard::hasTable('tenant_user_outlets') && SchemaGuard::hasTable('tenant_users')) {
+                $tenantUserIds = DB::table('tenant_users')->where('tenant_id', $id)->pluck('id')->all();
+                if (! empty($tenantUserIds)) {
+                    DB::table('tenant_user_outlets')->whereIn('tenant_user_id', $tenantUserIds)->delete();
+                }
             }
             DB::table('tenant_users')->where('tenant_id', $id)->delete();
             DB::table('tenant_subscriptions')->where('tenant_id', $id)->delete();
