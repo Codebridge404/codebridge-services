@@ -382,6 +382,51 @@ class PasskeyController extends Controller
     }
 
     /**
+     * Revoke all active passkeys for the authenticated user (e.g. Passkeys Off switch).
+     * DELETE /api/v1/auth/passkeys
+     */
+    public function destroyAll(Request $request): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+        $sessionId = $this->passkeyService->resolveSessionId($request, $user);
+
+        $grantToken = (string) ($request->input('grant_token') ?? $request->header('X-Grant-Token') ?? $request->header('X-Reauth-Token') ?? '');
+
+        if (empty($grantToken) || ! $this->passkeyService->consumeReauthGrantToken($user, $sessionId, $grantToken, 'credential_management')) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'REAUTHENTICATION_REQUIRED',
+                'message' => 'Recent reauthentication grant token is required before revoking all passkeys.',
+            ], 403);
+        }
+
+        $hasPassword = ! empty($user->password)
+            && $user->password !== '!nopassword!'
+            && ! str_starts_with((string) $user->password, '!disabled!');
+
+        if (! $hasPassword) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'LAST_CREDENTIAL_CANNOT_BE_REMOVED',
+                'message' => 'Cannot revoke all passkeys without a password configured.',
+            ], 422);
+        }
+
+        $revokedCount = PasskeyCredential::where('user_id', $user->id)
+            ->active()
+            ->update(['revoked_at' => now()]);
+
+        $this->passkeyService->consumeReauthGrant($user, 'credential_management');
+
+        return response()->json([
+            'status' => 'success',
+            'revoked_count' => $revokedCount,
+            'message' => 'All passkeys revoked successfully.',
+        ]);
+    }
+
+    /**
      * Request options for step-up reauthentication.
      * POST /api/v1/auth/reauthenticate/options
      */
