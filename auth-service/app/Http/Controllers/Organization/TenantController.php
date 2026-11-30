@@ -729,6 +729,14 @@ class TenantController extends Controller
             if (SchemaGuard::hasColumn('users', 'tenant_id')) {
                 DB::table('users')->where('tenant_id', $id)->update(['tenant_id' => null]);
             }
+            if (SchemaGuard::hasTable('user_sessions')) {
+                $sessionIds = DB::table('user_sessions')->where('tenant_id', $id)->pluck('id')->all();
+                if (! empty($sessionIds) && SchemaGuard::hasTable('refresh_tokens')) {
+                    DB::table('refresh_tokens')->whereIn('session_id', $sessionIds)->update(['parent_token_id' => null]);
+                    DB::table('refresh_tokens')->whereIn('session_id', $sessionIds)->delete();
+                }
+                DB::table('user_sessions')->where('tenant_id', $id)->delete();
+            }
             if (SchemaGuard::hasTable('notification_providers')) {
                 DB::table('notification_providers')->where('tenant_id', $id)->delete();
             }

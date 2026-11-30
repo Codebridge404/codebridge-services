@@ -141,7 +141,40 @@ class SuperAdminTest extends TestCase
             ->assertOk()
             ->assertJsonPath('status', 'suspended');
 
-        // Ensure restrictOnDelete child (notification_providers) does not block deletion
+        // Ensure restrictOnDelete children (notification_providers, user_sessions, refresh_tokens) do not block deletion
+        $member = User::factory()->create(['tenant_id' => $tenant->id]);
+        $clientId = DB::table('api_clients')->insertGetId([
+            'uuid' => (string) Str::uuid(),
+            'name' => 'Test Client',
+            'client_key' => hash('sha256', 'test-client-key'),
+            'client_type' => 'first_party',
+            'is_active' => true,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $sessionId = DB::table('user_sessions')->insertGetId([
+            'uuid' => (string) Str::uuid(),
+            'user_id' => $member->id,
+            'tenant_id' => $tenant->id,
+            'api_client_id' => $clientId,
+            'permissions' => '[]',
+            'expires_at' => now()->addDay(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $rootTokenId = DB::table('refresh_tokens')->insertGetId([
+            'session_id' => $sessionId,
+            'token_id' => Str::random(32),
+            'token_hash' => hash('sha256', 'root-token'),
+            'expires_at' => now()->addDay(),
+        ]);
+        DB::table('refresh_tokens')->insert([
+            'session_id' => $sessionId,
+            'parent_token_id' => $rootTokenId,
+            'token_id' => Str::random(32),
+            'token_hash' => hash('sha256', 'child-token'),
+            'expires_at' => now()->addDay(),
+        ]);
         DB::table('notification_providers')->insert([
             'uuid' => (string) Str::uuid(),
             'tenant_id' => $tenant->id,
