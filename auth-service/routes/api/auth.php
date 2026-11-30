@@ -95,5 +95,6 @@ Route::middleware(['auth:sanctum', 'pos_scope'])->group(function () {
     Route::post('/auth/passkeys/registration/verify', [PasskeyController::class, 'registrationVerify']);
     Route::get('/auth/passkeys', [PasskeyController::class, 'index']);
     Route::patch('/auth/passkeys/{credential}', [PasskeyController::class, 'update']);
+    Route::delete('/auth/passkeys', [PasskeyController::class, 'destroyAll']);
     Route::delete('/auth/passkeys/{credential}', [PasskeyController::class, 'destroy']);
 });

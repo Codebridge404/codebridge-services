@@ -1114,4 +1114,54 @@ class PasskeyAuthenticationTest extends TestCase
         $res->assertStatus(422)
             ->assertJsonPath('code', 'INVALID_PAYLOAD');
     }
+
+    public function test_revoke_all_passkeys_requires_reauth_and_password_and_revokes_active_credentials(): void
+    {
+        $password = 'RevokeAllPasskeys2026!';
+        $user = User::factory()->create([
+            'email' => 'revoke_all@codebridges.io',
+            'password' => Hash::make($password),
+        ]);
+
+        PasskeyCredential::create([
+            'user_id' => $user->id,
+            'credential_id' => 'cred-all-1',
+            'user_handle' => 'handle-1',
+            'name' => 'Mac Touch ID',
+            'public_key' => 'pk-1',
+            'sign_count' => 1,
+        ]);
+        PasskeyCredential::create([
+            'user_id' => $user->id,
+            'credential_id' => 'cred-all-2',
+            'user_handle' => 'handle-2',
+            'name' => 'iPhone Face ID',
+            'public_key' => 'pk-2',
+            'sign_count' => 1,
+        ]);
+
+        Sanctum::actingAs($user, ['*']);
+
+        // Missing grant_token -> 403 REAUTHENTICATION_REQUIRED
+        $this->withHeader('X-Session-Id', 'sess_revoke_all')
+            ->deleteJson('/api/v1/auth/passkeys')
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'REAUTHENTICATION_REQUIRED');
+
+        // Reauthenticate with password and revoke all
+        $reauth = $this->withHeader('X-Session-Id', 'sess_revoke_all')
+            ->postJson('/api/v1/auth/reauthenticate/verify', [
+                'purpose' => 'credential_management',
+                'password' => $password,
+            ])->assertOk();
+
+        $this->withHeader('X-Session-Id', 'sess_revoke_all')
+            ->deleteJson('/api/v1/auth/passkeys', [
+                'grant_token' => $reauth->json('data.grant_token'),
+            ])
+            ->assertOk()
+            ->assertJsonPath('revoked_count', 2);
+
+        $this->assertSame(0, PasskeyCredential::where('user_id', $user->id)->active()->count());
+    }
 }
