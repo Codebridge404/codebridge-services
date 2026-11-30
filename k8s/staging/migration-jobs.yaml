@@ -34,10 +34,10 @@ spec:
           image: 127.0.0.1:5000/codebridge-auth-service:staging
           imagePullPolicy: IfNotPresent
           command:
-            - php
-            - artisan
-            - migrate
-            - --force
+            - /bin/sh
+            - -c
+            - |
+              php artisan migrate --force && php artisan db:seed --class=PlatformModuleSeeder --force && php artisan cache:clear
           envFrom:
             - configMapRef:
                 name: auth-config

@@ -729,6 +729,9 @@ class TenantController extends Controller
             if (SchemaGuard::hasColumn('users', 'tenant_id')) {
                 DB::table('users')->where('tenant_id', $id)->update(['tenant_id' => null]);
             }
+            if (SchemaGuard::hasTable('notification_providers')) {
+                DB::table('notification_providers')->where('tenant_id', $id)->delete();
+            }
             DB::table('tenant_users')->where('tenant_id', $id)->delete();
             DB::table('tenant_subscriptions')->where('tenant_id', $id)->delete();
             DB::table('tenants')->where('id', $id)->delete();

@@ -6,6 +6,7 @@ use App\Models\Auth\User;
 use App\Models\Organization\Tenant;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
@@ -139,6 +140,21 @@ class SuperAdminTest extends TestCase
         $this->postJson("/api/v1/super-admin/tenants/{$tenant->uuid}/suspend")
             ->assertOk()
             ->assertJsonPath('status', 'suspended');
+
+        // Ensure restrictOnDelete child (notification_providers) does not block deletion
+        DB::table('notification_providers')->insert([
+            'uuid' => (string) Str::uuid(),
+            'tenant_id' => $tenant->id,
+            'channel' => 'telegram',
+            'provider' => 'telegram',
+            'environment' => 'sandbox',
+            'name' => 'Tenant Telegram',
+            'credentials' => 'encrypted-placeholder',
+            'settings' => '{}',
+            'is_enabled' => false,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
 
         // Delete by UUID
         $this->deleteJson("/api/v1/super-admin/tenants/{$tenant->uuid}")
