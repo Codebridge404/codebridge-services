@@ -16,10 +16,15 @@ use Illuminate\Support\Str;
  * [BD-0014] Sales Velocity, Profit Margins & Managerial Analytics Streamer.
  *
  * @ticket BD-0014
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Http/Controllers/Api/V1/ReportController.php
+ *
  * @related-service App\Services\ExchangeRateService
+ *
  * @entry-point GET /api/v1/reports/sales, GET /api/v1/reports/dashboard
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -35,10 +40,13 @@ class ReportController extends Controller
         protected ExchangeRateService $exchangeRateService
     ) {}
 
-    private function assertOutletBelongsToTenant($outletId, string $tenantId, bool $isSuperAdminAll): void
+    private function assertOutletBelongsToTenant($outletId, ?string $tenantId, bool $isSuperAdminAll): void
     {
         if (empty($outletId) || $outletId === 'all' || $isSuperAdminAll) {
             return;
+        }
+        if (empty($tenantId)) {
+            abort(403, 'Unauthorized: Tenant context required.');
         }
         $outlet = DB::table('outlets')->where('id', $outletId)->first();
         if ($outlet && $outlet->tenant_id !== null && (string) $outlet->tenant_id !== (string) $tenantId) {
@@ -64,10 +72,10 @@ class ReportController extends Controller
             ->whereDate('created_at', '<=', $endDate)
             ->where('status', '!=', 'cancelled');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $salesQuery->where('tenant_id', $tenantId);
         }
-        if (!empty($outletId) && $outletId !== 'all') {
+        if (! empty($outletId) && $outletId !== 'all') {
             $salesQuery->where('outlet_id', $outletId);
         }
 
@@ -85,10 +93,10 @@ class ReportController extends Controller
             ->whereDate('s.created_at', '<=', $endDate)
             ->where('s.status', '!=', 'cancelled');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $tenderQuery->where('s.tenant_id', $tenantId);
         }
-        if (!empty($outletId) && $outletId !== 'all') {
+        if (! empty($outletId) && $outletId !== 'all') {
             $tenderQuery->where('s.outlet_id', $outletId);
         }
 
@@ -100,7 +108,7 @@ class ReportController extends Controller
         $refundsQuery = DB::table('refunds')
             ->whereDate('created_at', '>=', $startDate)
             ->whereDate('created_at', '<=', $endDate);
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $refundsQuery->where('tenant_id', $tenantId);
         }
         $refundsTotal = (float) $refundsQuery->sum('amount');
@@ -129,10 +137,10 @@ class ReportController extends Controller
             ->whereDate('s.created_at', '<=', $endDate)
             ->where('s.status', '!=', 'cancelled');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $cashierQuery->where('s.tenant_id', $tenantId);
         }
-        if (!empty($outletId) && $outletId !== 'all') {
+        if (! empty($outletId) && $outletId !== 'all') {
             $cashierQuery->where('s.outlet_id', $outletId);
         }
 
@@ -158,10 +166,10 @@ class ReportController extends Controller
             ->whereDate('s.created_at', '<=', $endDate)
             ->where('s.status', '!=', 'cancelled');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $catQuery->where('s.tenant_id', $tenantId);
         }
-        if (!empty($outletId) && $outletId !== 'all') {
+        if (! empty($outletId) && $outletId !== 'all') {
             $catQuery->where('s.outlet_id', $outletId);
         }
 
@@ -178,7 +186,8 @@ class ReportController extends Controller
 
         $totalCatRevenue = $categoryPerformance->sum('revenue') ?: 1;
         $categoryPerformance = $categoryPerformance->map(function ($cat) use ($totalCatRevenue) {
-            $cat->share = round(((float)$cat->revenue / $totalCatRevenue) * 100, 1);
+            $cat->share = round(((float) $cat->revenue / $totalCatRevenue) * 100, 1);
+
             return $cat;
         });
 
@@ -219,7 +228,7 @@ class ReportController extends Controller
             ->leftJoin('outlets as o', 's.outlet_id', '=', 'o.id')
             ->select('s.*', 'u.name as cashier_name', 'o.name as outlet_name');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $query->where('s.tenant_id', $tenantId);
         }
 
@@ -269,7 +278,7 @@ class ReportController extends Controller
             ->whereDate('created_at', '<=', $endDate)
             ->where('status', '!=', 'cancelled');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $salesQuery->where('tenant_id', $tenantId);
         }
 
@@ -292,7 +301,7 @@ class ReportController extends Controller
                 'vat_rate' => '10%',
                 'grand_total_khr' => $khrEquivalent,
                 'vat_collected_khr' => $vatKhrEquivalent,
-                'exchange_rate' => '1 USD = ' . number_format($activeRate) . ' KHR',
+                'exchange_rate' => '1 USD = '.number_format($activeRate).' KHR',
             ],
         ]);
     }
@@ -306,7 +315,7 @@ class ReportController extends Controller
         $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
 
         $type = $request->query('type', 'sales');
-        $filename = "pos_report_" . preg_replace('/[^a-zA-Z0-9_-]/', '', (string) $type) . '_' . date('Ymd_His') . ".csv";
+        $filename = 'pos_report_'.preg_replace('/[^a-zA-Z0-9_-]/', '', (string) $type).'_'.date('Ymd_His').'.csv';
 
         $headers = [
             'Content-Type' => 'text/csv',
@@ -319,7 +328,7 @@ class ReportController extends Controller
             if ($type === 'sales') {
                 fputcsv($file, ['Sale ID', 'Receipt Number', 'Grand Total ($)', 'Tax ($)', 'Status', 'Date']);
                 DB::table('sales')
-                    ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
+                    ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
                     ->orderBy('created_at', 'desc')
                     ->limit(500)
                     ->get()
@@ -329,7 +338,7 @@ class ReportController extends Controller
             } elseif ($type === 'shifts') {
                 fputcsv($file, ['Shift ID', 'Cashier ID', 'Opening Float ($)', 'Expected Cash ($)', 'Actual Cash ($)', 'Variance ($)', 'Status']);
                 DB::table('shifts')
-                    ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
+                    ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
                     ->orderBy('created_at', 'desc')
                     ->limit(500)
                     ->get()
@@ -339,7 +348,7 @@ class ReportController extends Controller
             } else {
                 $rate = $this->exchangeRateService->getActiveRate('USD', 'KHR', $isSuperAdminAll ? null : $tenantId) ?: 4100;
                 $summary = DB::table('sales')
-                    ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
+                    ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
                     ->where('status', '!=', 'cancelled')
                     ->selectRaw('COALESCE(SUM(subtotal), 0) as taxable, COALESCE(SUM(tax_total), 0) as vat, COALESCE(SUM(grand_total), 0) as grand')
                     ->first();
@@ -377,16 +386,16 @@ class ReportController extends Controller
             ->whereDate('s.created_at', '<=', $endDate)
             ->where('s.status', '!=', 'cancelled');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $query->where('s.tenant_id', $tenantId);
         }
 
-        if (!empty($outletId) && $outletId !== 'all') {
+        if (! empty($outletId) && $outletId !== 'all') {
             $query->where('s.outlet_id', $outletId);
         }
 
         $rate = $this->exchangeRateService->getActiveRate('USD', 'KHR', $isSuperAdminAll ? null : $tenantId);
-        if (!$rate || $rate <= 0) {
+        if (! $rate || $rate <= 0) {
             $rate = 4100;
         }
 
@@ -424,7 +433,7 @@ class ReportController extends Controller
             $callback = function () use ($sales, $rate, $startDate, $endDate, $grossSalesUsd, $taxableSalesUsd, $vatCollectedUsd, $grossSalesKhr, $taxableSalesKhr, $vatCollectedKhr) {
                 $file = fopen('php://output', 'w');
                 // UTF-8 BOM for Excel compatibility
-                fputs($file, "\xEF\xBB\xBF");
+                fwrite($file, "\xEF\xBB\xBF");
 
                 // Cambodia GDT Header
                 fputcsv($file, ['KINGDOM OF CAMBODIA - GENERAL DEPARTMENT OF TAXATION (GDT)']);
@@ -506,7 +515,7 @@ class ReportController extends Controller
                     'primary' => 'USD',
                     'secondary' => 'KHR',
                     'active_rate' => $rate,
-                    'rate_display' => "1 USD = " . number_format($rate) . " KHR",
+                    'rate_display' => '1 USD = '.number_format($rate).' KHR',
                 ],
                 'summary' => [
                     'invoice_count' => $sales->count(),
@@ -524,6 +533,7 @@ class ReportController extends Controller
                     $taxable = (float) $s->subtotal;
                     $vat = (float) $s->tax_total;
                     $total = (float) $s->grand_total;
+
                     return [
                         'sale_id' => $s->id,
                         'receipt_number' => $s->receipt_number,
@@ -561,7 +571,7 @@ class ReportController extends Controller
         $userId = $user ? (string) $user->id : null;
         $ownerTenantId = $tenantId === 'all' ? null : $tenantId;
 
-        $exportId = 'EXP-' . strtoupper(Str::random(12));
+        $exportId = 'EXP-'.strtoupper(Str::random(12));
 
         Cache::put("export_status_{$exportId}", [
             'status' => 'queued',
@@ -602,12 +612,12 @@ class ReportController extends Controller
     {
         $this->getTenantId($request, true);
 
-        if (!preg_match('/^EXP-[A-Z0-9]{12}$/', (string) $id)) {
+        if (! preg_match('/^EXP-[A-Z0-9]{12}$/', (string) $id)) {
             return response()->json(['status' => 'error', 'message' => 'Export job not found or expired.'], 404);
         }
 
         $status = Cache::get("export_status_{$id}");
-        if (!$status) {
+        if (! $status) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Export job not found or expired.',
@@ -630,12 +640,12 @@ class ReportController extends Controller
     {
         $this->getTenantId($request, true);
 
-        if (!preg_match('/^EXP-[A-Z0-9]{12}$/', (string) $id)) {
+        if (! preg_match('/^EXP-[A-Z0-9]{12}$/', (string) $id)) {
             return response()->json(['status' => 'error', 'message' => 'Export file not ready or does not exist.'], 404);
         }
 
         $status = Cache::get("export_status_{$id}");
-        if (!$status) {
+        if (! $status) {
             return response()->json(['status' => 'error', 'message' => 'Export file not ready or does not exist.'], 404);
         }
 
@@ -644,7 +654,7 @@ class ReportController extends Controller
         $filename = "gdt_vat_audit_export_{$id}.csv";
         $filePath = storage_path("app/exports/{$filename}");
 
-        if (!file_exists($filePath)) {
+        if (! file_exists($filePath)) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Export file not ready or does not exist.',

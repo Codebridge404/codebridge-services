@@ -14,6 +14,7 @@ use App\Http\Middleware\ProtectAttackMiddleware;
 use App\Http\Middleware\RateLimitAuthMiddleware;
 use App\Http\Middleware\RestrictPosSession;
 use App\Http\Middleware\SetLocale;
+use App\Http\Middleware\SubscriptionQuotaMiddleware;
 use App\Http\Middleware\SwitchSuperAdminTenantContext;
 use App\Http\Middleware\TenantQuotaMiddleware;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -67,6 +68,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'pos_scope' => RestrictPosSession::class,
             'meeting_access' => AuthorizeMeetingAccess::class,
             'quota' => TenantQuotaMiddleware::class,
+            'subscription_quota' => SubscriptionQuotaMiddleware::class,
             'api_key' => ApiKeyMiddleware::class,
             'api_client' => ApiClientMiddleware::class,
             'auth_throttle' => RateLimitAuthMiddleware::class,

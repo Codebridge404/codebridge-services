@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Tenant;
 
+use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Foundation\Http\FormRequest;
 
 class UpdateTenantRequest extends FormRequest
@@ -17,13 +18,13 @@ class UpdateTenantRequest extends FormRequest
     /**
      * Get the validation rules that apply to the request.
      *
-     * @return array<string, \Illuminate\Contracts\Validation\ValidationRule|array<mixed>|string>
+     * @return array<string, ValidationRule|array<mixed>|string>
      */
     public function rules(): array
     {
         return [
             'name' => ['sometimes', 'required', 'string', 'max:255'],
-            'client_tier' => ['sometimes', 'required', 'in:free_personal,business_runner,enterprise_org'],
+            'client_tier' => ['sometimes', 'required', 'string', 'max:60', 'exists:client_tiers,code'],
             'status' => ['sometimes', 'required', 'in:active,trial,suspended,expired'],
             'email' => ['nullable', 'email', 'max:255'],
             'phone' => ['nullable', 'string', 'max:50'],

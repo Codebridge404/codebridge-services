@@ -1,5 +1,7 @@
 <?php
 
+use App\Http\Controllers\Organization\ClientTierController;
+use App\Http\Controllers\Organization\SubscriptionPlanController;
 use App\Http\Controllers\Organization\TenantController;
 use App\Http\Controllers\Security\IpRuleController;
 use App\Http\Controllers\System\MaintenanceController;
@@ -16,7 +18,14 @@ use Illuminate\Support\Facades\Route;
 */
 Route::middleware('role:super_admin')->prefix('super-admin')->group(function () {
     Route::get('/tenants', [TenantController::class, 'index']);
-    Route::get('/subscription-plans', [TenantController::class, 'subscriptionPlans']);
+    Route::get('/subscription-plans', [SubscriptionPlanController::class, 'index']);
+    Route::post('/subscription-plans', [SubscriptionPlanController::class, 'store']);
+    Route::match(['put', 'patch'], '/subscription-plans/{id}', [SubscriptionPlanController::class, 'update']);
+    Route::delete('/subscription-plans/{id}', [SubscriptionPlanController::class, 'destroy']);
+    Route::get('/client-tiers', [ClientTierController::class, 'index']);
+    Route::post('/client-tiers', [ClientTierController::class, 'store']);
+    Route::match(['put', 'patch'], '/client-tiers/{id}', [ClientTierController::class, 'update']);
+    Route::delete('/client-tiers/{id}', [ClientTierController::class, 'destroy']);
     Route::post('/tenants', [TenantController::class, 'register']);
     Route::get('/tenants/{id}', [TenantController::class, 'show']);
     Route::match(['put', 'patch'], '/tenants/{id}', [TenantController::class, 'update']);

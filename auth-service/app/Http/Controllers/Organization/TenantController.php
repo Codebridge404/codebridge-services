@@ -775,12 +775,14 @@ class TenantController extends Controller
 
         $tenant = DB::table('tenants')->where('id', $id)->first();
 
+        $matchedPlan = DB::table('subscription_plans')->where('name', $request->plan_name)->first();
+
         DB::table('tenant_subscriptions')->insert([
             'tenant_id' => $id,
             'plan_name' => $request->plan_name,
             'billing_cycle' => $request->billing_cycle,
             'price' => $request->price,
-            'currency' => 'USD',
+            'currency' => strtoupper((string) ($request->input('currency') ?? $matchedPlan?->currency ?? 'USD')),
             'status' => 'active',
             'starts_at' => now(),
             'expires_at' => $request->expires_at ?? now()->addMonth(),
@@ -790,12 +792,14 @@ class TenantController extends Controller
         ]);
 
         $updateData = ['status' => 'active', 'updated_at' => now()];
+
         if ($request->filled('client_tier')) {
-            $limits = match ($request->client_tier) {
-                'enterprise_org' => ['max_outlets' => 50, 'max_registers' => 200, 'max_users' => 500],
-                'business_runner' => ['max_outlets' => 5,  'max_registers' => 15,  'max_users' => 50],
-                default => ['max_outlets' => 1,  'max_registers' => 2,   'max_users' => 5],
-            };
+            $tierRecord = DB::table('client_tiers')->where('code', $request->client_tier)->first();
+            $limits = [
+                'max_outlets' => (int) ($request->input('max_outlets') ?? $matchedPlan?->max_outlets ?? $tierRecord?->default_max_outlets ?? 1),
+                'max_registers' => (int) ($request->input('max_registers') ?? $matchedPlan?->max_registers ?? $tierRecord?->default_max_registers ?? 2),
+                'max_users' => (int) ($request->input('max_users') ?? $matchedPlan?->max_users ?? $tierRecord?->default_max_users ?? 5),
+            ];
             $updateData = array_merge($updateData, $limits, ['client_tier' => $request->client_tier]);
         }
 

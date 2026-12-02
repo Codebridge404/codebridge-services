@@ -1,0 +1,387 @@
+<?php
+
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-01
+ * Task: Super Admin Subscription Plans & Tiers CRUD Controller
+ */
+
+namespace App\Http\Controllers\Organization;
+
+use App\Http\Controllers\Controller;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+class SubscriptionPlanController extends Controller
+{
+    /**
+     * List all subscription plans with live tenant adoption & MRR/ARR stats.
+     * GET /api/v1/super-admin/subscription-plans
+     */
+    public function index()
+    {
+        $rows = DB::table('subscription_plans')->orderBy('price', 'asc')->get();
+
+        // Count each tenant once: prefer latest active tenant_subscriptions.plan_name, else first active plan matching client_tier
+        $tenants = DB::table('tenants')->select('id', 'client_tier')->get();
+        $latestSubsByTenant = DB::table('tenant_subscriptions')
+            ->where('status', 'active')
+            ->orderByDesc('created_at')
+            ->get()
+            ->unique('tenant_id')
+            ->keyBy('tenant_id');
+
+        $planCountMap = [];
+        $planByName = [];
+        $firstPlanByTier = [];
+
+        foreach ($rows as $row) {
+            $features = json_decode((string) $row->features_json, true) ?: [];
+            $tierCode = (string) ($features['tier_code'] ?? $row->slug);
+            $planByName[strtolower((string) $row->name)] = (int) $row->id;
+            if ($row->is_active && ! isset($firstPlanByTier[$tierCode])) {
+                $firstPlanByTier[$tierCode] = (int) $row->id;
+            }
+            $planCountMap[(int) $row->id] = 0;
+        }
+
+        foreach ($tenants as $tenant) {
+            $sub = $latestSubsByTenant->get($tenant->id);
+            $matchedPlanId = null;
+            if ($sub && ! empty($sub->plan_name)) {
+                $matchedPlanId = $planByName[strtolower((string) $sub->plan_name)] ?? null;
+            }
+            if (! $matchedPlanId && ! empty($tenant->client_tier)) {
+                $matchedPlanId = $firstPlanByTier[$tenant->client_tier] ?? null;
+            }
+            if ($matchedPlanId !== null && isset($planCountMap[$matchedPlanId])) {
+                $planCountMap[$matchedPlanId]++;
+            }
+        }
+
+        $totalSubscribers = 0;
+        $estimatedMrr = 0.0;
+
+        $plans = $rows->map(function ($row) use ($planCountMap, &$totalSubscribers, &$estimatedMrr) {
+            $features = json_decode((string) $row->features_json, true) ?: [];
+            $tierCode = (string) ($features['tier_code'] ?? $row->slug);
+            $activeTenants = (int) ($planCountMap[(int) $row->id] ?? 0);
+            $priceMonthly = (float) $row->price;
+            $priceAnnual = (float) ($features['price_annual'] ?? ($priceMonthly * 10));
+
+            if ($row->is_active) {
+                $totalSubscribers += $activeTenants;
+                $estimatedMrr += ($activeTenants * $priceMonthly);
+            }
+
+            return [
+                'id' => (int) $row->id,
+                'uuid' => (string) $row->uuid,
+                'slug' => (string) $row->slug,
+                'tier_code' => $tierCode,
+                'name' => (string) $row->name,
+                'priceMonthly' => $priceMonthly,
+                'priceAnnual' => $priceAnnual,
+                'currency' => (string) $row->currency,
+                'popular' => (bool) ($features['popular'] ?? false),
+                'is_active' => (bool) $row->is_active,
+                'maxOutlets' => (int) $row->max_outlets,
+                'maxRegisters' => (int) $row->max_registers,
+                'maxStaff' => (int) $row->max_users,
+                'modulesIncluded' => array_values($features['modules_included'] ?? []),
+                'activeTenantsCount' => $activeTenants,
+            ];
+        })->values();
+
+        return response()->json([
+            'success' => true,
+            'data' => $plans,
+            'currencies' => $this->availableCurrencies(),
+            'summary' => [
+                'total_plans' => $plans->count(),
+                'active_plans' => $plans->where('is_active', true)->count(),
+                'total_subscribers' => $totalSubscribers,
+                'estimated_mrr' => round($estimatedMrr, 2),
+                'estimated_arr' => round($estimatedMrr * 12, 2),
+            ],
+        ]);
+    }
+
+    protected function availableCurrencies(): array
+    {
+        try {
+            $codes = DB::table('currency_exchange_rates')
+                ->distinct()
+                ->pluck('target_currency')
+                ->map(fn ($c) => strtoupper((string) $c))
+                ->filter()
+                ->values()
+                ->all();
+            if (! empty($codes)) {
+                return array_values(array_unique(array_merge(['USD'], $codes)));
+            }
+        } catch (\Throwable) {
+            // Table may not exist in isolated test runs
+        }
+
+        return ['USD', 'KHR', 'EUR', 'SGD'];
+    }
+
+    /**
+     * List active subscription plans for authenticated Organization users.
+     * GET /api/v1/subscription-plans
+     */
+    public function publicPlans()
+    {
+        $rows = DB::table('subscription_plans')
+            ->where('is_active', true)
+            ->orderBy('price', 'asc')
+            ->get();
+
+        $plans = $rows->map(function ($row) {
+            $features = json_decode((string) $row->features_json, true) ?: [];
+
+            return [
+                'id' => (int) $row->id,
+                'uuid' => (string) $row->uuid,
+                'slug' => (string) $row->slug,
+                'tier_code' => (string) ($features['tier_code'] ?? $row->slug),
+                'name' => (string) $row->name,
+                'priceMonthly' => (float) $row->price,
+                'priceAnnual' => (float) ($features['price_annual'] ?? ((float) $row->price * 10)),
+                'currency' => (string) $row->currency,
+                'popular' => (bool) ($features['popular'] ?? false),
+                'is_active' => true,
+                'maxOutlets' => (int) $row->max_outlets,
+                'maxRegisters' => (int) $row->max_registers,
+                'maxStaff' => (int) $row->max_users,
+                'modulesIncluded' => array_values($features['modules_included'] ?? []),
+                'activeTenantsCount' => 0,
+            ];
+        })->values();
+
+        return response()->json([
+            'success' => true,
+            'data' => $plans,
+        ]);
+    }
+
+    /**
+     * Create a new subscription plan.
+     * POST /api/v1/super-admin/subscription-plans
+     */
+    public function store(Request $request)
+    {
+        $validated = $request->validate([
+            'name' => ['required', 'string', 'max:150'],
+            'slug' => ['nullable', 'string', 'max:100'],
+            'tier_code' => ['required', 'string', 'max:60'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'priceMonthly' => ['required', 'numeric', 'min:0'],
+            'priceAnnual' => ['nullable', 'numeric', 'min:0'],
+            'maxOutlets' => ['required', 'integer', 'min:1'],
+            'maxRegisters' => ['required', 'integer', 'min:1'],
+            'maxStaff' => ['required', 'integer', 'min:1'],
+            'modulesIncluded' => ['nullable', 'array'],
+            'popular' => ['nullable', 'boolean'],
+            'is_active' => ['nullable', 'boolean'],
+        ]);
+
+        $baseSlug = Str::slug($validated['slug'] ?? $validated['name']);
+        $slug = DB::table('subscription_plans')->where('slug', $baseSlug)->exists()
+            ? $baseSlug.'-'.Str::lower(Str::random(4))
+            : $baseSlug;
+
+        $priceMonthly = (float) $validated['priceMonthly'];
+        $priceAnnual = (float) ($validated['priceAnnual'] ?? ($priceMonthly * 10));
+
+        $id = DB::table('subscription_plans')->insertGetId([
+            'uuid' => (string) Str::uuid(),
+            'name' => $validated['name'],
+            'slug' => $slug,
+            'price' => $priceMonthly,
+            'currency' => strtoupper($validated['currency'] ?? 'USD'),
+            'billing_cycle' => 'monthly',
+            'features_json' => json_encode([
+                'tier_code' => $validated['tier_code'],
+                'price_annual' => $priceAnnual,
+                'popular' => (bool) ($validated['popular'] ?? false),
+                'modules_included' => $validated['modulesIncluded'] ?? [],
+            ]),
+            'max_outlets' => $validated['maxOutlets'],
+            'max_registers' => $validated['maxRegisters'],
+            'max_users' => $validated['maxStaff'],
+            'is_active' => (bool) ($validated['is_active'] ?? true),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Subscription plan created successfully.',
+            'data' => ['id' => $id, 'slug' => $slug],
+        ], 201);
+    }
+
+    /**
+     * Update an existing subscription plan by numeric ID or UUID.
+     * PUT /api/v1/super-admin/subscription-plans/{id}
+     */
+    public function update(Request $request, string $id)
+    {
+        $plan = $this->findPlan($id);
+        if (! $plan) {
+            return response()->json(['success' => false, 'message' => 'Subscription plan not found.'], 404);
+        }
+
+        $validated = $request->validate([
+            'name' => ['sometimes', 'required', 'string', 'max:150'],
+            'tier_code' => ['sometimes', 'required', 'string', 'max:60'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'priceMonthly' => ['sometimes', 'required', 'numeric', 'min:0'],
+            'priceAnnual' => ['nullable', 'numeric', 'min:0'],
+            'maxOutlets' => ['sometimes', 'required', 'integer', 'min:1'],
+            'maxRegisters' => ['sometimes', 'required', 'integer', 'min:1'],
+            'maxStaff' => ['sometimes', 'required', 'integer', 'min:1'],
+            'modulesIncluded' => ['nullable', 'array'],
+            'popular' => ['nullable', 'boolean'],
+            'is_active' => ['nullable', 'boolean'],
+        ]);
+
+        $features = json_decode((string) $plan->features_json, true) ?: [];
+        if (array_key_exists('tier_code', $validated)) {
+            $features['tier_code'] = $validated['tier_code'];
+        }
+        if (array_key_exists('priceAnnual', $validated)) {
+            $features['price_annual'] = (float) $validated['priceAnnual'];
+        }
+        if (array_key_exists('popular', $validated)) {
+            $features['popular'] = (bool) $validated['popular'];
+        }
+        if (array_key_exists('modulesIncluded', $validated)) {
+            $features['modules_included'] = $validated['modulesIncluded'] ?? [];
+        }
+
+        DB::table('subscription_plans')->where('id', $plan->id)->update([
+            'name' => $validated['name'] ?? $plan->name,
+            'currency' => isset($validated['currency']) ? strtoupper($validated['currency']) : $plan->currency,
+            'price' => $validated['priceMonthly'] ?? $plan->price,
+            'max_outlets' => $validated['maxOutlets'] ?? $plan->max_outlets,
+            'max_registers' => $validated['maxRegisters'] ?? $plan->max_registers,
+            'max_users' => $validated['maxStaff'] ?? $plan->max_users,
+            'is_active' => array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : $plan->is_active,
+            'features_json' => json_encode($features),
+            'updated_at' => now(),
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Subscription plan updated successfully.',
+        ]);
+    }
+
+    /**
+     * Delete a subscription plan by numeric ID or UUID.
+     * DELETE /api/v1/super-admin/subscription-plans/{id}
+     */
+    public function destroy(string $id)
+    {
+        $plan = $this->findPlan($id);
+        if (! $plan) {
+            return response()->json(['success' => false, 'message' => 'Subscription plan not found.'], 404);
+        }
+
+        DB::table('subscription_plans')->where('id', $plan->id)->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Subscription plan deleted successfully.',
+        ]);
+    }
+
+    protected function findPlan(string $identifier): ?object
+    {
+        return DB::table('subscription_plans')
+            ->where(fn ($q) => ctype_digit($identifier) ? $q->where('id', (int) $identifier) : $q->where('uuid', $identifier))
+            ->first();
+    }
+
+    protected function ensureBaselinePlansSeeded(): void
+    {
+        if (DB::table('subscription_plans')->count() > 0) {
+            return;
+        }
+
+        $now = now();
+        $defaults = [
+            [
+                'name' => 'A-La-Carte Single Module',
+                'slug' => 'modular',
+                'price' => 19,
+                'max_outlets' => 1,
+                'max_registers' => 2,
+                'max_users' => 10,
+                'features_json' => json_encode([
+                    'tier_code' => 'modular_single',
+                    'price_annual' => 190,
+                    'popular' => false,
+                    'modules_included' => ['Select Any 1 Independent Module (POS, Inventory, HRM, CRM, or Finance)'],
+                ]),
+            ],
+            [
+                'name' => 'Starter Business',
+                'slug' => 'starter',
+                'price' => 29,
+                'max_outlets' => 1,
+                'max_registers' => 2,
+                'max_users' => 5,
+                'features_json' => json_encode([
+                    'tier_code' => 'free_personal',
+                    'price_annual' => 290,
+                    'popular' => false,
+                    'modules_included' => ['POS System', 'Basic Inventory'],
+                ]),
+            ],
+            [
+                'name' => 'Growth & Multi-Outlet',
+                'slug' => 'growth',
+                'price' => 79,
+                'max_outlets' => 5,
+                'max_registers' => 15,
+                'max_users' => 25,
+                'features_json' => json_encode([
+                    'tier_code' => 'business_runner',
+                    'price_annual' => 790,
+                    'popular' => true,
+                    'modules_included' => ['POS System', 'Advanced Inventory', 'Staff & HRM', 'Kitchen KDS', 'Customer CFD'],
+                ]),
+            ],
+            [
+                'name' => 'Enterprise Scale',
+                'slug' => 'enterprise',
+                'price' => 199,
+                'max_outlets' => 50,
+                'max_registers' => 200,
+                'max_users' => 100,
+                'features_json' => json_encode([
+                    'tier_code' => 'enterprise_org',
+                    'price_annual' => 1990,
+                    'popular' => false,
+                    'modules_included' => ['POS System', 'All 8 Ecosystem Services', 'Custom Domain', 'Dedicated Database', '24/7 SLA Support'],
+                ]),
+            ],
+        ];
+
+        foreach ($defaults as $d) {
+            DB::table('subscription_plans')->insert(array_merge($d, [
+                'uuid' => (string) Str::uuid(),
+                'currency' => 'USD',
+                'billing_cycle' => 'monthly',
+                'is_active' => true,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]));
+        }
+    }
+}

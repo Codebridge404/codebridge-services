@@ -1,0 +1,46 @@
+<?php
+
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-01
+ * Task: Subscription Phase 1 - Store Subscription FormRequest
+ */
+
+namespace App\Http\Requests\Subscription;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class StoreSubscriptionRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function rules(): array
+    {
+        return [
+            'name' => ['required', 'string', 'max:160'],
+            'vendor_domain' => ['nullable', 'string', 'max:190'],
+            'logo_url' => ['nullable', 'string', 'max:500'],
+            'catalog_id' => ['nullable', 'integer', 'exists:saas_subscription_catalog,id'],
+            'outlet_id' => ['nullable', 'integer'],
+            'category' => ['nullable', 'string', 'max:80'],
+            'amount' => ['required', 'numeric', 'min:0'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'billing_interval' => ['required', 'in:weekly,monthly,quarterly,annual'],
+            'start_date' => ['required', 'date'],
+            'next_renewal_date' => ['nullable', 'date'],
+            'trial_ends_at' => ['nullable', 'date'],
+            'payment_method' => ['nullable', 'string', 'max:80'],
+            'seats_purchased' => ['nullable', 'integer', 'min:1'],
+            'seats_assigned' => ['nullable', 'integer', 'min:0'],
+            'rating' => ['nullable', 'integer', 'min:1', 'max:5'],
+            'status' => ['nullable', 'in:active,trial,paused,cancelled,expired'],
+            'notes' => ['nullable', 'string', 'max:2000'],
+        ];
+    }
+}

@@ -56,6 +56,7 @@ Route::prefix('v1')->group(function () {
         require __DIR__.'/api/permissions.php';
         require __DIR__.'/api/pos_pins.php';
         require __DIR__.'/api/tenants.php';
+        require __DIR__.'/api/subscriptions.php';
         require __DIR__.'/api/api_keys.php';
         require __DIR__.'/api/api_clients.php';
         require __DIR__.'/api/organization.php';

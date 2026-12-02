@@ -22,7 +22,7 @@ Schedule::call(function () {
 Schedule::call(function () {
     try {
         Cache::put('monitoring:auth:scheduler:last_seen', now()->toIso8601String(), 86400);
-    } catch (\Throwable) {
+    } catch (Throwable) {
         // Safe fall-through
     }
 })->name('monitoring:auth:scheduler:heartbeat')->everyMinute();
@@ -39,6 +39,10 @@ Schedule::command('sessions:cleanup-inactive')->hourly()->withoutOverlapping();
 
 // Automated Daily Encrypted Auth Database Backup
 Schedule::command('backup:database-encrypted --destination=minio')->dailyAt('02:15')->withoutOverlapping();
+
+// SaaS Subscription Renewal & Trial Expiration Alerts
+Schedule::command('subscription:check-renewals')->dailyAt('08:00')->withoutOverlapping();
+Schedule::command('subscription:trial-rollover')->dailyAt('00:15')->withoutOverlapping();
 
 // Horizon queue metrics snapshot for supervisor monitoring
 Schedule::command('horizon:snapshot')->everyFiveMinutes()->withoutOverlapping();
