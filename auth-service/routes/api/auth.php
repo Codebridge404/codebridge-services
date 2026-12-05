@@ -37,6 +37,12 @@ Route::middleware('auth_throttle:5,15')->group(function () {
 });
 
 Route::middleware('throttle:60,1')->group(function () {
+    Route::get('/auth/csrf-token', function (\Illuminate\Http\Request $request) {
+        return response()->json([
+            'status' => 'success',
+            'csrf_token' => $request->hasSession() ? $request->session()->token() : csrf_token(),
+        ]);
+    });
     Route::post('/auth/register', [AuthController::class, 'register']);
     Route::post('/auth/refresh', [AuthController::class, 'refresh']);
 });

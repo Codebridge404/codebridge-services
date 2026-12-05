@@ -325,6 +325,7 @@ class AuthController extends Controller
                 'device_id' => $sessionBundle['device']->uuid,
                 'token_type' => 'Bearer',
                 'expires_in' => $jwtService->getTtlSeconds(),
+                'csrf_token' => $request->hasSession() ? $request->session()->token() : null,
                 'user' => new UserResource($user),
             ]
         );
@@ -539,6 +540,7 @@ class AuthController extends Controller
                 'refresh_token' => $refreshToken,
                 'token_type' => 'Bearer',
                 'expires_in' => $jwtService->getTtlSeconds(),
+                'csrf_token' => $request->hasSession() ? $request->session()->token() : null,
                 'user' => new UserResource($user),
             ]
         );
@@ -719,6 +721,7 @@ class AuthController extends Controller
                 'refresh_token' => $newRefreshToken,
                 'token_type' => 'Bearer',
                 'expires_in' => $jwtService->getTtlSeconds(),
+                'csrf_token' => $request->hasSession() ? $request->session()->token() : null,
                 'user' => new UserResource($user),
             ]
         );
@@ -1789,6 +1792,7 @@ class AuthController extends Controller
                 'refresh_token' => $refreshToken,
                 'token_type' => 'Bearer',
                 'expires_in' => $jwtService->getTtlSeconds(),
+                'csrf_token' => $request->hasSession() ? $request->session()->token() : null,
                 'user' => new UserResource($user),
             ]
         );
@@ -2346,13 +2350,18 @@ class AuthController extends Controller
             }
         }
 
+        $csrfToken = null;
         if ($request->hasSession()) {
             Auth::guard('web')->logout();
             $request->session()->invalidate();
             $request->session()->regenerateToken();
+            $csrfToken = $request->session()->token();
         }
 
-        return $this->successResponse(message: 'Logged out successfully');
+        return $this->successResponse(
+            message: 'Logged out successfully',
+            extra: $csrfToken ? ['csrf_token' => $csrfToken] : []
+        );
     }
 
     /**
