@@ -426,7 +426,7 @@ class InfrastructureTelemetryService
      *
      * @return array<string, mixed>
      */
-    public function probeRemoteRedis(string $host, int $port = 6379, float $timeout = 0.6): array
+    public function probeRemoteRedis(string $host, int $port = 6379, float $timeout = 0.6, ?string $password = null): array
     {
         $start = microtime(true);
         $fp = @fsockopen($host, $port, $errno, $errstr, $timeout);
@@ -435,6 +435,17 @@ class InfrastructureTelemetryService
         }
 
         stream_set_timeout($fp, 1);
+        if ($password !== null && $password !== '') {
+            $authCmd = "*2\r\n\$4\r\nAUTH\r\n\$".strlen($password)."\r\n{$password}\r\n";
+            fwrite($fp, $authCmd);
+            $authReply = fgets($fp);
+            if (! is_string($authReply) || ! str_starts_with($authReply, '+OK')) {
+                fclose($fp);
+
+                return $this->offlineRedisPayload();
+            }
+        }
+
         fwrite($fp, "INFO\r\n");
         $first = fgets($fp);
 
@@ -907,6 +918,9 @@ class InfrastructureTelemetryService
     {
         $url = (string) env('GATEWAY_STUB_STATUS_URL', 'http://codebridge-api-gateway:8081/nginx_status');
         $probe = $this->probeHttp($url, 0.5);
+        if (($probe['status'] !== 'healthy' || empty($probe['body'])) && ! env('GATEWAY_STUB_STATUS_URL')) {
+            $probe = $this->probeHttp('http://gateway:8081/nginx_status', 0.5);
+        }
 
         if ($probe['status'] !== 'healthy' || empty($probe['body'])) {
             return [
@@ -959,6 +973,9 @@ class InfrastructureTelemetryService
     {
         $url = (string) env('OPERATIONS_INTERNAL_HEALTH_URL', 'http://codebridge-api-gateway:8081/operations/health');
         $probe = $this->probeHttp($url, 0.8);
+        if ($probe['body'] === null && ! env('OPERATIONS_INTERNAL_HEALTH_URL')) {
+            $probe = $this->probeHttp('http://gateway:8081/operations/health', 0.8);
+        }
 
         if ($probe['body'] === null) {
             return [
@@ -1199,6 +1216,9 @@ class InfrastructureTelemetryService
         // 2. Gateway (live HTTP + internal stub_status), Operations Service + Operations DB (clean microservice HTTP boundary)
         $gwProbe = $this->probeHttp('http://codebridge-api-gateway:80/api/health', 0.6);
         if ($gwProbe['status'] === 'offline') {
+            $gwProbe = $this->probeHttp('http://gateway:80/api/v1/health', 0.5);
+        }
+        if ($gwProbe['status'] === 'offline') {
             $gwProbe = $this->probeHttp('http://127.0.0.1:8080/api/health', 0.4);
         }
         $gwNginxStatus = $this->probeGatewayNginxStatus();
@@ -1207,6 +1227,9 @@ class InfrastructureTelemetryService
         $opsServiceProbe = $opsRuntimeProbe['available']
             ? ['status' => $opsRuntimeProbe['status'], 'latency' => $opsRuntimeProbe['latency']]
             : $this->pingSocket('codebridge-operations-service', 9000, 0.6);
+        if (! $opsRuntimeProbe['available'] && ($opsServiceProbe['status'] ?? 'offline') === 'offline') {
+            $opsServiceProbe = $this->pingSocket('operations-service', 9000, 0.5);
+        }
 
         $rawOpsDb = is_array($opsRuntimeProbe['database'] ?? null) ? $opsRuntimeProbe['database'] : null;
         $opsDbConnected = (bool) ($rawOpsDb['connected'] ?? false);
@@ -1247,7 +1270,8 @@ class InfrastructureTelemetryService
         $authRedis = $this->probeAuthRedis();
         $opsRedisHost = (string) env('OPERATIONS_REDIS_HOST', 'operations-redis');
         $opsRedisPort = (int) env('OPERATIONS_REDIS_PORT', 6379);
-        $opsRedis = $this->probeRemoteRedis($opsRedisHost, $opsRedisPort, 0.6);
+        $opsRedisPassword = env('OPERATIONS_REDIS_PASSWORD') ? (string) env('OPERATIONS_REDIS_PASSWORD') : null;
+        $opsRedis = $this->probeRemoteRedis($opsRedisHost, $opsRedisPort, 0.6, $opsRedisPassword);
 
         // 4. MinIO Storage (live S3)
         $storage = $this->collectStorageStatus();
