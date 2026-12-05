@@ -71,6 +71,8 @@ data:
   TELEMETRY_SLOW_QUERY_MS: "100"
   TELEMETRY_SLOW_REQUEST_MS: "250"
   TELEMETRY_EMIT_ALL_REQUESTS: "false"
+  GATEWAY_STUB_STATUS_URL: "http://gateway:8081/nginx_status"
+  OPERATIONS_INTERNAL_HEALTH_URL: "http://gateway:8081/operations/health"
 
   REVERB_APP_ID: "codebridge-staging-app"
   REVERB_SERVER_HOST: "0.0.0.0"
@@ -160,6 +162,8 @@ data:
   TELEMETRY_SLOW_QUERY_MS: "100"
   TELEMETRY_SLOW_REQUEST_MS: "250"
   TELEMETRY_EMIT_ALL_REQUESTS: "false"
+  GATEWAY_STUB_STATUS_URL: "http://gateway:8081/nginx_status"
+  OPERATIONS_INTERNAL_HEALTH_URL: "http://gateway:8081/operations/health"
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -765,6 +769,33 @@ data:
             location / {
                 fastcgi_pass auth_service;
                 include /etc/nginx/fastcgi_php.conf;
+            }
+        }
+
+        # Internal Telemetry & Health Server (Cluster-internal only, port 8081)
+        server {
+            listen 8081;
+            server_name _;
+            access_log off;
+
+            allow 127.0.0.1;
+            allow 10.0.0.0/8;
+            allow 172.16.0.0/12;
+            allow 192.168.0.0/16;
+            deny all;
+
+            location = /nginx_status {
+                stub_status on;
+            }
+
+            location = /operations/health {
+                include /etc/nginx/fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME /var/www/html/public/index.php;
+                fastcgi_param REQUEST_URI /api/v1/health;
+                fastcgi_param DOCUMENT_URI /api/v1/health;
+                fastcgi_param QUERY_STRING "";
+                fastcgi_param HTTP_X_INTERNAL_TELEMETRY "1";
+                fastcgi_pass operations_service;
             }
         }
     }
