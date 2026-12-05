@@ -53,6 +53,7 @@ return Application::configure(basePath: dirname(__DIR__))
             LogRequestActivity::class,
             ProtectAttackMiddleware::class,
         ]);
+        $middleware->statefulApi();
         $middleware->api(prepend: [
             EnsureApiClient::class,
             AuthenticateJwt::class,

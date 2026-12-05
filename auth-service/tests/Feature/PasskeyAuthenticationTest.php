@@ -1175,15 +1175,25 @@ class PasskeyAuthenticationTest extends TestCase
             ],
         ]);
 
-        $user = User::factory()->create(['email' => 'workers_origin@codebridges.io']);
+        $user = User::factory()->create([
+            'email' => 'workers_origin@codebridges.io',
+            'password' => \Illuminate\Support\Facades\Hash::make('Password123!'),
+        ]);
         Sanctum::actingAs($user, ['*']);
-        $grantToken = $this->passkeyService->createReauthGrant($user, 'sess_workers', 'passkey_enrollment', 600);
+
+        $reauth = $this->withHeaders([
+            'X-Session-Id' => 'sess_workers',
+            'Origin' => 'https://codebridgesfront.codebridge2026.workers.dev',
+        ])->postJson('/api/v1/auth/reauthenticate/verify', [
+            'purpose' => 'passkey_enrollment',
+            'password' => 'Password123!',
+        ])->assertOk();
 
         $this->withHeaders([
             'X-Session-Id' => 'sess_workers',
             'Origin' => 'https://codebridgesfront.codebridge2026.workers.dev',
         ])->postJson('/api/v1/auth/passkeys/registration/options', [
-            'grant_token' => $grantToken,
+            'grant_token' => $reauth->json('data.grant_token'),
         ])->assertOk()
             ->assertJsonPath('data.options.rp.id', 'codebridgesfront.codebridge2026.workers.dev');
 

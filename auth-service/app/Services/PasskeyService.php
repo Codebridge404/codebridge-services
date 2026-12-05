@@ -528,8 +528,8 @@ class PasskeyService
             return 'bearer:'.hash('sha256', $bearer);
         }
 
-        // 4. Standard session
-        if ($request->hasSession() && $request->session()->isStarted()) {
+        // 4. Standard authenticated web session
+        if ($request->hasSession() && $request->session()->isStarted() && \Illuminate\Support\Facades\Auth::guard('web')->check()) {
             return 'sess:'.$request->session()->getId();
         }
 
