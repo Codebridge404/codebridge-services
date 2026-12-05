@@ -51,10 +51,11 @@ Route::middleware('role:super_admin')->prefix('super-admin')->group(function () 
 
     // Platform Modules Master CRUD Management
     Route::get('/platform-modules', [PlatformModuleController::class, 'index']);
-    Route::get('/platform-modules/{id}/diagnostics', [PlatformModuleController::class, 'diagnostics']);
     Route::post('/platform-modules', [PlatformModuleController::class, 'store']);
     Route::put('/platform-modules/{id}', [PlatformModuleController::class, 'update']);
     Route::delete('/platform-modules/{id}', [PlatformModuleController::class, 'destroy']);
+    Route::get('/platform-modules/{slug}/diagnostics', [PlatformModuleController::class, 'diagnostics'])
+        ->middleware('throttle:60,1');
 
     // Platform Maintenance Mode & Scheduled Downtime
     Route::get('/maintenance', [MaintenanceController::class, 'show']);

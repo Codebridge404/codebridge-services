@@ -45,6 +45,17 @@ class CheckMaintenanceMode
             return $next($request);
         }
 
+        $headers = [];
+        if (! empty($config['ends_at'])) {
+            try {
+                $endsAt = Carbon::parse((string) $config['ends_at']);
+                if ($endsAt->isFuture()) {
+                    $headers['Retry-After'] = (string) max(1, (int) now()->diffInSeconds($endsAt, false));
+                }
+            } catch (\Throwable) {
+            }
+        }
+
         return response()->json([
             'status' => 'error',
             'code' => 'MAINTENANCE_MODE',
@@ -54,7 +65,7 @@ class CheckMaintenanceMode
                 'starts_at' => $config['starts_at'] ?? null,
                 'ends_at' => $config['ends_at'] ?? null,
             ],
-        ], 503);
+        ], 503, $headers);
     }
 
     /**
@@ -62,22 +73,9 @@ class CheckMaintenanceMode
      */
     protected function readMaintenanceConfig(): ?array
     {
-        try {
-            $local = Cache::get(self::CACHE_KEY);
-            if (is_array($local)) {
-                return $local;
-            }
-        } catch (\Throwable) {
-        }
-
-        if (config('cache.stores.revocation.enabled', false) || config('cache.default') === 'redis') {
-            try {
-                $shared = Cache::store('revocation')->get(self::CACHE_KEY);
-                if (is_array($shared)) {
-                    return $shared;
-                }
-            } catch (\Throwable) {
-            }
+        $namespaced = \App\Services\SharedSecurityStateReader::readState('maintenance', 'global', self::CACHE_KEY);
+        if ($namespaced['found'] && is_array($namespaced['data'])) {
+            return $namespaced['data'];
         }
 
         return null;

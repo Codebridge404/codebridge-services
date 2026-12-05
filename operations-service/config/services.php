@@ -39,6 +39,7 @@ return [
         'url' => rtrim((string) env('AUTH_SERVICE_URL', 'http://api-gateway/api/v1'), '/'),
         'timeout' => (int) env('AUTH_SERVICE_TIMEOUT', 5),
         'app_key' => env('AUTH_SERVICE_APP_KEY', env('APP_CLIENT_KEY')),
+        'internal_token' => env('INTERNAL_SERVICE_TOKEN', env('JWT_SECRET')),
         'verify_via_http' => filter_var(env('AUTH_VERIFY_VIA_HTTP', false), FILTER_VALIDATE_BOOLEAN),
         'context_cache_ttl' => max(0, (int) env('AUTH_CONTEXT_CACHE_TTL', 30)),
     ],

@@ -666,8 +666,14 @@ class InfrastructureTelemetryService
             ? 'minio'
             : 's3';
 
-        $disk = Storage::disk('s3');
-        $isFakeDisk = $disk instanceof LocalFilesystemAdapter;
+        $disk = null;
+        $isFakeDisk = false;
+        try {
+            $disk = Storage::disk('s3');
+            $isFakeDisk = $disk instanceof LocalFilesystemAdapter;
+        } catch (\Throwable) {
+            $disk = null;
+        }
 
         $status = 'offline';
         $latency = 0.0;
@@ -677,7 +683,7 @@ class InfrastructureTelemetryService
             $status = 'healthy';
             $latency = 0.1;
             $serverHeader = 'S3 (Local Test Adapter)';
-        } elseif ($endpoint !== '') {
+        } elseif ($disk !== null && $endpoint !== '') {
             $healthUrl = rtrim($endpoint, '/').'/minio/health/live';
             $probe = $this->probeHttp($healthUrl, 1.0);
             $status = $probe['status'];
@@ -769,8 +775,25 @@ class InfrastructureTelemetryService
             }
         }
 
-        $disk = Storage::disk('s3');
-        $isFakeDisk = $disk instanceof LocalFilesystemAdapter;
+        $disk = null;
+        $isFakeDisk = false;
+        try {
+            $disk = Storage::disk('s3');
+            $isFakeDisk = $disk instanceof LocalFilesystemAdapter;
+        } catch (\Throwable) {
+            return [
+                'http_status' => 503,
+                'success' => false,
+                'message' => 'Object storage is not configured or unavailable.',
+                'data' => [
+                    'status' => 'offline',
+                    'latency_ms' => 0.0,
+                    'read_write_test' => 'FAILED',
+                    'bucket_accessible' => false,
+                    'tested_at' => now()->toIso8601String(),
+                ],
+            ];
+        }
         $start = microtime(true);
 
         // Fast fail if real S3/MinIO endpoint is unreachable before invoking SDK retries

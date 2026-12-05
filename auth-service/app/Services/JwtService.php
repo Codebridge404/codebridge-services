@@ -88,6 +88,7 @@ class JwtService
             'department_id' => $user->department_id ?? null,
             'permissions' => $permissions,
             'session_version' => (int) $this->getSessionVersion($user->id),
+            'tv' => max(1, (int) ($user->token_version ?? 1)),
             'iat' => $now,
             'nbf' => $now,
             'exp' => $exp,

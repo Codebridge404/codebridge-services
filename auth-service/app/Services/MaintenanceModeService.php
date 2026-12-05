@@ -78,6 +78,9 @@ class MaintenanceModeService
             : null;
 
         $setting = DB::transaction(function () use ($data, $startsAt, $endsAt, $actor) {
+            $existing = PlatformMaintenanceSetting::where('key', 'global')->lockForUpdate()->first();
+            $nextVersion = ((int) ($existing?->version ?? 0)) + 1;
+
             return PlatformMaintenanceSetting::updateOrCreate(
                 ['key' => 'global'],
                 [
@@ -86,19 +89,14 @@ class MaintenanceModeService
                     'starts_at' => $startsAt,
                     'ends_at' => $endsAt,
                     'block_mutations' => (bool) ($data['block_mutations'] ?? false),
+                    'version' => $nextVersion,
                     'updated_by' => $actor?->id,
                 ]
             );
         });
 
         $raw = $this->serializeRecord($setting);
-
-        try {
-            Cache::put(self::CACHE_KEY, $raw, self::CACHE_TTL_SECONDS);
-            SharedSecurityStateService::sharedStore()?->put(self::CACHE_KEY, $raw, self::CACHE_TTL_SECONDS);
-        } catch (\Throwable) {
-            // Safe fall-through if Redis is unavailable
-        }
+        SharedSecurityStateService::publishMaintenanceConfig($raw);
 
         return $this->withComputedStatus($raw);
     }
@@ -169,6 +167,7 @@ class MaintenanceModeService
             'starts_at' => $record->starts_at?->copy()->setTimezone(self::DISPLAY_TIMEZONE)->toIso8601String(),
             'ends_at' => $record->ends_at?->copy()->setTimezone(self::DISPLAY_TIMEZONE)->toIso8601String(),
             'block_mutations' => (bool) $record->block_mutations,
+            'version' => max(1, (int) ($record->version ?? 1)),
         ];
     }
 
@@ -183,6 +182,7 @@ class MaintenanceModeService
             'starts_at' => null,
             'ends_at' => null,
             'block_mutations' => false,
+            'version' => 1,
         ];
     }
 

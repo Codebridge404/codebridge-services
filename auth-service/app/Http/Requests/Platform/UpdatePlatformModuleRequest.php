@@ -39,6 +39,10 @@ class UpdatePlatformModuleRequest extends FormRequest
             'is_core' => ['nullable', 'boolean'],
             'is_active' => ['nullable', 'boolean'],
             'sort_order' => ['nullable', 'integer'],
+            'required_services' => ['nullable', 'array'],
+            'required_services.*' => ['string', 'max:64'],
+            'prerequisites' => ['nullable', 'array'],
+            'prerequisites.*' => ['string', 'max:64'],
         ];
     }
 }
