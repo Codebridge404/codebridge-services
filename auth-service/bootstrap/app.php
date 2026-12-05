@@ -53,7 +53,6 @@ return Application::configure(basePath: dirname(__DIR__))
             LogRequestActivity::class,
             ProtectAttackMiddleware::class,
         ]);
-        $middleware->trustProxies(at: '*');
         $middleware->statefulApi();
         $middleware->api(prepend: [
             EnsureApiClient::class,
