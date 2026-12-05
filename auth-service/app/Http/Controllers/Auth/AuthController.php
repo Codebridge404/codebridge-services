@@ -292,6 +292,10 @@ class AuthController extends Controller
         }
 
         Auth::setUser($user);
+        if ($request->hasSession()) {
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate();
+        }
         $request->setUserResolver(fn () => $user);
         $request->attributes->set('auth_user_id', $user->id);
         $request->attributes->set('auth_tenant_id', $user->tenant_id);
@@ -509,6 +513,10 @@ class AuthController extends Controller
         $refreshToken = $jwtService->generateRefreshTokenForUser($user, $posClaims);
 
         Auth::setUser($user);
+        if ($request->hasSession()) {
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate();
+        }
         $request->setUserResolver(fn () => $user);
         $request->attributes->set('auth_user_id', $user->id);
         $request->attributes->set('auth_tenant_id', $user->tenant_id);
@@ -1532,6 +1540,10 @@ class AuthController extends Controller
         Cache::forget("auth:email_verify_code:{$user->id}");
 
         Auth::setUser($user);
+        if ($request->hasSession()) {
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate();
+        }
         $request->setUserResolver(fn () => $user);
         $request->attributes->set('auth_user_id', $user->id);
         $request->attributes->set('auth_tenant_id', $user->tenant_id);
@@ -1621,6 +1633,10 @@ class AuthController extends Controller
         $user->markEmailAsVerified();
 
         Auth::setUser($user);
+        if ($request->hasSession()) {
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate();
+        }
         $request->setUserResolver(fn () => $user);
         $request->attributes->set('auth_user_id', $user->id);
         $request->attributes->set('auth_tenant_id', $user->tenant_id);
@@ -1747,6 +1763,10 @@ class AuthController extends Controller
         $refreshToken = $jwtService->generateRefreshTokenForUser($user, ['sid' => (string) $tokenResult->accessToken->id]);
 
         Auth::setUser($user);
+        if ($request->hasSession()) {
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate();
+        }
         $request->setUserResolver(fn () => $user);
         $request->attributes->set('auth_user_id', $user->id);
         $request->attributes->set('auth_tenant_id', $user->tenant_id);
@@ -2076,6 +2096,10 @@ class AuthController extends Controller
         }
 
         Auth::setUser($user);
+        if ($request->hasSession()) {
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate();
+        }
         $request->setUserResolver(fn () => $user);
         $request->attributes->set('auth_user_id', $user->id);
         $request->attributes->set('auth_tenant_id', $user->tenant_id);
@@ -2236,6 +2260,10 @@ class AuthController extends Controller
         $jwtService->revokeAllUserTokens($user->id);
 
         Auth::setUser($user);
+        if ($request->hasSession()) {
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate();
+        }
         $request->setUserResolver(fn () => $user);
         $request->attributes->set('auth_user_id', $user->id);
         $request->attributes->set('auth_tenant_id', $user->tenant_id);
@@ -2280,7 +2308,10 @@ class AuthController extends Controller
             );
         }
 
-        $request->user()?->currentAccessToken()?->delete();
+        $currentToken = $request->user()?->currentAccessToken();
+        if ($currentToken && method_exists($currentToken, 'delete')) {
+            $currentToken->delete();
+        }
 
         // Revoke enterprise UserSession and refresh family if present in JWT claims
         $token = $request->bearerToken();
@@ -2313,6 +2344,12 @@ class AuthController extends Controller
                     }
                 }
             }
+        }
+
+        if ($request->hasSession()) {
+            Auth::guard('web')->logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
         }
 
         return $this->successResponse(message: 'Logged out successfully');

@@ -331,6 +331,10 @@ class TwoFactorController extends Controller
         }
 
         Auth::setUser($user);
+        if ($request->hasSession()) {
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate();
+        }
         $request->setUserResolver(fn () => $user);
         $request->attributes->set('auth_user_id', $user->id);
         $request->attributes->set('auth_tenant_id', $user->tenant_id);
