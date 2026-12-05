@@ -60,6 +60,13 @@ class BrowserSessionAuthenticationTest extends TestCase
 
         $response->assertStatus(204);
         $response->assertCookie('XSRF-TOKEN');
+
+        $tokenRes = $this->withHeaders($this->spaHeaders())
+            ->getJson('/api/v1/auth/csrf-token');
+
+        $tokenRes->assertStatus(200)
+            ->assertJsonPath('status', 'success');
+        $this->assertNotEmpty($tokenRes->json('csrf_token'));
     }
 
     public function test_stateful_spa_middleware_and_csrf_protection_are_configured(): void

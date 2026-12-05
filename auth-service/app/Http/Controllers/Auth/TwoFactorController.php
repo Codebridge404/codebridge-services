@@ -364,6 +364,7 @@ class TwoFactorController extends Controller
                 'device_id' => $sessionBundle['device']->uuid,
                 'token_type' => 'Bearer',
                 'expires_in' => $this->jwtService->getTtlSeconds(),
+                'csrf_token' => $request->hasSession() ? $request->session()->token() : null,
                 'user' => new UserResource($user),
             ]
         );
