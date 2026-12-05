@@ -9,11 +9,13 @@
 namespace App\Http\Controllers\Subscription;
 
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\Security\AuditLogController;
 use App\Http\Middleware\SubscriptionQuotaMiddleware;
 use App\Models\Organization\Tenant;
 use App\Models\Subscription\SaasSubscription;
 use App\Services\Subscription\CatalogMatcherService;
 use App\Services\Subscription\RenewalDateEngine;
+use App\Services\UserAuthorizationService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -204,21 +206,40 @@ class SubscriptionOperationsController extends Controller
     }
 
     /**
-     * Sync or update currency exchange rate snapshot.
+     * Sync or update currency exchange rate snapshot (Platform Super Admin only).
      * POST /api/v1/subscriptions/exchange-rates/sync
      */
     public function syncExchangeRates(Request $request)
     {
+        $actor = $request->user();
+        if (! $actor || ! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
+            return response()->json([
+                'success' => false,
+                'status' => 'error',
+                'code' => 'FORBIDDEN',
+                'message' => 'Platform super admin authorization is required to update shared exchange rates.',
+            ], 403);
+        }
+
         $validated = $request->validate([
             'target_currency' => ['required', 'string', 'size:3'],
             'rate' => ['required', 'numeric', 'min:0.0001'],
         ]);
 
+        $targetCurrency = strtoupper($validated['target_currency']);
         $today = Carbon::today()->toDateString();
+
+        $existing = DB::table('currency_exchange_rates')
+            ->where('base_currency', 'USD')
+            ->where('target_currency', $targetCurrency)
+            ->orderByDesc('effective_date')
+            ->first();
+        $oldRate = $existing ? (float) $existing->rate : null;
+
         DB::table('currency_exchange_rates')->updateOrInsert(
             [
                 'base_currency' => 'USD',
-                'target_currency' => strtoupper($validated['target_currency']),
+                'target_currency' => $targetCurrency,
                 'effective_date' => $today,
             ],
             [
@@ -229,6 +250,24 @@ class SubscriptionOperationsController extends Controller
             ]
         );
         Cache::forget('saas_sub:fx_rates:USD');
+
+        if (class_exists(AuditLogController::class)) {
+            AuditLogController::log(
+                $actor->id,
+                $actor->name ?? $actor->email ?? 'super_admin',
+                'subscription.exchange_rate_updated',
+                'subscriptions',
+                $request->ip(),
+                [
+                    'base_currency' => 'USD',
+                    'target_currency' => $targetCurrency,
+                    'effective_date' => $today,
+                    'old_rate' => $oldRate,
+                    'new_rate' => (float) $validated['rate'],
+                    'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-ID'),
+                ]
+            );
+        }
 
         return $this->exchangeRates($request);
     }

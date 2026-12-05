@@ -28,7 +28,8 @@ Route::prefix('subscriptions')->group(function () {
     Route::get('/import/batches', [SubscriptionOperationsController::class, 'importBatches']);
     Route::post('/import/{batchUuid}/rollback', [SubscriptionOperationsController::class, 'rollbackImport']);
     Route::get('/exchange-rates', [SubscriptionOperationsController::class, 'exchangeRates']);
-    Route::post('/exchange-rates/sync', [SubscriptionOperationsController::class, 'syncExchangeRates']);
+    Route::post('/exchange-rates/sync', [SubscriptionOperationsController::class, 'syncExchangeRates'])
+        ->middleware('role:super_admin');
     Route::post('/payments/khqr-match', [SubscriptionOperationsController::class, 'matchKhqrPayment']);
     Route::get('/ledger-syncs', [SubscriptionOperationsController::class, 'ledgerSyncs']);
     Route::get('/webhooks', [SubscriptionOperationsController::class, 'listWebhooks']);
