@@ -1,6 +1,5 @@
 <?php
 
-use App\Support\SchemaGuard;
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
@@ -13,14 +12,14 @@ return new class extends Migration
      */
     public function up(): void
     {
-        if (Schema::hasTable('outlets') && ! SchemaGuard::hasColumn('outlets', 'uuid')) {
+        if (Schema::hasTable('outlets') && ! Schema::hasColumn('outlets', 'uuid')) {
             Schema::table('outlets', function (Blueprint $table) {
                 $table->uuid('uuid')->nullable()->index()->after('id');
             });
         }
 
         if (Schema::hasTable('sales')) {
-            if (! SchemaGuard::hasColumn('sales', 'internal_reference')) {
+            if (! Schema::hasColumn('sales', 'internal_reference')) {
                 Schema::table('sales', function (Blueprint $table) {
                     $table->string('internal_reference', 64)->nullable()->unique()->after('receipt_number');
                 });
@@ -35,7 +34,7 @@ return new class extends Migration
                 // Index may already have been dropped or renamed in this environment
             }
 
-            if (SchemaGuard::hasColumn('sales', 'tenant_id')) {
+            if (Schema::hasColumn('sales', 'tenant_id')) {
                 try {
                     Schema::table('sales', function (Blueprint $table) {
                         $table->unique(['tenant_id', 'outlet_id', 'receipt_number'], 'uq_sales_tenant_outlet_receipt_number');
@@ -74,7 +73,7 @@ return new class extends Migration
             } catch (\Throwable $e) {
             }
 
-            if (SchemaGuard::hasColumn('sales', 'internal_reference')) {
+            if (Schema::hasColumn('sales', 'internal_reference')) {
                 Schema::table('sales', function (Blueprint $table) {
                     $table->dropColumn('internal_reference');
                 });
