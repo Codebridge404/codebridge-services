@@ -20,6 +20,7 @@ class PlatformMaintenanceSetting extends Model
         'starts_at',
         'ends_at',
         'block_mutations',
+        'version',
         'updated_by',
     ];
 
@@ -28,6 +29,7 @@ class PlatformMaintenanceSetting extends Model
         return [
             'enabled' => 'boolean',
             'block_mutations' => 'boolean',
+            'version' => 'integer',
             'starts_at' => 'datetime',
             'ends_at' => 'datetime',
         ];

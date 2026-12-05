@@ -80,7 +80,7 @@ class AuthenticateJwt
                     ], 401);
                 }
 
-                // 3. Enforce User Global Session Revocation
+                // 3. Enforce User Global Session Revocation & token_version (tv claim)
                 $userId = $payload['sub'];
                 $tokenIat = (int) ($payload['iat'] ?? 0);
                 $revokedAt = $this->getMaxNumericCacheValue("revoked_user_sessions:{$userId}", $revocationCache);
@@ -90,6 +90,26 @@ class AuthenticateJwt
                         'code' => 'SESSION_REVOKED',
                         'message' => 'User session has been revoked. Please sign in again.',
                     ], 401);
+                }
+
+                $userState = \App\Services\SharedSecurityStateReader::readState('user', (string) $userId);
+                if ($userState['unavailable']) {
+                    return response()->json([
+                        'status' => 'error',
+                        'code' => 'SECURITY_STATE_UNAVAILABLE',
+                        'message' => 'Security state verification is temporarily unavailable.',
+                    ], 503);
+                }
+                if ($userState['found'] && isset($userState['data']['token_version'])) {
+                    $authoritativeTv = max(1, (int) $userState['data']['token_version']);
+                    $tokenTv = isset($payload['tv']) ? (int) $payload['tv'] : 1;
+                    if ($tokenTv < $authoritativeTv) {
+                        return response()->json([
+                            'status' => 'error',
+                            'code' => 'SESSION_REVOKED',
+                            'message' => 'User session has been revoked. Please sign in again.',
+                        ], 401);
+                    }
                 }
 
                 // Check session version if present in token claims
@@ -166,15 +186,27 @@ class AuthenticateJwt
                 $resolvedTenantId = $context['tenant_id'] ?? null;
                 $resolvedOutletId = $context['outlet_id'] ?? $userOutletId;
 
-                if ($resolvedTenantId !== null
-                    && empty($context['is_platform_super_admin'])
-                    && $this->isTenantSuspendedInSharedCache((int) $resolvedTenantId, $revocationCache)
-                ) {
-                    return response()->json([
-                        'status' => 'error',
-                        'code' => 'TENANT_SUSPENDED',
-                        'message' => 'Your organization account is currently suspended.',
-                    ], 403);
+                if ($resolvedTenantId !== null && empty($context['is_platform_super_admin'])) {
+                    $tenantState = \App\Services\SharedSecurityStateReader::readState(
+                        'tenant',
+                        (string) $resolvedTenantId,
+                        "tenant_status:{$resolvedTenantId}"
+                    );
+                    if ($tenantState['unavailable']) {
+                        return response()->json([
+                            'status' => 'error',
+                            'code' => 'SECURITY_STATE_UNAVAILABLE',
+                            'message' => 'Security state verification is temporarily unavailable.',
+                        ], 503);
+                    }
+                    $statusVal = strtolower((string) ($tenantState['data']['status'] ?? $tenantState['data']['legacy'] ?? ''));
+                    if ($statusVal === 'suspended') {
+                        return response()->json([
+                            'status' => 'error',
+                            'code' => 'TENANT_SUSPENDED',
+                            'message' => 'Your organization account is currently suspended.',
+                        ], 403);
+                    }
                 }
 
                 // Construct authenticated user with verified tenant-scoped credentials
@@ -240,6 +272,13 @@ class AuthenticateJwt
 
     protected function isSidRevoked(string $sid, ?Repository $revocationCache): bool
     {
+        $sessionState = \App\Services\SharedSecurityStateReader::readState('session', $sid, "revoked_sid:{$sid}");
+        if ($sessionState['found']) {
+            if (! empty($sessionState['data']['revoked']) || ! empty($sessionState['data']['legacy'])) {
+                return true;
+            }
+        }
+
         if (Cache::get("revoked_sid:{$sid}")) {
             return true;
         }

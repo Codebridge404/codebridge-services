@@ -32,6 +32,7 @@ use App\Models\Organization\TenantUser;
 use App\Models\Organization\TenantUserOutlet;
 use App\Models\Security\ApiClient;
 use App\Models\Security\SecurityEvent;
+use App\Services\SharedSecurityStateService;
 use App\Notifications\VerifyEmailNotification;
 use App\Services\DeviceDetectorService;
 use App\Services\DeviceSessionService;
@@ -858,6 +859,7 @@ class AuthController extends Controller
 
             if ($userSession) {
                 $userSession->revoke('remote_revocation');
+                SharedSecurityStateService::publishSessionRevocation((string) $userSession->uuid, 'remote_revocation');
                 $user->tokens()->where('name', 'jwt_session_'.$userSession->uuid)->delete();
                 $deleted = true;
             }
@@ -915,36 +917,52 @@ class AuthController extends Controller
         }
 
         $revokedSessions = 0;
-        $sessionQuery = UserSession::where('user_id', $user->id)->whereNull('revoked_at');
-        if ($currentSid && ! $request->boolean('include_current')) {
-            $sessionQuery->where('uuid', '!=', $currentSid);
-        }
-        foreach ($sessionQuery->get() as $s) {
-            $s->revoke('logout_all_devices');
-            $revokedSessions++;
-        }
+        $revokeAllIncludingCurrent = (! $currentTokenId && ! $currentSid) || $request->boolean('include_current');
 
-        $query = $user->tokens();
+        $nextTokenVersion = DB::transaction(function () use ($user, $currentSid, $currentTokenId, $request, $revokeAllIncludingCurrent, &$revokedSessions, &$revokedTokens) {
+            $sessionQuery = UserSession::where('user_id', $user->id)->whereNull('revoked_at');
+            if ($currentSid && ! $request->boolean('include_current')) {
+                $sessionQuery->where('uuid', '!=', $currentSid);
+            }
+            foreach ($sessionQuery->get() as $s) {
+                $s->revoke('logout_all_devices');
+                SharedSecurityStateService::publishSessionRevocation((string) $s->uuid, 'logout_all_devices');
+                $revokedSessions++;
+            }
 
-        if ($currentTokenId && ! $request->boolean('include_current')) {
-            $query->where('id', '!=', $currentTokenId);
-        }
+            $query = $user->tokens();
+            if ($currentTokenId && ! $request->boolean('include_current')) {
+                $query->where('id', '!=', $currentTokenId);
+            }
+            $revokedTokens = $query->delete();
 
-        $revokedTokens = $query->delete();
-        $revokedCount = max($revokedSessions, $revokedTokens);
+            if ($revokeAllIncludingCurrent && SchemaGuard::hasColumn('users', 'token_version')) {
+                $freshUser = User::where('id', $user->id)->lockForUpdate()->first();
+                $nextVer = ((int) ($freshUser?->token_version ?? 1)) + 1;
+                DB::table('users')->where('id', $user->id)->update(['token_version' => $nextVer]);
+                SharedSecurityStateService::publishUserTokenVersion((int) $user->id, $nextVer);
+
+                return $nextVer;
+            }
+
+            return null;
+        });
+
+        $revokedCount = max($revokedSessions, $revokedTokens ?? 0);
 
         // Globally invalidate all existing stateless JWT tokens only if no current session is preserved
         /** @var JwtService $jwtService */
         $jwtService = app(JwtService::class);
-        if ((! $currentTokenId && ! $currentSid) || $request->boolean('include_current')) {
+        if ($revokeAllIncludingCurrent) {
             $jwtService->revokeAllUserTokens($user->id);
         }
 
         return $this->successResponse(
             message: "Successfully terminated {$revokedCount} active session(s).",
-            extra: [
+            extra: array_filter([
                 'revoked_count' => $revokedCount,
-            ]
+                'token_version' => $nextTokenVersion,
+            ], fn ($v) => $v !== null)
         );
     }
 

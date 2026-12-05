@@ -25,12 +25,12 @@ return [
 
     'allowed_origins' => array_values(array_filter(array_map('trim', explode(',', (string) env(
         'CORS_ALLOWED_ORIGINS',
-        'https://codebridge-service.vercel.app,https://codebridge.servicefixit.me,https://staging-codebridge.servicefixit.me,https://staging.codebridge.servicefixit.me,https://staging-codebridge-docs.servicefixit.me,https://codebridge-docs.servicefixit.me,http://localhost:3000,http://localhost:3001,http://localhost:5173,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:3001,http://127.0.0.1:5173'
+        'https://codebridge-service.vercel.app,https://codebridgesfront.codebridge2026.workers.dev,https://codebridge.servicefixit.me,https://staging-codebridge.servicefixit.me,https://staging.codebridge.servicefixit.me,https://staging-codebridge-docs.servicefixit.me,https://codebridge-docs.servicefixit.me,http://localhost:3000,http://localhost:3001,http://localhost:5173,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:3001,http://127.0.0.1:5173'
     ))))),
 
     'allowed_origins_patterns' => array_values(array_filter(array_map('trim', explode(',', (string) env(
         'CORS_ALLOWED_ORIGIN_PATTERNS',
-        '#^https://([a-z0-9-]+\.)?servicefixit\.me$#,#^https://([a-z0-9-]+\.)+(pages|workers)\.dev$#'
+        '#^https://([a-z0-9-]+\.)?servicefixit\.me$#,#^https://([a-z0-9-]+\.)?codebridgesfront\.codebridge2026\.workers\.dev$#,#^https://([a-z0-9-]+\.)?codebridge(-[a-z0-9-]+)?\.pages\.dev$#'
     ))))),
 
     'allowed_headers' => ['*'],

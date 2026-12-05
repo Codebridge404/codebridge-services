@@ -844,11 +844,17 @@ class TenantController extends Controller
         $newStatus = $tenant->status === 'suspended' ? 'active' : 'suspended';
         $actor = $request->user();
 
-        DB::transaction(function () use ($id, $newStatus, $tenant, $actor, $request) {
-            DB::table('tenants')->where('id', $id)->update([
+        $nextVersion = 1;
+        DB::transaction(function () use ($id, $newStatus, $tenant, $actor, $request, &$nextVersion) {
+            $updateData = [
                 'status' => $newStatus,
                 'updated_at' => now(),
-            ]);
+            ];
+            if (SchemaGuard::hasColumn('tenants', 'status_version')) {
+                $nextVersion = ((int) ($tenant->status_version ?? 1)) + 1;
+                $updateData['status_version'] = $nextVersion;
+            }
+            DB::table('tenants')->where('id', $id)->update($updateData);
 
             if ($actor && class_exists(AuditLogController::class)) {
                 AuditLogController::log(
@@ -861,19 +867,21 @@ class TenantController extends Controller
                         'tenant_id' => (int) $id,
                         'old_status' => $tenant->status,
                         'new_status' => $newStatus,
+                        'status_version' => $nextVersion,
                         'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-ID'),
                     ],
                     (int) $id
                 );
             }
-        });
 
-        SharedSecurityStateService::publishTenantStatus((int) $id, $newStatus);
+            SharedSecurityStateService::publishTenantStatus((int) $id, $newStatus, $nextVersion);
+        });
 
         return response()->json([
             'success' => true,
             'message' => 'Tenant account has been '.($newStatus === 'suspended' ? 'suspended' : 'reactivated').' successfully.',
             'status' => $newStatus,
+            'status_version' => $nextVersion,
         ]);
     }
 

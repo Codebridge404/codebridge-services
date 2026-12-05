@@ -46,3 +46,6 @@ Schedule::command('subscription:trial-rollover')->dailyAt('00:15')->withoutOverl
 
 // Horizon queue metrics snapshot for supervisor monitoring
 Schedule::command('horizon:snapshot')->everyFiveMinutes()->withoutOverlapping();
+
+// Retry pending transactional security state outbox events to shared Redis
+Schedule::command('security:reconcile-outbox')->everyMinute()->withoutOverlapping();

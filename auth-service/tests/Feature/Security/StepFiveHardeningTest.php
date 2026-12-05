@@ -59,6 +59,20 @@ class StepFiveHardeningTest extends TestCase
 
         $bootstrap = File::get(base_path('bootstrap/app.php'));
         $this->assertDoesNotMatchRegularExpression('/\benv\s*\(/', $bootstrap);
+
+        $approved = $this->withHeaders([
+            'Origin' => 'https://codebridgesfront.codebridge2026.workers.dev',
+            'Access-Control-Request-Method' => 'POST',
+        ])->options('/api/v1/health');
+        $approved->assertHeader('Access-Control-Allow-Origin', 'https://codebridgesfront.codebridge2026.workers.dev');
+        $approved->assertHeader('Access-Control-Allow-Credentials', 'true');
+
+        $untrusted = $this->withHeaders([
+            'Origin' => 'https://attacker-app.pages.dev',
+            'Access-Control-Request-Method' => 'POST',
+        ])->options('/api/v1/health');
+        $this->assertNull($untrusted->headers->get('Access-Control-Allow-Origin'));
+        $this->assertNull($untrusted->headers->get('Access-Control-Allow-Credentials'));
     }
 
     public function test_svg_and_polyglot_uploads_are_rejected_across_image_service_and_all_auth_endpoints(): void

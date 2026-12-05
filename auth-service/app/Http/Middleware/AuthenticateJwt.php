@@ -136,6 +136,26 @@ class AuthenticateJwt
                     ], 403);
                 }
 
+                // Enforce user-wide token_version (tv claim) against authoritative shared state
+                $userState = SharedSecurityStateService::getUserState((int) $user->id);
+                $authoritativeTv = max(1, (int) ($userState['token_version'] ?? ($user->token_version ?? 1)));
+                $tokenTv = isset($payload['tv']) ? (int) $payload['tv'] : 1;
+                if ($tokenTv < $authoritativeTv) {
+                    return response()->json([
+                        'status' => 'error',
+                        'code' => 'SESSION_REVOKED',
+                        'message' => 'User session has been revoked. Please sign in again.',
+                    ], 401);
+                }
+
+                if (! empty($payload['sid']) && SharedSecurityStateService::isSessionRevoked((string) $payload['sid'])) {
+                    return response()->json([
+                        'status' => 'error',
+                        'code' => 'SESSION_REVOKED',
+                        'message' => 'Session has been revoked.',
+                    ], 401);
+                }
+
                 if (! empty($payload['sid'])) {
                     $session = $this->jwtService->sessionForPayload($payload);
                     if (! $session) {

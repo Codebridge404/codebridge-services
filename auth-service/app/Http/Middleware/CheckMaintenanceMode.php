@@ -23,6 +23,16 @@ class CheckMaintenanceMode
 
         if ($this->maintenanceService->shouldBlockRequest($request, $user)) {
             $config = $this->maintenanceService->getConfig();
+            $headers = [];
+            if (! empty($config['ends_at'])) {
+                try {
+                    $retryAfter = max(1, (int) now()->diffInSeconds(\Illuminate\Support\Carbon::parse((string) $config['ends_at']), false));
+                    if (\Illuminate\Support\Carbon::parse((string) $config['ends_at'])->isFuture()) {
+                        $headers['Retry-After'] = (string) $retryAfter;
+                    }
+                } catch (\Throwable) {
+                }
+            }
 
             return response()->json([
                 'status' => 'error',
@@ -33,7 +43,7 @@ class CheckMaintenanceMode
                     'starts_at' => $config['starts_at'],
                     'ends_at' => $config['ends_at'],
                 ],
-            ], 503);
+            ], 503, $headers);
         }
 
         return $next($request);

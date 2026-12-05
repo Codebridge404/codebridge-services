@@ -1,15 +1,22 @@
 <?php
 
 use App\Http\Controllers\HealthController;
+use App\Http\Controllers\Internal\InternalDiagnosticsController;
+use App\Http\Middleware\InternalServiceAuthMiddleware;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function () {
     /*
     |--------------------------------------------------------------------------
-    | Microservice Health Check
+    | Microservice Health Check & Internal Service Diagnostics
     |--------------------------------------------------------------------------
     */
     Route::get('/health', [HealthController::class, 'health']);
+    Route::middleware([InternalServiceAuthMiddleware::class, 'throttle:120,1'])
+        ->prefix('internal')
+        ->group(function () {
+            Route::get('/diagnostics/metrics', [InternalDiagnosticsController::class, 'metrics']);
+        });
 
     /*
     |--------------------------------------------------------------------------

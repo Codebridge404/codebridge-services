@@ -8,6 +8,7 @@ use App\Http\Requests\Platform\StorePlatformModuleRequest;
 use App\Http\Requests\Platform\UpdatePlatformModuleRequest;
 use App\Jobs\SendPlatformAlertNotificationJob;
 use App\Services\ImageService;
+use App\Services\ModuleDependencyRegistryService;
 use App\Services\ModuleEntitlementService;
 use App\Services\UserAuthorizationService;
 use App\Support\SchemaGuard;
@@ -191,6 +192,18 @@ class PlatformModuleController extends Controller
             }
         }
 
+        $requiredServices = $validated['required_services'] ?? ['auth-service'];
+        $prerequisites = $validated['prerequisites'] ?? [];
+        $depErrors = app(ModuleDependencyRegistryService::class)->validateDependencies($id, $requiredServices, $prerequisites);
+        if ($depErrors !== []) {
+            return response()->json([
+                'success' => false,
+                'code' => 'VALIDATION_ERROR',
+                'message' => $depErrors[0],
+                'errors' => ['dependencies' => $depErrors],
+            ], 422);
+        }
+
         $record = [
             'id' => $id,
             'name' => $validated['name'],
@@ -208,6 +221,12 @@ class PlatformModuleController extends Controller
             'created_at' => now(),
             'updated_at' => now(),
         ];
+        if (SchemaGuard::hasColumn('platform_modules', 'required_services')) {
+            $record['required_services'] = json_encode(array_values($requiredServices));
+        }
+        if (SchemaGuard::hasColumn('platform_modules', 'prerequisites')) {
+            $record['prerequisites'] = json_encode(array_values($prerequisites));
+        }
 
         DB::table('platform_modules')->insert($record);
 
@@ -250,6 +269,33 @@ class PlatformModuleController extends Controller
         foreach ($validated as $key => $val) {
             if ($val !== null && $key !== 'logo' && $key !== 'logo_data') {
                 $updates[$key] = $val;
+            }
+        }
+
+        if (array_key_exists('required_services', $updates) || array_key_exists('prerequisites', $updates)) {
+            $candidateServices = $updates['required_services']
+                ?? (is_string($module->required_services ?? null) ? json_decode($module->required_services, true) : ($module->required_services ?? ['auth-service']));
+            $candidatePrereqs = $updates['prerequisites']
+                ?? (is_string($module->prerequisites ?? null) ? json_decode($module->prerequisites, true) : ($module->prerequisites ?? []));
+
+            $depErrors = app(ModuleDependencyRegistryService::class)->validateDependencies(
+                (string) $id,
+                is_array($candidateServices) ? $candidateServices : ['auth-service'],
+                is_array($candidatePrereqs) ? $candidatePrereqs : []
+            );
+            if ($depErrors !== []) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'VALIDATION_ERROR',
+                    'message' => $depErrors[0],
+                    'errors' => ['dependencies' => $depErrors],
+                ], 422);
+            }
+            if (array_key_exists('required_services', $updates)) {
+                $updates['required_services'] = json_encode(array_values($updates['required_services']));
+            }
+            if (array_key_exists('prerequisites', $updates)) {
+                $updates['prerequisites'] = json_encode(array_values($updates['prerequisites']));
             }
         }
 
@@ -423,68 +469,25 @@ class PlatformModuleController extends Controller
     }
 
     /**
-     * Get live diagnostics and dependency prerequisites for a platform module.
-     * GET /api/v1/super-admin/platform-modules/{id}/diagnostics
+     * Cross-service module diagnostics and dependency registry status.
+     * GET /api/v1/super-admin/platform-modules/{slug}/diagnostics
      */
-    public function diagnostics(string $id)
+    public function diagnostics(Request $request, string $slug, ModuleDependencyRegistryService $registry)
     {
-        $module = DB::table('platform_modules')->where('id', $id)->first();
-        if (! $module) {
-            return response()->json(['success' => false, 'message' => 'Module not found.'], 404);
+        $diagnostics = $registry->collectDiagnostics($slug, $request->boolean('fresh', false));
+        if ($diagnostics === null) {
+            return response()->json([
+                'success' => false,
+                'status' => 'error',
+                'code' => 'NOT_FOUND',
+                'message' => 'Module not found.',
+            ], 404);
         }
-
-        $activeTenants = 0;
-        if (SchemaGuard::hasTable('tenant_modules')) {
-            $activeTenants = (int) DB::table('tenant_modules')
-                ->where('module_id', $id)
-                ->where('is_active', true)
-                ->count();
-        }
-        if ($activeTenants === 0 && SchemaGuard::hasTable('tenants')) {
-            foreach (DB::table('tenants')->select('enabled_modules')->get() as $t) {
-                $decoded = is_string($t->enabled_modules) ? json_decode($t->enabled_modules, true) : $t->enabled_modules;
-                if (is_array($decoded) && in_array($id, $decoded, true)) {
-                    $activeTenants++;
-                }
-            }
-        }
-
-        $requests24h = 0;
-        $errors24h = 0;
-        if (SchemaGuard::hasTable('api_request_logs')) {
-            $since = now()->subDay();
-            $requests24h = (int) DB::table('api_request_logs')
-                ->where('created_at', '>=', $since)
-                ->where('path', 'like', '%'.$id.'%')
-                ->count();
-            $errors24h = (int) DB::table('api_request_logs')
-                ->where('created_at', '>=', $since)
-                ->where('path', 'like', '%'.$id.'%')
-                ->where('status_code', '>=', 500)
-                ->count();
-        }
-
-        $prerequisiteMap = [
-            'pos' => ['inventory', 'crm'],
-            'cashier' => ['pos'],
-            'financial' => ['pos', 'inventory'],
-            'bill-subscription' => ['organization'],
-        ];
 
         return response()->json([
             'success' => true,
-            'data' => [
-                'module_id' => (string) $module->id,
-                'name' => (string) $module->name,
-                'category' => (string) $module->category,
-                'is_active' => (bool) $module->is_active,
-                'is_core' => (bool) $module->is_core,
-                'active_tenants' => $activeTenants,
-                'requests_24h' => $requests24h,
-                'errors_24h' => $errors24h,
-                'service_status' => $module->is_active ? 'healthy' : 'disabled',
-                'prerequisites' => $prerequisiteMap[$id] ?? ['auth-service'],
-            ],
+            'status' => 'success',
+            'data' => $diagnostics,
         ]);
     }
 }

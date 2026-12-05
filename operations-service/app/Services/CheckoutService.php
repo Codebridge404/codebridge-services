@@ -8,8 +8,10 @@
 namespace App\Services;
 
 use App\Models\User;
+use App\Support\SchemaGuard;
 use App\Support\TenantCatalogCache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Exception;
 
 /**
@@ -50,7 +52,11 @@ class CheckoutService
             $existingSale = $existingQuery->first();
             if ($existingSale) {
                 $lines = DB::table('sale_lines')->where('sale_id', $existingSale->id)->get();
-                $existingOutlet = DB::table('outlets')->where('id', $existingSale->outlet_id)->first();
+                $existingOutlet = DB::table('outlets')
+                    ->where('id', $existingSale->outlet_id)
+                    ->when($effectiveTenantId !== null, fn ($q) => $q->where('tenant_id', $effectiveTenantId))
+                    ->first();
+                $existingOutlet = $this->mergePermittedAuthOutletFields($existingOutlet, $effectiveTenantId);
                 return [
                     'sale' => $existingSale,
                     'lines' => $lines,
@@ -65,17 +71,8 @@ class CheckoutService
                 throw new Exception('Unauthorized: Outlet belongs to another organization.');
             }
 
-            if ($outlet && (empty($outlet->receipt_header) || empty($outlet->receipt_logo_url))) {
-                try {
-                    $authOutlet = DB::connection('auth_db')
-                        ->table('outlets')
-                        ->where('id', $outlet->id)
-                        ->first();
-                    if ($authOutlet) {
-                        $outlet = (object) array_merge((array) $outlet, array_filter((array) $authOutlet, fn ($v) => $v !== null && $v !== ''));
-                    }
-                } catch (\Throwable $e) {}
-            }
+            $authOutlet = $this->resolveAuthOutletBranding($outlet, $effectiveTenantId);
+            $outlet = $this->applyPermittedAuthOutletFields($outlet, $authOutlet);
 
             $registerId = (int) $data['register_id'];
             $register = DB::table('registers')->where('id', $registerId)->first();
@@ -136,13 +133,7 @@ class CheckoutService
 
             // 4. Create Immutable Sale Header
             $outletSettings = [];
-            $rawTermSettings = $outlet->terminal_settings ?? null;
-            try {
-                $authOutlet = DB::connection('auth_db')->table('outlets')->where('id', $outletId)->first();
-                if ($authOutlet && !empty($authOutlet->terminal_settings)) {
-                    $rawTermSettings = $authOutlet->terminal_settings;
-                }
-            } catch (\Throwable $e) {}
+            $rawTermSettings = $authOutlet->terminal_settings ?? $outlet->terminal_settings ?? null;
 
             if (!empty($rawTermSettings)) {
                 $decodedSettings = is_string($rawTermSettings)
@@ -155,23 +146,7 @@ class CheckoutService
 
             $startNumber = max(0, (int) ($outletSettings['receiptStartNumber'] ?? 0));
             $receiptDigits = min(12, max(1, (int) ($outletSettings['receiptDigits'] ?? 5)));
-
-            $outletCountQuery = DB::table('sales')->where('outlet_id', $outletId);
-            if ($effectiveTenantId !== null) {
-                $outletCountQuery->where('tenant_id', $effectiveTenantId);
-            }
-            $seqNum = $startNumber + $outletCountQuery->count();
-
-            $receiptNumber = str_pad((string) $seqNum, $receiptDigits, '0', STR_PAD_LEFT);
-            while (
-                DB::table('sales')
-                    ->when($effectiveTenantId !== null, fn ($q) => $q->where('tenant_id', $effectiveTenantId))
-                    ->where('receipt_number', $receiptNumber)
-                    ->exists()
-            ) {
-                $seqNum++;
-                $receiptNumber = str_pad((string) $seqNum, $receiptDigits, '0', STR_PAD_LEFT);
-            }
+            $receiptNumber = $this->allocateNextReceiptNumber($effectiveTenantId, $outletId, $startNumber, $receiptDigits);
 
             $customerId = $data['customer_id'] ?? null;
             $customerName = $data['customer_name'] ?? null;
@@ -202,7 +177,7 @@ class CheckoutService
             }
             $orderType = $data['order_type'] ?? ($tableId ? 'dine_in' : 'takeaway');
 
-            $saleId = DB::table('sales')->insertGetId([
+            $saleRow = [
                 'tenant_id' => $effectiveTenantId,
                 'outlet_id' => $outletId,
                 'register_id' => $registerId,
@@ -224,7 +199,12 @@ class CheckoutService
                 'print_count' => 1,
                 'created_at' => now(),
                 'updated_at' => now(),
-            ]);
+            ];
+            if (SchemaGuard::hasColumn('sales', 'internal_reference')) {
+                $saleRow['internal_reference'] = 'REF-' . strtoupper((string) Str::ulid());
+            }
+
+            $saleId = DB::table('sales')->insertGetId($saleRow);
 
             // 5. Attach Sale Lines & Append Inventory Ledger
             foreach ($saleLines as &$line) {
@@ -621,5 +601,154 @@ class CheckoutService
                 'message' => 'Table bill split and settled successfully across ' . count($splitSales) . ' parties.',
             ];
         });
+    }
+
+    /**
+     * Resolve tenant-scoped Auth outlet branding/settings, preferring stable outlet UUID over numeric ID.
+     */
+    protected function resolveAuthOutletBranding(?object $outlet, ?string $effectiveTenantId): ?object
+    {
+        if (! $outlet || $effectiveTenantId === null || $effectiveTenantId === '') {
+            return null;
+        }
+
+        try {
+            $query = DB::connection('auth_db')
+                ->table('outlets')
+                ->where('tenant_id', $effectiveTenantId);
+
+            if (! empty($outlet->uuid)) {
+                $byUuid = (clone $query)->where('uuid', (string) $outlet->uuid)->first();
+                if ($byUuid) {
+                    return $byUuid;
+                }
+            }
+
+            return $query->where('id', $outlet->id)->first();
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Copy only permitted receipt/branding/terminal fields from an Auth outlet onto the local outlet.
+     */
+    protected function applyPermittedAuthOutletFields(?object $outlet, ?object $authOutlet): ?object
+    {
+        if (! $outlet || ! $authOutlet) {
+            return $outlet;
+        }
+
+        $permitted = [
+            'name',
+            'address',
+            'phone',
+            'receipt_header',
+            'receipt_footer',
+            'receipt_logo_url',
+            'terminal_settings',
+            'business_type',
+        ];
+
+        $merged = (array) $outlet;
+        $authData = (array) $authOutlet;
+
+        foreach ($permitted as $field) {
+            if (array_key_exists($field, $authData) && $authData[$field] !== null && $authData[$field] !== '') {
+                $merged[$field] = $authData[$field];
+            }
+        }
+
+        return (object) $merged;
+    }
+
+    protected function mergePermittedAuthOutletFields(?object $outlet, ?string $effectiveTenantId): ?object
+    {
+        return $this->applyPermittedAuthOutletFields(
+            $outlet,
+            $this->resolveAuthOutletBranding($outlet, $effectiveTenantId)
+        );
+    }
+
+    /**
+     * Atomically allocate the next display receipt number within the tenant/outlet sequence.
+     */
+    protected function allocateNextReceiptNumber(?string $effectiveTenantId, int $outletId, int $startNumber, int $receiptDigits): string
+    {
+        $tenantKey = (string) ($effectiveTenantId ?? '');
+
+        if (SchemaGuard::hasTable('receipt_sequences')) {
+            $sequence = DB::table('receipt_sequences')
+                ->where('tenant_key', $tenantKey)
+                ->where('outlet_id', $outletId)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $sequence) {
+                $existingCount = DB::table('sales')
+                    ->where('outlet_id', $outletId)
+                    ->when($effectiveTenantId !== null, fn ($q) => $q->where('tenant_id', $effectiveTenantId))
+                    ->count();
+                $initialLast = max(0, $startNumber + $existingCount - 1);
+
+                DB::table('receipt_sequences')->insertOrIgnore([
+                    'tenant_key' => $tenantKey,
+                    'outlet_id' => $outletId,
+                    'last_number' => $initialLast,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+                $sequence = DB::table('receipt_sequences')
+                    ->where('tenant_key', $tenantKey)
+                    ->where('outlet_id', $outletId)
+                    ->lockForUpdate()
+                    ->first();
+            }
+
+            $seqNum = max($startNumber, ((int) ($sequence->last_number ?? 0)) + 1);
+            $receiptNumber = str_pad((string) $seqNum, $receiptDigits, '0', STR_PAD_LEFT);
+
+            while (
+                DB::table('sales')
+                    ->when($effectiveTenantId !== null, fn ($q) => $q->where('tenant_id', $effectiveTenantId))
+                    ->where('outlet_id', $outletId)
+                    ->where('receipt_number', $receiptNumber)
+                    ->exists()
+            ) {
+                $seqNum++;
+                $receiptNumber = str_pad((string) $seqNum, $receiptDigits, '0', STR_PAD_LEFT);
+            }
+
+            DB::table('receipt_sequences')
+                ->where('id', $sequence->id)
+                ->update([
+                    'last_number' => $seqNum,
+                    'updated_at' => now(),
+                ]);
+
+            return $receiptNumber;
+        }
+
+        // Fallback if receipt_sequences table is absent
+        $existingCount = DB::table('sales')
+            ->where('outlet_id', $outletId)
+            ->when($effectiveTenantId !== null, fn ($q) => $q->where('tenant_id', $effectiveTenantId))
+            ->count();
+        $seqNum = $startNumber + $existingCount;
+        $receiptNumber = str_pad((string) $seqNum, $receiptDigits, '0', STR_PAD_LEFT);
+
+        while (
+            DB::table('sales')
+                ->when($effectiveTenantId !== null, fn ($q) => $q->where('tenant_id', $effectiveTenantId))
+                ->where('outlet_id', $outletId)
+                ->where('receipt_number', $receiptNumber)
+                ->exists()
+        ) {
+            $seqNum++;
+            $receiptNumber = str_pad((string) $seqNum, $receiptDigits, '0', STR_PAD_LEFT);
+        }
+
+        return $receiptNumber;
     }
 }
