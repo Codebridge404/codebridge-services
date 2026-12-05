@@ -21,12 +21,14 @@ use App\Models\Auth\User;
 use App\Models\Organization\Tenant;
 use App\Services\ImageService;
 use App\Services\JwtService;
+use App\Services\ModuleEntitlementService;
 use App\Services\PosBusinessProfileService;
 use App\Services\SharedSecurityStateService;
 use App\Services\TenantAccess;
 use App\Services\UserAuthorizationService;
 use App\Support\SchemaGuard;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
@@ -803,6 +805,19 @@ class TenantController extends Controller
             $updateData = array_merge($updateData, $limits, ['client_tier' => $request->client_tier]);
         }
 
+        $syncModules = $request->has('sync_modules') ? $request->boolean('sync_modules') : true;
+        if ($syncModules) {
+            $planFeatures = $matchedPlan ? (json_decode((string) $matchedPlan->features_json, true) ?: []) : [];
+            $resolvedModuleKeys = $request->has('module_keys')
+                ? ($request->input('module_keys') ?? [])
+                : ($planFeatures['module_keys'] ?? null);
+
+            if (is_array($resolvedModuleKeys)) {
+                $finalModules = $this->syncTenantSubscriptionModules((int) $id, $resolvedModuleKeys, $request->user()?->id);
+                $updateData['enabled_modules'] = json_encode($finalModules);
+            }
+        }
+
         DB::table('tenants')->where('id', $id)->update($updateData);
 
         return response()->json([
@@ -1301,5 +1316,68 @@ class TenantController extends Controller
             'success' => true,
             'data' => $plans,
         ]);
+    }
+
+    /**
+     * Sync bundled plan modules to tenant_modules and return normalized enabled module IDs.
+     *
+     * @param  array<int, string>  $moduleKeys
+     * @return array<int, string>
+     */
+    protected function syncTenantSubscriptionModules(int $tenantId, array $moduleKeys, ?int $actorId = null): array
+    {
+        $coreModuleIds = [];
+        if (SchemaGuard::hasTable('platform_modules')) {
+            $coreModuleIds = DB::table('platform_modules')
+                ->where('is_active', true)
+                ->where('is_core', true)
+                ->pluck('id')
+                ->map(fn ($id) => (string) $id)
+                ->all();
+        }
+
+        $finalModules = array_values(array_unique(array_merge(
+            array_map('strval', $moduleKeys),
+            $coreModuleIds
+        )));
+
+        if (SchemaGuard::hasTable('tenant_modules') && SchemaGuard::hasTable('platform_modules')) {
+            $allModuleIds = DB::table('platform_modules')->pluck('id')->map(fn ($id) => (string) $id)->all();
+            $now = now();
+
+            foreach ($allModuleIds as $moduleId) {
+                $isActive = in_array($moduleId, $finalModules, true);
+                $exists = DB::table('tenant_modules')
+                    ->where('tenant_id', $tenantId)
+                    ->where('module_id', $moduleId)
+                    ->exists();
+
+                if ($exists) {
+                    DB::table('tenant_modules')
+                        ->where('tenant_id', $tenantId)
+                        ->where('module_id', $moduleId)
+                        ->update([
+                            'is_active' => $isActive,
+                            'activated_by' => $isActive ? $actorId : null,
+                            'activated_at' => $isActive ? $now : null,
+                            'updated_at' => $now,
+                        ]);
+                } elseif ($isActive) {
+                    DB::table('tenant_modules')->insert([
+                        'tenant_id' => $tenantId,
+                        'module_id' => $moduleId,
+                        'is_active' => true,
+                        'activated_by' => $actorId,
+                        'activated_at' => $now,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
+                }
+            }
+        }
+
+        Cache::forget(ModuleEntitlementService::TENANT_CACHE_PREFIX.$tenantId);
+
+        return $finalModules;
     }
 }

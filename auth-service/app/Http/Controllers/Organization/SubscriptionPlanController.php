@@ -90,6 +90,7 @@ class SubscriptionPlanController extends Controller
                 'maxRegisters' => (int) $row->max_registers,
                 'maxStaff' => (int) $row->max_users,
                 'modulesIncluded' => array_values($features['modules_included'] ?? []),
+                'module_keys' => array_values($features['module_keys'] ?? []),
                 'activeTenantsCount' => $activeTenants,
             ];
         })->values();
@@ -98,6 +99,7 @@ class SubscriptionPlanController extends Controller
             'success' => true,
             'data' => $plans,
             'currencies' => $this->availableCurrencies(),
+            'available_modules' => $this->availablePlatformModules(),
             'summary' => [
                 'total_plans' => $plans->count(),
                 'active_plans' => $plans->where('is_active', true)->count(),
@@ -126,6 +128,43 @@ class SubscriptionPlanController extends Controller
         }
 
         return ['USD', 'KHR', 'EUR', 'SGD'];
+    }
+
+    protected function availablePlatformModules(): array
+    {
+        try {
+            return DB::table('platform_modules')
+                ->where('is_active', true)
+                ->orderBy('sort_order')
+                ->orderBy('name')
+                ->get(['id', 'name', 'category', 'is_core'])
+                ->map(fn ($m) => [
+                    'module_key' => (string) $m->id,
+                    'name' => (string) $m->name,
+                    'category' => (string) $m->category,
+                    'is_core' => (bool) $m->is_core,
+                ])
+                ->values()
+                ->all();
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    protected function syncPlanModulesPivot(int $planId, array $moduleKeys): void
+    {
+        try {
+            DB::table('subscription_plan_modules')->where('plan_id', $planId)->delete();
+            if (! empty($moduleKeys)) {
+                $rows = array_map(fn ($key) => [
+                    'plan_id' => $planId,
+                    'module_id' => (string) $key,
+                ], array_values(array_unique($moduleKeys)));
+                DB::table('subscription_plan_modules')->insert($rows);
+            }
+        } catch (\Throwable) {
+            // Pivot table may be absent in minimal test schemas
+        }
     }
 
     /**
@@ -157,6 +196,7 @@ class SubscriptionPlanController extends Controller
                 'maxRegisters' => (int) $row->max_registers,
                 'maxStaff' => (int) $row->max_users,
                 'modulesIncluded' => array_values($features['modules_included'] ?? []),
+                'module_keys' => array_values($features['module_keys'] ?? []),
                 'activeTenantsCount' => 0,
             ];
         })->values();
@@ -184,6 +224,8 @@ class SubscriptionPlanController extends Controller
             'maxRegisters' => ['required', 'integer', 'min:1'],
             'maxStaff' => ['required', 'integer', 'min:1'],
             'modulesIncluded' => ['nullable', 'array'],
+            'module_keys' => ['nullable', 'array'],
+            'module_keys.*' => ['string', 'exists:platform_modules,id'],
             'popular' => ['nullable', 'boolean'],
             'is_active' => ['nullable', 'boolean'],
         ]);
@@ -195,6 +237,7 @@ class SubscriptionPlanController extends Controller
 
         $priceMonthly = (float) $validated['priceMonthly'];
         $priceAnnual = (float) ($validated['priceAnnual'] ?? ($priceMonthly * 10));
+        $moduleKeys = array_values(array_unique(array_map('strval', $validated['module_keys'] ?? [])));
 
         $id = DB::table('subscription_plans')->insertGetId([
             'uuid' => (string) Str::uuid(),
@@ -208,6 +251,7 @@ class SubscriptionPlanController extends Controller
                 'price_annual' => $priceAnnual,
                 'popular' => (bool) ($validated['popular'] ?? false),
                 'modules_included' => $validated['modulesIncluded'] ?? [],
+                'module_keys' => $moduleKeys,
             ]),
             'max_outlets' => $validated['maxOutlets'],
             'max_registers' => $validated['maxRegisters'],
@@ -216,6 +260,10 @@ class SubscriptionPlanController extends Controller
             'created_at' => now(),
             'updated_at' => now(),
         ]);
+
+        if (! empty($moduleKeys)) {
+            $this->syncPlanModulesPivot($id, $moduleKeys);
+        }
 
         return response()->json([
             'success' => true,
@@ -245,6 +293,8 @@ class SubscriptionPlanController extends Controller
             'maxRegisters' => ['sometimes', 'required', 'integer', 'min:1'],
             'maxStaff' => ['sometimes', 'required', 'integer', 'min:1'],
             'modulesIncluded' => ['nullable', 'array'],
+            'module_keys' => ['nullable', 'array'],
+            'module_keys.*' => ['string', 'exists:platform_modules,id'],
             'popular' => ['nullable', 'boolean'],
             'is_active' => ['nullable', 'boolean'],
         ]);
@@ -261,6 +311,11 @@ class SubscriptionPlanController extends Controller
         }
         if (array_key_exists('modulesIncluded', $validated)) {
             $features['modules_included'] = $validated['modulesIncluded'] ?? [];
+        }
+        if (array_key_exists('module_keys', $validated)) {
+            $moduleKeys = array_values(array_unique(array_map('strval', $validated['module_keys'] ?? [])));
+            $features['module_keys'] = $moduleKeys;
+            $this->syncPlanModulesPivot((int) $plan->id, $moduleKeys);
         }
 
         DB::table('subscription_plans')->where('id', $plan->id)->update([

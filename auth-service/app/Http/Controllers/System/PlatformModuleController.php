@@ -421,4 +421,70 @@ class PlatformModuleController extends Controller
             'message' => "Module '{$module->name}' deleted successfully.",
         ]);
     }
+
+    /**
+     * Get live diagnostics and dependency prerequisites for a platform module.
+     * GET /api/v1/super-admin/platform-modules/{id}/diagnostics
+     */
+    public function diagnostics(string $id)
+    {
+        $module = DB::table('platform_modules')->where('id', $id)->first();
+        if (! $module) {
+            return response()->json(['success' => false, 'message' => 'Module not found.'], 404);
+        }
+
+        $activeTenants = 0;
+        if (SchemaGuard::hasTable('tenant_modules')) {
+            $activeTenants = (int) DB::table('tenant_modules')
+                ->where('module_id', $id)
+                ->where('is_active', true)
+                ->count();
+        }
+        if ($activeTenants === 0 && SchemaGuard::hasTable('tenants')) {
+            foreach (DB::table('tenants')->select('enabled_modules')->get() as $t) {
+                $decoded = is_string($t->enabled_modules) ? json_decode($t->enabled_modules, true) : $t->enabled_modules;
+                if (is_array($decoded) && in_array($id, $decoded, true)) {
+                    $activeTenants++;
+                }
+            }
+        }
+
+        $requests24h = 0;
+        $errors24h = 0;
+        if (SchemaGuard::hasTable('api_request_logs')) {
+            $since = now()->subDay();
+            $requests24h = (int) DB::table('api_request_logs')
+                ->where('created_at', '>=', $since)
+                ->where('path', 'like', '%'.$id.'%')
+                ->count();
+            $errors24h = (int) DB::table('api_request_logs')
+                ->where('created_at', '>=', $since)
+                ->where('path', 'like', '%'.$id.'%')
+                ->where('status_code', '>=', 500)
+                ->count();
+        }
+
+        $prerequisiteMap = [
+            'pos' => ['inventory', 'crm'],
+            'cashier' => ['pos'],
+            'financial' => ['pos', 'inventory'],
+            'bill-subscription' => ['organization'],
+        ];
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'module_id' => (string) $module->id,
+                'name' => (string) $module->name,
+                'category' => (string) $module->category,
+                'is_active' => (bool) $module->is_active,
+                'is_core' => (bool) $module->is_core,
+                'active_tenants' => $activeTenants,
+                'requests_24h' => $requests24h,
+                'errors_24h' => $errors24h,
+                'service_status' => $module->is_active ? 'healthy' : 'disabled',
+                'prerequisites' => $prerequisiteMap[$id] ?? ['auth-service'],
+            ],
+        ]);
+    }
 }

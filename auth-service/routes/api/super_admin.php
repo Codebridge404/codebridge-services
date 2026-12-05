@@ -51,6 +51,7 @@ Route::middleware('role:super_admin')->prefix('super-admin')->group(function () 
 
     // Platform Modules Master CRUD Management
     Route::get('/platform-modules', [PlatformModuleController::class, 'index']);
+    Route::get('/platform-modules/{id}/diagnostics', [PlatformModuleController::class, 'diagnostics']);
     Route::post('/platform-modules', [PlatformModuleController::class, 'store']);
     Route::put('/platform-modules/{id}', [PlatformModuleController::class, 'update']);
     Route::delete('/platform-modules/{id}', [PlatformModuleController::class, 'destroy']);
@@ -58,6 +59,11 @@ Route::middleware('role:super_admin')->prefix('super-admin')->group(function () 
     // Platform Maintenance Mode & Scheduled Downtime
     Route::get('/maintenance', [MaintenanceController::class, 'show']);
     Route::put('/maintenance', [MaintenanceController::class, 'update']);
+
+    // System Command & Emergency Lockdown Controls
+    Route::post('/lockdown/force-logout', [MaintenanceController::class, 'forceLogoutAll']);
+    Route::post('/lockdown/freeze-checkouts', [MaintenanceController::class, 'toggleFreezeCheckouts']);
+    Route::post('/lockdown/broadcast', [MaintenanceController::class, 'emergencyBroadcast']);
 
     // Platform IP Allowlist, Rate-Limit & WAF Rules
     Route::get('/security/ip-rules', [IpRuleController::class, 'index']);

@@ -32,6 +32,9 @@ class UpdateSubscriptionRequest extends FormRequest
             'max_outlets' => ['nullable', 'integer', 'min:1'],
             'max_registers' => ['nullable', 'integer', 'min:1'],
             'max_users' => ['nullable', 'integer', 'min:1'],
+            'module_keys' => ['nullable', 'array'],
+            'module_keys.*' => ['string', 'exists:platform_modules,id'],
+            'sync_modules' => ['nullable', 'boolean'],
             'notes' => ['nullable', 'string', 'max:500'],
         ];
     }

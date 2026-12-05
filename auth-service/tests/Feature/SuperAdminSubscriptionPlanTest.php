@@ -9,9 +9,11 @@
 namespace Tests\Feature;
 
 use App\Models\Auth\User;
+use App\Models\Organization\Tenant;
 use Database\Seeders\ClientTierSeeder;
 use Database\Seeders\SubscriptionPlanSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -35,6 +37,42 @@ class SuperAdminSubscriptionPlanTest extends TestCase
         $this->seed(ClientTierSeeder::class);
         $this->seed(SubscriptionPlanSeeder::class);
 
+        DB::table('platform_modules')->insert([
+            [
+                'id' => 'pos',
+                'name' => 'Point of Sale',
+                'category' => 'Commerce',
+                'description' => 'POS Terminal',
+                'icon' => 'ShoppingCart',
+                'href' => '/pos/dashboard',
+                'is_core' => false,
+                'is_active' => true,
+                'sort_order' => 1,
+            ],
+            [
+                'id' => 'inventory',
+                'name' => 'Inventory',
+                'category' => 'Operations',
+                'description' => 'Inventory Management',
+                'icon' => 'Boxes',
+                'href' => '/inventory/dashboard',
+                'is_core' => false,
+                'is_active' => true,
+                'sort_order' => 2,
+            ],
+            [
+                'id' => 'bill-subscription',
+                'name' => 'Subscription Tracker',
+                'category' => 'Finance',
+                'description' => 'Core Billing Utility',
+                'icon' => 'Zap',
+                'href' => '/subscription',
+                'is_core' => true,
+                'is_active' => true,
+                'sort_order' => 3,
+            ],
+        ]);
+
         // Dynamic Client Tiers CRUD
         $tierRes = $this->postJson('/api/v1/super-admin/client-tiers', [
             'name' => 'VIP Franchise',
@@ -49,9 +87,10 @@ class SuperAdminSubscriptionPlanTest extends TestCase
 
         $this->getJson('/api/v1/super-admin/subscription-plans')
             ->assertOk()
-            ->assertJsonPath('summary.total_plans', 4);
+            ->assertJsonPath('summary.total_plans', 4)
+            ->assertJsonCount(3, 'available_modules');
 
-        // Create new plan mapped to the dynamically created tier + custom currency
+        // Create new plan mapped to the dynamically created tier + custom currency + bundled modules
         $createRes = $this->postJson('/api/v1/super-admin/subscription-plans', [
             'name' => 'Custom Franchise',
             'tier_code' => 'vip_franchise',
@@ -61,11 +100,33 @@ class SuperAdminSubscriptionPlanTest extends TestCase
             'maxOutlets' => 25,
             'maxRegisters' => 100,
             'maxStaff' => 250,
-            'modulesIncluded' => ['POS System', 'Inventory', 'HRM'],
+            'modulesIncluded' => ['POS System', 'Inventory'],
+            'module_keys' => ['pos', 'inventory'],
             'popular' => true,
         ])->assertCreated();
 
         $planId = $createRes->json('data.id');
+
+        // Assign plan to a tenant and verify enabled_modules + tenant_modules sync (including core module)
+        $tenant = Tenant::create([
+            'uuid' => (string) Str::uuid(),
+            'name' => 'Acme Retail',
+            'slug' => 'acme-retail',
+            'client_tier' => 'free_personal',
+            'status' => 'active',
+        ]);
+
+        $this->putJson("/api/v1/super-admin/tenants/{$tenant->id}/subscription", [
+            'plan_name' => 'Custom Franchise',
+            'billing_cycle' => 'quarterly',
+            'price' => 299,
+            'currency' => 'KHR',
+            'client_tier' => 'vip_franchise',
+        ])->assertOk();
+
+        $syncedModules = json_decode((string) DB::table('tenants')->where('id', $tenant->id)->value('enabled_modules'), true);
+        $this->assertEqualsCanonicalizing(['pos', 'inventory', 'bill-subscription'], $syncedModules);
+        $this->assertTrue((bool) DB::table('tenant_modules')->where('tenant_id', $tenant->id)->where('module_id', 'pos')->value('is_active'));
 
         // Update plan
         $this->putJson("/api/v1/super-admin/subscription-plans/{$planId}", [
