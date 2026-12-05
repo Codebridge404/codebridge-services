@@ -1,6 +1,5 @@
 <?php
 
-use App\Support\SchemaGuard;
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
@@ -9,19 +8,19 @@ return new class extends Migration
 {
     public function up(): void
     {
-        if (Schema::hasTable('users') && ! SchemaGuard::hasColumn('users', 'token_version')) {
+        if (Schema::hasTable('users') && ! Schema::hasColumn('users', 'token_version')) {
             Schema::table('users', function (Blueprint $table) {
                 $table->unsignedBigInteger('token_version')->default(1)->after('session_inactivity_days');
             });
         }
 
-        if (Schema::hasTable('tenants') && ! SchemaGuard::hasColumn('tenants', 'status_version')) {
+        if (Schema::hasTable('tenants') && ! Schema::hasColumn('tenants', 'status_version')) {
             Schema::table('tenants', function (Blueprint $table) {
                 $table->unsignedBigInteger('status_version')->default(1)->after('status');
             });
         }
 
-        if (Schema::hasTable('platform_maintenance_settings') && ! SchemaGuard::hasColumn('platform_maintenance_settings', 'version')) {
+        if (Schema::hasTable('platform_maintenance_settings') && ! Schema::hasColumn('platform_maintenance_settings', 'version')) {
             Schema::table('platform_maintenance_settings', function (Blueprint $table) {
                 $table->unsignedBigInteger('version')->default(1)->after('block_mutations');
             });
@@ -29,10 +28,10 @@ return new class extends Migration
 
         if (Schema::hasTable('platform_modules')) {
             Schema::table('platform_modules', function (Blueprint $table) {
-                if (! SchemaGuard::hasColumn('platform_modules', 'required_services')) {
+                if (! Schema::hasColumn('platform_modules', 'required_services')) {
                     $table->json('required_services')->nullable()->after('is_core');
                 }
-                if (! SchemaGuard::hasColumn('platform_modules', 'prerequisites')) {
+                if (! Schema::hasColumn('platform_modules', 'prerequisites')) {
                     $table->json('prerequisites')->nullable()->after('required_services');
                 }
             });
@@ -64,8 +63,8 @@ return new class extends Migration
         if (Schema::hasTable('platform_modules')) {
             Schema::table('platform_modules', function (Blueprint $table) {
                 $cols = array_values(array_filter([
-                    SchemaGuard::hasColumn('platform_modules', 'required_services') ? 'required_services' : null,
-                    SchemaGuard::hasColumn('platform_modules', 'prerequisites') ? 'prerequisites' : null,
+                    Schema::hasColumn('platform_modules', 'required_services') ? 'required_services' : null,
+                    Schema::hasColumn('platform_modules', 'prerequisites') ? 'prerequisites' : null,
                 ]));
                 if ($cols !== []) {
                     $table->dropColumn($cols);
@@ -73,15 +72,15 @@ return new class extends Migration
             });
         }
 
-        if (Schema::hasTable('platform_maintenance_settings') && SchemaGuard::hasColumn('platform_maintenance_settings', 'version')) {
+        if (Schema::hasTable('platform_maintenance_settings') && Schema::hasColumn('platform_maintenance_settings', 'version')) {
             Schema::table('platform_maintenance_settings', fn (Blueprint $table) => $table->dropColumn('version'));
         }
 
-        if (Schema::hasTable('tenants') && SchemaGuard::hasColumn('tenants', 'status_version')) {
+        if (Schema::hasTable('tenants') && Schema::hasColumn('tenants', 'status_version')) {
             Schema::table('tenants', fn (Blueprint $table) => $table->dropColumn('status_version'));
         }
 
-        if (Schema::hasTable('users') && SchemaGuard::hasColumn('users', 'token_version')) {
+        if (Schema::hasTable('users') && Schema::hasColumn('users', 'token_version')) {
             Schema::table('users', fn (Blueprint $table) => $table->dropColumn('token_version'));
         }
     }
