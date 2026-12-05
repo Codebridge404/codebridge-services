@@ -169,7 +169,12 @@ return [
     |
     */
 
-    'secure' => env('SESSION_SECURE_COOKIE'),
+    'secure' => env(
+        'SESSION_SECURE_COOKIE',
+        (str_starts_with((string) env('APP_URL', ''), 'https://') || in_array(env('APP_ENV', 'local'), ['production', 'staging'], true))
+            ? true
+            : null
+    ),
 
     /*
     |--------------------------------------------------------------------------
@@ -199,7 +204,12 @@ return [
     |
     */
 
-    'same_site' => env('SESSION_SAME_SITE', 'lax'),
+    'same_site' => env(
+        'SESSION_SAME_SITE',
+        (str_starts_with((string) env('APP_URL', ''), 'https://') || in_array(env('APP_ENV', 'local'), ['production', 'staging'], true))
+            ? 'none'
+            : 'lax'
+    ),
 
     /*
     |--------------------------------------------------------------------------
