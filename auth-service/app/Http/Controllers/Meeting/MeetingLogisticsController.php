@@ -16,14 +16,20 @@ use Illuminate\Support\Str;
  * [BD-0069] Meeting Resource Allocation & Equipment Logistics Controller
  *
  * @ticket BD-0069
+ *
  * @component auth-service
+ *
  * @file codebridge-services/auth-service/app/Http/Controllers/Api/V1/MeetingLogisticsController.php
+ *
  * @related-model DB table meeting_logistics, App\Models\Organization\Outlet
+ *
  * @entry-point MeetingLogisticsController::index(), reserve(), release()
+ *
  * @routes
  *  - GET  /api/v1/meeting-logistics
  *  - POST /api/v1/meetings/{meeting_id}/logistics/reserve
  *  - POST /api/v1/meetings/{meeting_id}/logistics/release
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -65,7 +71,7 @@ class MeetingLogisticsController extends Controller
         $tenantId = $user?->tenant_id;
 
         $query = DB::table('meeting_materials');
-        if ($user && $user->role !== 'super_admin' && !empty($tenantId)) {
+        if ($user && $user->role !== 'super_admin' && ! empty($tenantId)) {
             $query->where(function ($q) use ($tenantId) {
                 $q->where('tenant_id', $tenantId)->orWhereNull('tenant_id');
             });
@@ -74,7 +80,7 @@ class MeetingLogisticsController extends Controller
         $materials = $query->orderBy('name', 'asc')->get();
 
         // Seed default corporate materials if empty
-        if ($materials->isEmpty() && !empty($tenantId)) {
+        if ($materials->isEmpty() && ! empty($tenantId)) {
             $defaults = [
                 ['name' => '4K Ultra-HD Mobile Projector', 'material_type' => 'audio_visual', 'total_quantity' => 4],
                 ['name' => 'Jabra Wireless Conference Speakerphone', 'material_type' => 'audio_visual', 'total_quantity' => 6],
@@ -98,11 +104,25 @@ class MeetingLogisticsController extends Controller
             $materials = DB::table('meeting_materials')->where('tenant_id', $tenantId)->get();
         }
 
-        $materials = $materials->map(function ($m) {
+        $activeAllocations = DB::table('meeting_material_allocations as ma')
+            ->join('meetings as m', 'ma.meeting_id', '=', 'm.id')
+            ->when($tenantId, fn ($q) => $q->where('m.tenant_id', $tenantId))
+            ->whereIn('m.status', ['scheduled', 'in_progress', 'pending_approval'])
+            ->select('ma.material_id', DB::raw('SUM(ma.quantity_allocated) as allocated_qty'))
+            ->groupBy('ma.material_id')
+            ->pluck('allocated_qty', 'ma.material_id');
+
+        $materials = $materials->map(function ($m) use ($activeAllocations) {
             $m->category = $m->material_type ?? 'audio_visual';
             $m->quantity_total = (int) ($m->total_quantity ?? 1);
             $m->quantity_available = (int) ($m->quantity_available ?? 0);
+            $m->available_quantity = $m->quantity_available;
+            $m->allocated_quantity = (int) ($activeAllocations[$m->id] ?? 0);
+            $m->stock_status = $m->quantity_available <= 0
+                ? 'out_of_stock'
+                : ($m->quantity_available <= max(1, (int) floor($m->quantity_total * 0.25)) ? 'low_stock' : 'in_stock');
             $m->status = ($m->is_operational ?? 1) ? 'active' : 'inactive';
+
             return $m;
         });
 
@@ -151,7 +171,7 @@ class MeetingLogisticsController extends Controller
     public function updateMaterial(UpdateMaterialRequest $request, $id)
     {
         $item = DB::table('meeting_materials')->where('id', $id)->first();
-        if (!$item) {
+        if (! $item) {
             return response()->json(['status' => 'error', 'message' => 'Material not found.'], 404);
         }
 
@@ -195,6 +215,7 @@ class MeetingLogisticsController extends Controller
     public function destroyMaterial($id)
     {
         DB::table('meeting_materials')->where('id', $id)->delete();
+
         return response()->json(['status' => 'success', 'message' => 'Material removed successfully.']);
     }
 
@@ -207,9 +228,9 @@ class MeetingLogisticsController extends Controller
         $user = $request->user();
         $tenantId = $user?->tenant_id;
 
-        if (!SchemaGuard::hasTable('meeting_staff')) {
+        if (! SchemaGuard::hasTable('meeting_staff')) {
             $query = DB::table('employees as e');
-            if ($user && $user->role !== 'super_admin' && !empty($tenantId)) {
+            if ($user && $user->role !== 'super_admin' && ! empty($tenantId)) {
                 $query->where('e.tenant_id', $tenantId);
             }
             $staff = $query->select(
@@ -219,11 +240,12 @@ class MeetingLogisticsController extends Controller
                 'e.phone',
                 'e.status'
             )->get();
+
             return response()->json(['status' => 'success', 'data' => $staff]);
         }
 
         $query = DB::table('meeting_staff');
-        if ($user && $user->role !== 'super_admin' && !empty($tenantId)) {
+        if ($user && $user->role !== 'super_admin' && ! empty($tenantId)) {
             $query->where(function ($q) use ($tenantId) {
                 $q->where('tenant_id', $tenantId)->orWhereNull('tenant_id');
             });
@@ -232,7 +254,7 @@ class MeetingLogisticsController extends Controller
         $staff = $query->orderBy('name', 'asc')->get();
 
         // Seed default corporate support staff if empty
-        if ($staff->isEmpty() && !empty($tenantId)) {
+        if ($staff->isEmpty() && ! empty($tenantId)) {
             $defaults = [
                 ['name' => 'Vannak Ouk', 'role' => 'technician', 'phone' => '+855 12 889 001', 'status' => 'active'],
                 ['name' => 'Sreymom Pich', 'role' => 'facilitator', 'phone' => '+855 15 442 331', 'status' => 'active'],
@@ -276,6 +298,7 @@ class MeetingLogisticsController extends Controller
         ]);
 
         $staff = DB::table('meeting_staff')->where('id', $id)->first();
+
         return response()->json(['status' => 'success', 'message' => 'Support staff member registered.', 'data' => $staff], 201);
     }
 
@@ -289,6 +312,7 @@ class MeetingLogisticsController extends Controller
 
         DB::table('meeting_staff')->where('id', $id)->update(array_merge($validated, ['updated_at' => now()]));
         $fresh = DB::table('meeting_staff')->where('id', $id)->first();
+
         return response()->json(['status' => 'success', 'message' => 'Staff record updated.', 'data' => $fresh]);
     }
 
@@ -299,6 +323,62 @@ class MeetingLogisticsController extends Controller
     public function destroyStaff($id)
     {
         DB::table('meeting_staff')->where('id', $id)->delete();
+
         return response()->json(['status' => 'success', 'message' => 'Staff member removed from roster.']);
+    }
+
+    /**
+     * [Phase 3 #20] Meeting <-> Inventory Consumable & AV Asset Live Stock Reconciliation.
+     * POST /api/v1/meetings/materials/{id}/sync-inventory
+     */
+    public function syncInventory(Request $request, $id)
+    {
+        $user = $request->user();
+        $tenantId = $user?->tenant_id;
+
+        $material = DB::table('meeting_materials')
+            ->where('id', $id)
+            ->when($tenantId, fn ($q) => $q->where(function ($sub) use ($tenantId) {
+                $sub->where('tenant_id', $tenantId)->orWhereNull('tenant_id');
+            }))
+            ->first();
+
+        if (! $material) {
+            return response()->json(['status' => 'error', 'message' => 'Material not found.'], 404);
+        }
+
+        $activeAllocated = (int) DB::table('meeting_material_allocations as ma')
+            ->join('meetings as m', 'ma.meeting_id', '=', 'm.id')
+            ->when($tenantId, fn ($q) => $q->where('m.tenant_id', $tenantId))
+            ->where('ma.material_id', $material->id)
+            ->whereIn('m.status', ['scheduled', 'in_progress', 'pending_approval'])
+            ->sum('ma.quantity_allocated');
+
+        $totalQty = (int) ($material->total_quantity ?? 0);
+        $reconciledAvailable = max(0, $totalQty - $activeAllocated);
+
+        DB::table('meeting_materials')
+            ->where('id', $material->id)
+            ->update([
+                'quantity_available' => $reconciledAvailable,
+                'updated_at' => now(),
+            ]);
+
+        $stockStatus = $reconciledAvailable <= 0
+            ? 'out_of_stock'
+            : ($reconciledAvailable <= max(1, (int) floor($totalQty * 0.25)) ? 'low_stock' : 'in_stock');
+
+        return response()->json([
+            'status' => 'success',
+            'message' => "Inventory reconciled for '{$material->name}'.",
+            'data' => [
+                'material_id' => $material->id,
+                'total_quantity' => $totalQty,
+                'allocated_quantity' => $activeAllocated,
+                'available_quantity' => $reconciledAvailable,
+                'stock_status' => $stockStatus,
+                'synced_at' => now()->toIso8601String(),
+            ],
+        ]);
     }
 }

@@ -1,7 +1,14 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-05
+ * Task: Meeting Management Phase 2-4 Request Validation
+ */
+
 namespace App\Http\Requests\Meeting;
 
+use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Foundation\Http\FormRequest;
 
 class UpdateMeetingRequest extends FormRequest
@@ -17,7 +24,7 @@ class UpdateMeetingRequest extends FormRequest
     /**
      * Get the validation rules that apply to the request.
      *
-     * @return array<string, \Illuminate\Contracts\Validation\ValidationRule|array<mixed>|string>
+     * @return array<string, ValidationRule|array<mixed>|string>
      */
     public function rules(): array
     {
@@ -27,6 +34,11 @@ class UpdateMeetingRequest extends FormRequest
             'start_time' => ['sometimes', 'date'],
             'end_time' => ['sometimes', 'date', 'after:start_time'],
             'room_id' => ['sometimes', 'integer'],
+            'meeting_link' => ['nullable', 'url:http,https', 'max:500'],
+            'video_provider' => ['nullable', 'string', 'in:none,google_meet,zoom,ms_teams,custom'],
+            'catering_budget' => ['nullable', 'numeric', 'min:0', 'max:1000000'],
+            'cost_center' => ['nullable', 'string', 'max:120'],
+            'timezone' => ['nullable', 'string', 'max:64'],
         ];
     }
 }

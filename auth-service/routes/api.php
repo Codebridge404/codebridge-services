@@ -61,6 +61,7 @@ Route::prefix('v1')->group(function () {
         require __DIR__.'/api/api_keys.php';
         require __DIR__.'/api/api_clients.php';
         require __DIR__.'/api/organization.php';
+        require __DIR__.'/api/notifications.php';
         require __DIR__.'/api/notification_providers.php';
         require __DIR__.'/api/crm.php';
         require __DIR__.'/api/security_events.php';

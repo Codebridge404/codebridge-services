@@ -17,6 +17,10 @@ use Illuminate\Support\Facades\Route;
 |--------------------------------------------------------------------------
 */
 Route::get('/meetings/stats', [MeetingController::class, 'stats']);
+Route::get('/meetings/analytics/costs', [MeetingController::class, 'analyticsCosts']);
+Route::get('/meetings/analytics/catering', [MeetingController::class, 'cateringBudgetSummary']);
+Route::get('/meetings/hrm-availability', [MeetingController::class, 'hrmAvailability']);
+Route::get('/hrm/availability', [MeetingController::class, 'hrmAvailability']);
 Route::get('/meetings', [MeetingController::class, 'index']);
 Route::post('/meetings', [MeetingController::class, 'store']);
 // MMS Governance & Specific Meeting by ID
@@ -25,6 +29,14 @@ Route::whereNumber('id')->group(function () {
     Route::put('/meetings/{id}', [MeetingController::class, 'update']);
     Route::delete('/meetings/{id}', [MeetingController::class, 'destroy']);
     Route::post('/meetings/{id}/check-in', [MeetingController::class, 'checkIn']);
+    Route::post('/meetings/{id}/check-in-badge', [MeetingController::class, 'checkInBadge']);
+    Route::post('/meetings/{id}/provision-video', [MeetingController::class, 'provisionVideoLink']);
+    Route::post('/meetings/{id}/post-expense', [MeetingController::class, 'postExpense']);
+    Route::get('/meetings/{id}/feedback', [MeetingController::class, 'getFeedback']);
+    Route::post('/meetings/{id}/feedback', [MeetingController::class, 'submitFeedback']);
+    Route::get('/meetings/{id}/visitor-passes', [MeetingController::class, 'visitorPasses']);
+    Route::post('/meetings/{id}/visitor-passes', [MeetingController::class, 'issueVisitorPass']);
+    Route::post('/meetings/{id}/ai-summarize', [MeetingController::class, 'aiSummarize']);
     Route::get('/meetings/{id}/ics', [MeetingController::class, 'exportIcs']);
 
     Route::patch('/meetings/{id}/approve', [MeetingController::class, 'approve']);
@@ -51,6 +63,7 @@ Route::put('/meeting-rooms/{id}', [MeetingRoomController::class, 'update']);
 Route::delete('/meeting-rooms/{id}', [MeetingRoomController::class, 'destroy']);
 
 Route::post('/meetings/recurring/preview', [MeetingController::class, 'previewRecurring']);
+Route::post('/meetings/visitor-passes/{passCode}/check-in', [MeetingController::class, 'checkInVisitorPass']);
 Route::get('/meetings/actions/my', [MeetingActionItemController::class, 'myActions']);
 Route::patch('/meetings/actions/{id}/status', [MeetingActionItemController::class, 'updateStatus']);
 Route::delete('/meetings/actions/{id}', [MeetingActionItemController::class, 'destroy']);
@@ -59,6 +72,7 @@ Route::delete('/meetings/actions/{id}', [MeetingActionItemController::class, 'de
 Route::get('/meetings/materials', [MeetingLogisticsController::class, 'getMaterials']);
 Route::post('/meetings/materials', [MeetingLogisticsController::class, 'storeMaterial']);
 Route::put('/meetings/materials/{id}', [MeetingLogisticsController::class, 'updateMaterial']);
+Route::post('/meetings/materials/{id}/sync-inventory', [MeetingLogisticsController::class, 'syncInventory']);
 Route::delete('/meetings/materials/{id}', [MeetingLogisticsController::class, 'deleteMaterial']);
 
 // Dedicated Support Staff Roster
