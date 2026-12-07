@@ -183,33 +183,55 @@ class SharedSecurityStateService
             return false;
         }
 
-        $wroteAny = false;
-        $stores = array_filter([Cache::store(), self::sharedStore()]);
+        $localOk = self::writeToStore(Cache::store(), $key, $version, $payload, $entityType, $entityId);
 
-        foreach ($stores as $store) {
-            try {
-                $existing = $store->get($key);
-                if (is_array($existing) && isset($existing['version']) && (int) $existing['version'] > $version) {
-                    // Reject stale out-of-order event
-                    $wroteAny = true;
-                    continue;
-                }
-                $store->put($key, $payload, self::TTL_SECONDS);
-                $wroteAny = true;
-            } catch (\Throwable $e) {
-                Log::warning('Security state Redis write failed.', [
-                    'entity_type' => $entityType,
-                    'entity_id' => $entityId,
-                    'error' => $e->getMessage(),
-                ]);
+        $sharedRequired = (bool) config('cache.stores.revocation.enabled', false) || config('cache.default') === 'redis';
+        if ($sharedRequired) {
+            $sharedStore = self::sharedStore();
+            if (! $sharedStore) {
+                return false;
             }
+
+            $sharedOk = self::writeToStore($sharedStore, $key, $version, $payload, $entityType, $entityId);
+            if (! $sharedOk) {
+                return false;
+            }
+
+            self::publishInvalidationSignal($entityType, $entityId, $version);
+
+            return true;
         }
 
-        if ($wroteAny) {
+        if ($localOk) {
             self::publishInvalidationSignal($entityType, $entityId, $version);
         }
 
-        return $wroteAny;
+        return $localOk;
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    private static function writeToStore(Repository $store, string $key, int $version, array $payload, string $entityType, string $entityId): bool
+    {
+        try {
+            $existing = $store->get($key);
+            if (is_array($existing) && isset($existing['version']) && (int) $existing['version'] > $version) {
+                // Reject stale out-of-order event
+                return true;
+            }
+            $store->put($key, $payload, self::TTL_SECONDS);
+
+            return true;
+        } catch (\Throwable $e) {
+            Log::warning('Security state Redis write failed.', [
+                'entity_type' => $entityType,
+                'entity_id' => $entityId,
+                'error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
     }
 
     public static function reconcilePendingOutbox(int $limit = 100): array

@@ -1,0 +1,28 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Services\Billing\PlatformSubscriptionPaymentService;
+use Illuminate\Console\Command;
+
+class ReconcilePlatformBillingCommand extends Command
+{
+    protected $signature = 'billing:reconcile-subscriptions {--grace-days=7 : Grace period days before suspending past_due subscriptions}';
+
+    protected $description = 'Expire stale pending subscription payments and apply grace-period/suspension rules';
+
+    public function handle(PlatformSubscriptionPaymentService $billingService): int
+    {
+        $graceDays = max(1, (int) $this->option('grace-days'));
+        $result = $billingService->reconcilePendingAndExpired($graceDays);
+
+        $this->info(sprintf(
+            'Billing reconciliation complete: expired_payments=%d, past_due=%d, suspended=%d',
+            $result['expired_payments'],
+            $result['past_due'],
+            $result['suspended']
+        ));
+
+        return self::SUCCESS;
+    }
+}

@@ -9,6 +9,7 @@
 namespace App\Http\Controllers\Subscription;
 
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\SubscriptionQuotaMiddleware;
 use App\Models\Subscription\SaasSubscription;
 use App\Services\Subscription\CatalogMatcherService;
 use App\Services\Subscription\SpendForecastService;
@@ -96,6 +97,19 @@ class SubscriptionEnterpriseController extends Controller
         ]);
 
         if ($validated['action'] === 'report') {
+            if (! empty($validated['saas_subscription_id'])) {
+                $subOwned = SaasSubscription::query()
+                    ->forTenant($tenantId)
+                    ->where('id', (int) $validated['saas_subscription_id'])
+                    ->exists();
+                if (! $subOwned) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Referenced subscription does not belong to the active tenant.',
+                    ], 422);
+                }
+            }
+
             $uuid = (string) Str::uuid();
             DB::table('saas_shadow_it_detections')->insert([
                 'uuid' => $uuid,
@@ -123,6 +137,19 @@ class SubscriptionEnterpriseController extends Controller
         }
 
         $newStatus = $validated['action'] === 'approve' ? 'approved' : 'deprovisioned';
+
+        if ($newStatus === 'approved') {
+            $quotaExceeded = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
+            if ($quotaExceeded) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                    'message' => 'Approving this Shadow IT item exceeds the Free Forever 5-subscription limit.',
+                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+                ], 402);
+            }
+        }
+
         DB::table('saas_shadow_it_detections')
             ->where('id', $detection->id)
             ->update([
@@ -244,6 +271,19 @@ class SubscriptionEnterpriseController extends Controller
             'currency' => ['nullable', 'string', 'size:3'],
             'saas_subscription_id' => ['nullable', 'integer'],
         ]);
+
+        if (! empty($validated['saas_subscription_id'])) {
+            $subOwned = SaasSubscription::query()
+                ->forTenant($tenantId)
+                ->where('id', (int) $validated['saas_subscription_id'])
+                ->exists();
+            if (! $subOwned) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Referenced subscription does not belong to the active tenant.',
+                ], 422);
+            }
+        }
 
         $uuid = (string) Str::uuid();
         $id = DB::table('saas_virtual_cards')->insertGetId([

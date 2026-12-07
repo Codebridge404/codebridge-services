@@ -246,10 +246,7 @@ class TenantModuleController extends Controller
             } else {
                 $subscription = DB::table('tenant_subscriptions')
                     ->where('tenant_id', $tenant->id)
-                    ->where(function ($q) {
-                        $q->where('status', 'active')
-                            ->orWhere('status', 'pending');
-                    })
+                    ->where('status', 'active')
                     ->where(function ($q) {
                         $q->whereNull('expires_at')
                             ->orWhere('expires_at', '>', now());

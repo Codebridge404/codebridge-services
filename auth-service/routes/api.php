@@ -36,6 +36,7 @@ Route::prefix('v1')->group(function () {
     */
     require __DIR__.'/api/auth.php';
     require __DIR__.'/api/internal.php';
+    require __DIR__.'/api/billing.php';
 
     /*
     |--------------------------------------------------------------------------
@@ -51,7 +52,7 @@ Route::prefix('v1')->group(function () {
     | Protected Routes (Authenticated via Sanctum)
     |--------------------------------------------------------------------------
     */
-    Route::middleware(['auth:sanctum', 'pos_scope', 'workspace'])->group(function () {
+    Route::middleware(['auth:sanctum', 'pos_scope', 'workspace', 'api_rate_limit:standard'])->group(function () {
         require __DIR__.'/api/users.php';
         require __DIR__.'/api/roles.php';
         require __DIR__.'/api/permissions.php';

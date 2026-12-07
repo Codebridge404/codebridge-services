@@ -1,0 +1,294 @@
+<?php
+
+namespace App\Http\Controllers\Billing;
+
+use App\Http\Controllers\Controller;
+use App\Http\Controllers\Security\AuditLogController;
+use App\Models\Billing\PaymentProviderAccount;
+use App\Models\Billing\SubscriptionBillingEvent;
+use App\Models\Billing\SubscriptionPayment;
+use App\Models\Organization\Tenant;
+use App\Services\Billing\PlatformSubscriptionPaymentService;
+use App\Services\PasskeyService;
+use App\Services\UserAuthorizationService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+
+class PlatformBillingController extends Controller
+{
+    public function __construct(
+        protected PlatformSubscriptionPaymentService $billingService
+    ) {}
+
+    /**
+     * View active/latest CodeBridge platform subscription, payment history, and billing timeline.
+     * GET /api/v1/billing/subscription
+     */
+    public function showSubscription(Request $request): JsonResponse
+    {
+        $tenantId = $this->getTenantId($request);
+        if (! $tenantId) {
+            return response()->json(['success' => false, 'message' => 'Tenant context is required.'], 422);
+        }
+
+        $subscription = DB::table('tenant_subscriptions')
+            ->where('tenant_id', (int) $tenantId)
+            ->orderByDesc('id')
+            ->first();
+
+        $payments = $subscription
+            ? SubscriptionPayment::where('tenant_subscription_id', $subscription->id)
+                ->orderByDesc('id')
+                ->limit(25)
+                ->get()
+            : collect();
+
+        $events = $subscription
+            ? SubscriptionBillingEvent::where('tenant_subscription_id', $subscription->id)
+                ->orderByDesc('id')
+                ->limit(25)
+                ->get()
+            : collect();
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'subscription' => $subscription,
+                'payments' => $payments,
+                'billing_events' => $events,
+            ],
+        ]);
+    }
+
+    /**
+     * Initiate a CodeBridge plan subscription checkout (pending payment; server sets price & currency).
+     * POST /api/v1/billing/checkout
+     */
+    public function initiateCheckout(Request $request): JsonResponse
+    {
+        $tenantId = $this->getTenantId($request);
+        if (! $tenantId) {
+            return response()->json(['success' => false, 'message' => 'Tenant context is required.'], 422);
+        }
+
+        $validated = $request->validate([
+            'plan_id' => ['required', 'integer'],
+            'provider_account_id' => ['required', 'integer'],
+        ]);
+
+        $tenant = Tenant::find((int) $tenantId);
+        $provider = PaymentProviderAccount::where('id', (int) $validated['provider_account_id'])
+            ->where('is_active', true)
+            ->first();
+
+        if (! $tenant || ! $provider) {
+            return response()->json(['success' => false, 'message' => 'Tenant or active payment provider not found.'], 404);
+        }
+
+        try {
+            $checkout = $this->billingService->initiateCheckout(
+                tenant: $tenant,
+                planId: (int) $validated['plan_id'],
+                providerAccount: $provider,
+                actorId: $request->user()?->id
+            );
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Checkout initiated. Complete payment with the provider to activate access.',
+            'data' => [
+                'tenant_subscription_id' => $checkout['tenant_subscription_id'],
+                'payment' => $checkout['payment'],
+            ],
+        ], 201);
+    }
+
+    /**
+     * List platform subscription payments for the active tenant.
+     * GET /api/v1/billing/payments
+     */
+    public function listPayments(Request $request): JsonResponse
+    {
+        $tenantId = $this->getTenantId($request);
+        if (! $tenantId) {
+            return response()->json(['success' => false, 'message' => 'Tenant context is required.'], 422);
+        }
+
+        $payments = SubscriptionPayment::query()
+            ->whereHas('tenantSubscription', fn ($q) => $q->where('tenant_id', (int) $tenantId))
+            ->orderByDesc('id')
+            ->limit(50)
+            ->get();
+
+        return response()->json(['success' => true, 'data' => $payments]);
+    }
+
+    /**
+     * Receive and verify an incoming payment provider webhook.
+     * POST /api/v1/billing/webhooks/{providerUuid}
+     */
+    public function handleProviderWebhook(Request $request, string $providerUuid): JsonResponse
+    {
+        $provider = PaymentProviderAccount::where('uuid', $providerUuid)
+            ->where('is_active', true)
+            ->first();
+
+        if (! $provider) {
+            return response()->json(['success' => false, 'message' => 'Provider account not found.'], 404);
+        }
+
+        $rawBody = $request->getContent();
+        $signature = $request->header('X-Signature') ?? $request->header('X-Webhook-Signature');
+
+        if (! $this->billingService->verifyWebhookSignature($provider, $rawBody, $signature)) {
+            return response()->json([
+                'success' => false,
+                'code' => 'INVALID_WEBHOOK_SIGNATURE',
+                'message' => 'Webhook signature verification failed.',
+            ], 401);
+        }
+
+        $payload = json_decode($rawBody, true);
+        if (! is_array($payload)) {
+            return response()->json(['success' => false, 'message' => 'Invalid JSON webhook payload.'], 400);
+        }
+
+        $eventId = (string) ($payload['event_id'] ?? '');
+        $eventType = (string) ($payload['event_type'] ?? 'payment.update');
+
+        if ($eventId === '') {
+            return response()->json(['success' => false, 'message' => 'event_id is required.'], 422);
+        }
+
+        $result = $this->billingService->processWebhookEvent(
+            providerAccount: $provider,
+            eventId: $eventId,
+            eventType: $eventType,
+            payload: $payload,
+            signature: $signature
+        );
+
+        return response()->json(['success' => true, 'data' => $result]);
+    }
+
+    /**
+     * List configured platform payment provider accounts (secrets hidden).
+     * GET /api/v1/super-admin/billing/providers
+     */
+    public function listProviders(Request $request): JsonResponse
+    {
+        if (! UserAuthorizationService::hasPlatformSuperAdminRole($request->user())) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        }
+
+        $providers = PaymentProviderAccount::orderByDesc('id')->get();
+
+        return response()->json(['success' => true, 'data' => $providers]);
+    }
+
+    /**
+     * Create a platform payment provider account with encrypted credentials.
+     * POST /api/v1/super-admin/billing/providers
+     */
+    public function storeProvider(Request $request): JsonResponse
+    {
+        $actor = $request->user();
+        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        }
+
+        if ($denied = $this->requireFreshBillingReauth($request, $actor)) {
+            return $denied;
+        }
+
+        $validated = $request->validate([
+            'name' => ['required', 'string', 'max:100'],
+            'provider' => ['required', 'string', 'max:50'],
+            'merchant_id' => ['required', 'string', 'max:100'],
+            'environment' => ['required', 'in:sandbox,production'],
+            'api_base_url' => ['required', 'url', 'max:255'],
+            'api_key' => ['required', 'string', 'min:8'],
+        ]);
+
+        $account = PaymentProviderAccount::create([
+            'name' => $validated['name'],
+            'provider' => $validated['provider'],
+            'merchant_id' => $validated['merchant_id'],
+            'environment' => $validated['environment'],
+            'api_base_url' => $validated['api_base_url'],
+            'api_key_encrypted' => Crypt::encryptString($validated['api_key']),
+            'is_active' => true,
+        ]);
+
+        if ($request->user() && class_exists(AuditLogController::class)) {
+            AuditLogController::log(
+                $request->user()->id,
+                $request->user()->name ?? $request->user()->email ?? 'super_admin',
+                'billing.provider_created',
+                'billing',
+                $request->ip(),
+                ['provider_uuid' => $account->uuid, 'provider' => $account->provider, 'environment' => $account->environment]
+            );
+        }
+
+        return response()->json(['success' => true, 'data' => $account], 201);
+    }
+
+    /**
+     * Super-admin manual payment status override with mandatory audit reason.
+     * POST /api/v1/super-admin/billing/payments/{uuid}/override
+     */
+    public function overridePayment(Request $request, string $uuid): JsonResponse
+    {
+        $actor = $request->user();
+        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        }
+
+        if ($denied = $this->requireFreshBillingReauth($request, $actor)) {
+            return $denied;
+        }
+
+        $validated = $request->validate([
+            'status' => ['required', 'in:paid,failed,expired,refunded,reversed'],
+            'reason' => ['required', 'string', 'min:5', 'max:500'],
+        ]);
+
+        $payment = SubscriptionPayment::where('uuid', $uuid)->first();
+        if (! $payment) {
+            return response()->json(['success' => false, 'message' => 'Payment not found.'], 404);
+        }
+
+        $result = $this->billingService->manualOverridePayment(
+            payment: $payment,
+            targetStatus: $validated['status'],
+            reason: $validated['reason'],
+            actor: $request->user(),
+            ip: $request->ip()
+        );
+
+        return response()->json(['success' => true, 'data' => $result]);
+    }
+
+    private function requireFreshBillingReauth(Request $request, $actor): ?JsonResponse
+    {
+        $passkeyService = app(PasskeyService::class);
+        $sessionId = $passkeyService->resolveSessionId($request, $actor);
+        $grantToken = (string) ($request->input('grant_token') ?? $request->header('X-Grant-Token') ?? $request->header('X-Reauth-Token') ?? '');
+
+        if ($grantToken === '' || ! $passkeyService->consumeReauthGrantToken($actor, $sessionId, $grantToken, 'billing_admin')) {
+            return response()->json([
+                'success' => false,
+                'code' => 'REAUTHENTICATION_REQUIRED',
+                'message' => 'Fresh step-up reauthentication is required for privileged billing operations.',
+            ], 403);
+        }
+
+        return null;
+    }
+}

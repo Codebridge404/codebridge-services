@@ -8,6 +8,10 @@ use App\Models\Organization\Tenant;
 use App\Models\Security\ApiClient;
 use App\Services\JwtService;
 use App\Services\SharedSecurityStateService;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\NullStore;
+use Illuminate\Cache\Repository;
+use Illuminate\Contracts\Cache\Store;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -31,7 +35,7 @@ class RealTimeSecurityStateAndDiagnosticsTest extends TestCase
         $tenant = Tenant::create([
             'uuid' => (string) Str::uuid(),
             'name' => 'Test Org',
-            'slug' => 'test-org-' . Str::random(6),
+            'slug' => 'test-org-'.Str::random(6),
             'status' => 'active',
         ]);
 
@@ -45,7 +49,7 @@ class RealTimeSecurityStateAndDiagnosticsTest extends TestCase
         $client = ApiClient::create([
             'uuid' => (string) Str::uuid(),
             'name' => 'Test Client',
-            'client_key' => 'client_' . Str::random(8),
+            'client_key' => 'client_'.Str::random(8),
             'client_type' => 'first_party',
             'is_active' => true,
         ]);
@@ -102,13 +106,13 @@ class RealTimeSecurityStateAndDiagnosticsTest extends TestCase
         $tenant = Tenant::create([
             'uuid' => (string) Str::uuid(),
             'name' => 'Suspend Target',
-            'slug' => 'suspend-target-' . Str::random(6),
+            'slug' => 'suspend-target-'.Str::random(6),
             'status' => 'active',
         ]);
         $client = ApiClient::create([
             'uuid' => (string) Str::uuid(),
             'name' => 'Test Client',
-            'client_key' => 'client_' . Str::random(8),
+            'client_key' => 'client_'.Str::random(8),
             'client_type' => 'first_party',
             'is_active' => true,
         ]);
@@ -308,5 +312,153 @@ class RealTimeSecurityStateAndDiagnosticsTest extends TestCase
         $fullRes->assertJsonPath('data.requests_24h.server_error_rate_percent', 10);
         $fullRes->assertJsonPath('data.prerequisites.0.slug', 'core_auth');
         $fullRes->assertJsonPath('data.prerequisites.0.enabled', true);
+    }
+
+    public function test_outbox_remains_pending_when_local_cache_succeeds_but_shared_store_fails(): void
+    {
+        $user = User::factory()->create([
+            'role' => 'cashier',
+            'is_active' => true,
+            'token_version' => 3,
+        ]);
+
+        config([
+            'cache.stores.revocation.enabled' => true,
+            'cache.stores.revocation.driver' => 'array',
+        ]);
+
+        $failingShared = new class implements \Illuminate\Contracts\Cache\Repository
+        {
+            public function get($key, $default = null): mixed
+            {
+                throw new \RuntimeException('Simulated shared Redis outage');
+            }
+
+            public function put($key, $value, $ttl = null): bool
+            {
+                throw new \RuntimeException('Simulated shared Redis outage');
+            }
+
+            public function set($key, $value, $ttl = null): bool
+            {
+                return false;
+            }
+
+            public function delete($key): bool
+            {
+                return false;
+            }
+
+            public function clear(): bool
+            {
+                return false;
+            }
+
+            public function getMultiple($keys, $default = null): iterable
+            {
+                return [];
+            }
+
+            public function setMultiple($values, $ttl = null): bool
+            {
+                return false;
+            }
+
+            public function deleteMultiple($keys): bool
+            {
+                return false;
+            }
+
+            public function has($key): bool
+            {
+                return false;
+            }
+
+            public function pull($key, $default = null): mixed
+            {
+                return $default;
+            }
+
+            public function add($key, $value, $ttl = null): bool
+            {
+                return false;
+            }
+
+            public function increment($key, $value = 1): int|bool
+            {
+                return false;
+            }
+
+            public function decrement($key, $value = 1): int|bool
+            {
+                return false;
+            }
+
+            public function forever($key, $value): bool
+            {
+                return false;
+            }
+
+            public function forget($key): bool
+            {
+                return false;
+            }
+
+            public function remember($key, $ttl, \Closure $callback): mixed
+            {
+                return $callback();
+            }
+
+            public function sear($key, \Closure $callback): mixed
+            {
+                return $callback();
+            }
+
+            public function rememberForever($key, \Closure $callback): mixed
+            {
+                return $callback();
+            }
+
+            public function getStore(): Store
+            {
+                return new NullStore;
+            }
+        };
+
+        $localArray = Cache::store('array');
+        $currentShared = $failingShared;
+
+        Cache::shouldReceive('store')
+            ->andReturnUsing(function (?string $name = null) use (&$currentShared, $localArray) {
+                return $name === 'revocation' ? $currentShared : $localArray;
+            });
+
+        SharedSecurityStateService::publishUserTokenVersion($user->id, 3);
+
+        $row = DB::table('security_state_outbox')
+            ->where('entity_type', 'user')
+            ->where('entity_id', (string) $user->id)
+            ->first();
+
+        $this->assertNotNull($row);
+        $this->assertNull($row->dispatched_at);
+        $this->assertSame(1, (int) $row->attempts);
+        $this->assertNotNull($row->last_error);
+
+        // Restore healthy shared store and reconcile outbox
+        $healthyShared = new Repository(new ArrayStore);
+        $currentShared = $healthyShared;
+
+        DB::table('security_state_outbox')
+            ->where('id', $row->id)
+            ->update(['next_retry_at' => now()->subSecond()]);
+
+        $reconcile = SharedSecurityStateService::reconcilePendingOutbox();
+        $this->assertSame(1, $reconcile['dispatched']);
+
+        $updated = DB::table('security_state_outbox')->where('id', $row->id)->first();
+        $this->assertNotNull($updated->dispatched_at);
+        $this->assertNull($updated->last_error);
+        $this->assertSame(3, (int) ($healthyShared->get(SharedSecurityStateService::userKey($user->id))['token_version'] ?? 0));
     }
 }
