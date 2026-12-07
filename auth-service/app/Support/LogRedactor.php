@@ -41,6 +41,8 @@ final class LogRedactor
         'credentials' => true,
         'credential' => true,
         'api_key' => true,
+        'endpoint_url' => true,
+        'webhook_url' => true,
         'x-app-key' => true,
         'x-api-key' => true,
         'x-client-key' => true,

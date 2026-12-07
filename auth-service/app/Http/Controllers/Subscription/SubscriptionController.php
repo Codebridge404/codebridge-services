@@ -9,9 +9,11 @@
 namespace App\Http\Controllers\Subscription;
 
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\SubscriptionQuotaMiddleware;
 use App\Http\Requests\Subscription\StoreSubscriptionRequest;
 use App\Http\Requests\Subscription\UpdateSubscriptionItemRequest;
 use App\Http\Resources\Subscription\SaasSubscriptionResource;
+use App\Models\Organization\Tenant;
 use App\Models\Subscription\SaasSubscription;
 use App\Models\Subscription\SaasSubscriptionAttachment;
 use App\Models\Subscription\SaasSubscriptionCatalog;
@@ -112,6 +114,78 @@ class SubscriptionController extends Controller
         }
 
         $validated = $request->validated();
+
+        if (! empty($validated['outlet_id'])) {
+            $outletExists = DB::table('outlets')
+                ->where('id', (int) $validated['outlet_id'])
+                ->where('tenant_id', $tenantId)
+                ->exists();
+            if (! $outletExists) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Selected outlet does not belong to the active tenant.',
+                ], 422);
+            }
+        }
+
+        $reactivating = isset($validated['status'])
+            && in_array($validated['status'], ['active', 'trial'], true)
+            && ! in_array($subscription->status, ['active', 'trial'], true);
+
+        if ($reactivating) {
+            $blocked = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
+            if ($blocked) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                    'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
+                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+                ], 402);
+            }
+        }
+
+        if (! empty($validated['outlet_id'])) {
+            $outletExists = DB::table('outlets')
+                ->where('id', (int) $validated['outlet_id'])
+                ->where('tenant_id', $tenantId)
+                ->exists();
+            if (! $outletExists) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Selected outlet does not belong to the active tenant.',
+                ], 422);
+            }
+        }
+
+        $reactivating = isset($validated['status'])
+            && in_array($validated['status'], ['active', 'trial'], true)
+            && ! in_array($subscription->status, ['active', 'trial'], true);
+
+        if ($reactivating) {
+            $blocked = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
+            if ($blocked) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                    'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
+                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+                ], 402);
+            }
+        }
+
+        if (! empty($validated['outlet_id'])) {
+            $outletExists = DB::table('outlets')
+                ->where('id', (int) $validated['outlet_id'])
+                ->where('tenant_id', $tenantId)
+                ->exists();
+            if (! $outletExists) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Selected outlet does not belong to the active tenant.',
+                ], 422);
+            }
+        }
+
         $matched = $this->catalogMatcher->match(
             $validated['name'],
             $validated['vendor_domain'] ?? null,
@@ -124,41 +198,74 @@ class SubscriptionController extends Controller
             ? Carbon::parse($validated['next_renewal_date'])->startOfDay()
             : $this->renewalEngine->nextUpcomingDate($startDate, $validated['billing_interval'], $anchorDay);
 
-        $subscription = SaasSubscription::create([
-            'tenant_id' => $tenantId,
-            'outlet_id' => $validated['outlet_id'] ?? null,
-            'catalog_id' => $validated['catalog_id'] ?? $matched['catalog_id'],
-            'name' => $validated['name'],
-            'vendor_domain' => $matched['vendor_domain'],
-            'logo_url' => $validated['logo_url'] ?? $matched['logo_url'],
-            'category' => $validated['category'] ?? $matched['category'] ?? 'Productivity',
-            'amount' => $validated['amount'],
-            'currency' => strtoupper($validated['currency'] ?? 'USD'),
-            'billing_interval' => $validated['billing_interval'],
-            'billing_anchor_day' => $anchorDay,
-            'start_date' => $startDate->toDateString(),
-            'next_renewal_date' => $nextRenewal->toDateString(),
-            'trial_ends_at' => $validated['trial_ends_at'] ?? null,
-            'payment_method' => $validated['payment_method'] ?? null,
-            'seats_purchased' => $validated['seats_purchased'] ?? 1,
-            'seats_assigned' => $validated['seats_assigned'] ?? 1,
-            'rating' => $validated['rating'] ?? null,
-            'status' => $validated['status'] ?? 'active',
-            'notes' => $validated['notes'] ?? null,
-            'created_by' => $request->user()?->id,
-        ]);
+        $quotaReached = false;
+        $currentCount = 0;
 
-        SaasSubscriptionPriceHistory::create([
-            'tenant_id' => $tenantId,
-            'saas_subscription_id' => $subscription->id,
-            'old_amount' => $subscription->amount,
-            'new_amount' => $subscription->amount,
-            'currency' => $subscription->currency,
-            'variance_pct' => 0,
-            'source' => 'manual',
-            'recorded_at' => now(),
-            'changed_by' => $request->user()?->id,
-        ]);
+        $subscription = DB::transaction(function () use ($tenantId, $validated, $matched, $startDate, $anchorDay, $nextRenewal, $request, &$quotaReached, &$currentCount) {
+            $tenant = Tenant::where('id', $tenantId)->lockForUpdate()->first();
+            $status = $validated['status'] ?? 'active';
+
+            if ($tenant && $tenant->client_tier === 'free_personal' && in_array($status, ['active', 'trial'], true)) {
+                $currentCount = SaasSubscription::query()
+                    ->forTenant($tenantId)
+                    ->whereIn('status', ['active', 'trial'])
+                    ->count();
+
+                if ($currentCount >= SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT) {
+                    $quotaReached = true;
+
+                    return null;
+                }
+            }
+
+            $created = SaasSubscription::create([
+                'tenant_id' => $tenantId,
+                'outlet_id' => $validated['outlet_id'] ?? null,
+                'catalog_id' => $validated['catalog_id'] ?? $matched['catalog_id'],
+                'name' => $validated['name'],
+                'vendor_domain' => $matched['vendor_domain'],
+                'logo_url' => $validated['logo_url'] ?? $matched['logo_url'],
+                'category' => $validated['category'] ?? $matched['category'] ?? 'Productivity',
+                'amount' => $validated['amount'],
+                'currency' => strtoupper($validated['currency'] ?? 'USD'),
+                'billing_interval' => $validated['billing_interval'],
+                'billing_anchor_day' => $anchorDay,
+                'start_date' => $startDate->toDateString(),
+                'next_renewal_date' => $nextRenewal->toDateString(),
+                'trial_ends_at' => $validated['trial_ends_at'] ?? null,
+                'payment_method' => $validated['payment_method'] ?? null,
+                'seats_purchased' => $validated['seats_purchased'] ?? 1,
+                'seats_assigned' => $validated['seats_assigned'] ?? 1,
+                'rating' => $validated['rating'] ?? null,
+                'status' => $status,
+                'notes' => $validated['notes'] ?? null,
+                'created_by' => $request->user()?->id,
+            ]);
+
+            SaasSubscriptionPriceHistory::create([
+                'tenant_id' => $tenantId,
+                'saas_subscription_id' => $created->id,
+                'old_amount' => $created->amount,
+                'new_amount' => $created->amount,
+                'currency' => $created->currency,
+                'variance_pct' => 0,
+                'source' => 'manual',
+                'recorded_at' => now(),
+                'changed_by' => $request->user()?->id,
+            ]);
+
+            return $created;
+        });
+
+        if ($quotaReached || ! $subscription) {
+            return response()->json([
+                'success' => false,
+                'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
+                'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+                'current_count' => $currentCount,
+            ], 402);
+        }
 
         return response()->json([
             'success' => true,
@@ -200,6 +307,64 @@ class SubscriptionController extends Controller
         }
 
         $validated = $request->validated();
+
+        if (! empty($validated['outlet_id'])) {
+            $outletExists = DB::table('outlets')
+                ->where('id', (int) $validated['outlet_id'])
+                ->where('tenant_id', $tenantId)
+                ->exists();
+            if (! $outletExists) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Selected outlet does not belong to the active tenant.',
+                ], 422);
+            }
+        }
+
+        $reactivating = isset($validated['status'])
+            && in_array($validated['status'], ['active', 'trial'], true)
+            && ! in_array($subscription->status, ['active', 'trial'], true);
+
+        if ($reactivating) {
+            $blocked = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
+            if ($blocked) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                    'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
+                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+                ], 402);
+            }
+        }
+
+        if (! empty($validated['outlet_id'])) {
+            $outletExists = DB::table('outlets')
+                ->where('id', (int) $validated['outlet_id'])
+                ->where('tenant_id', $tenantId)
+                ->exists();
+            if (! $outletExists) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Selected outlet does not belong to the active tenant.',
+                ], 422);
+            }
+        }
+
+        $reactivating = isset($validated['status'])
+            && in_array($validated['status'], ['active', 'trial'], true)
+            && ! in_array($subscription->status, ['active', 'trial'], true);
+
+        if ($reactivating) {
+            $blocked = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
+            if ($blocked) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                    'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
+                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+                ], 402);
+            }
+        }
 
         if (array_key_exists('vendor_domain', $validated) || array_key_exists('catalog_id', $validated)) {
             $matched = $this->catalogMatcher->match(
@@ -431,31 +596,62 @@ class SubscriptionController extends Controller
             'splits.*.split_percentage' => ['required', 'numeric', 'min:0.01', 'max:100'],
         ]);
 
-        $totalPct = collect($validated['splits'])->sum('split_percentage');
-        if (abs($totalPct - 100.0) > 0.01) {
+        // Verify tenant ownership of any referenced outlet or department targets
+        foreach ($validated['splits'] as $split) {
+            if (! empty($split['target_id'])) {
+                $table = $split['target_type'] === 'outlet' ? 'outlets' : 'departments';
+                $belongs = DB::table($table)
+                    ->where('id', (int) $split['target_id'])
+                    ->where('tenant_id', $tenantId)
+                    ->exists();
+                if (! $belongs) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => "Split target {$split['target_type']} does not belong to the active tenant.",
+                    ], 422);
+                }
+            }
+        }
+
+        // Compute percentage sum and allocations using integer minor units (cents)
+        $totalPctBps = 0;
+        foreach ($validated['splits'] as $split) {
+            $totalPctBps += (int) round(((float) $split['split_percentage']) * 100);
+        }
+        if ($totalPctBps !== 10000) {
             return response()->json([
                 'success' => false,
                 'message' => 'Split percentages must sum to 100%.',
             ], 422);
         }
 
-        $amount = (float) $subscription->amount;
+        $totalCents = (int) round(((float) $subscription->amount) * 100);
 
-        DB::transaction(function () use ($tenantId, $subscription, $validated, $amount) {
+        DB::transaction(function () use ($tenantId, $subscription, $validated, $totalCents) {
             SaasSubscriptionCostSplit::where('tenant_id', $tenantId)
                 ->where('saas_subscription_id', $subscription->id)
                 ->delete();
 
-            foreach ($validated['splits'] as $split) {
-                $pct = round((float) $split['split_percentage'], 2);
+            $remainingCents = $totalCents;
+            $lastIndex = count($validated['splits']) - 1;
+
+            foreach ($validated['splits'] as $index => $split) {
+                $pctBps = (int) round(((float) $split['split_percentage']) * 100);
+                if ($index === $lastIndex) {
+                    $allocCents = $remainingCents;
+                } else {
+                    $allocCents = (int) round(($totalCents * $pctBps) / 10000);
+                    $remainingCents -= $allocCents;
+                }
+
                 SaasSubscriptionCostSplit::create([
                     'tenant_id' => $tenantId,
                     'saas_subscription_id' => $subscription->id,
                     'target_type' => $split['target_type'],
                     'target_id' => $split['target_id'] ?? null,
                     'target_name' => $split['target_name'],
-                    'split_percentage' => $pct,
-                    'allocated_amount' => round(($amount * $pct) / 100, 2),
+                    'split_percentage' => number_format($pctBps / 100, 2, '.', ''),
+                    'allocated_amount' => number_format($allocCents / 100, 2, '.', ''),
                 ]);
             }
         });

@@ -10,6 +10,7 @@ namespace App\Http\Middleware;
 
 use App\Models\Organization\Tenant;
 use App\Models\Subscription\SaasSubscription;
+use App\Services\UserAuthorizationService;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -24,7 +25,10 @@ class SubscriptionQuotaMiddleware
     public function handle(Request $request, Closure $next): Response
     {
         $user = $request->user();
-        $tenantId = $request->header('X-Tenant-Id') ?? $user?->tenant_id;
+        $isSuperAdmin = $user && UserAuthorizationService::hasPlatformSuperAdminRole($user);
+        $tenantId = $isSuperAdmin
+            ? ($request->header('X-Tenant-Id') ?? $user?->tenant_id)
+            : $user?->tenant_id;
 
         if (! $tenantId) {
             return $next($request);
@@ -49,5 +53,23 @@ class SubscriptionQuotaMiddleware
         }
 
         return $next($request);
+    }
+
+    /**
+     * Enforce free_personal 5-subscription limit inside a locked transaction.
+     */
+    public static function exceedsFreeQuota(int $tenantId, int $addingCount = 1): bool
+    {
+        $tenant = Tenant::where('id', $tenantId)->lockForUpdate()->first();
+        if (! $tenant || $tenant->client_tier !== 'free_personal') {
+            return false;
+        }
+
+        $current = SaasSubscription::query()
+            ->forTenant($tenantId)
+            ->whereIn('status', ['active', 'trial'])
+            ->count();
+
+        return ($current + $addingCount) > self::FREE_FOREVER_LIMIT;
     }
 }

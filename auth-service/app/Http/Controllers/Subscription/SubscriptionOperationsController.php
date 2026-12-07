@@ -19,6 +19,7 @@ use App\Services\UserAuthorizationService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -55,8 +56,19 @@ class SubscriptionOperationsController extends Controller
         $importedIds = [];
         $skipped = 0;
 
-        DB::transaction(function () use ($tenantId, $validated, $request, &$importedIds, &$skipped) {
+        $quotaExceeded = false;
+
+        DB::transaction(function () use ($tenantId, $validated, $request, &$importedIds, &$skipped, &$quotaExceeded) {
+            $newRows = [];
+            $seenInBatch = [];
             foreach ($validated['rows'] as $row) {
+                $batchKey = strtolower(trim($row['name'])).'|'.(string) $row['amount'];
+                if (isset($seenInBatch[$batchKey])) {
+                    $skipped++;
+
+                    continue;
+                }
+
                 $exists = SaasSubscription::query()
                     ->forTenant($tenantId)
                     ->whereRaw('LOWER(name) = ?', [strtolower(trim($row['name']))])
@@ -68,7 +80,17 @@ class SubscriptionOperationsController extends Controller
 
                     continue;
                 }
+                $seenInBatch[$batchKey] = true;
+                $newRows[] = $row;
+            }
 
+            if (count($newRows) > 0 && SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, count($newRows))) {
+                $quotaExceeded = true;
+
+                return;
+            }
+
+            foreach ($newRows as $row) {
                 $matched = $this->catalogMatcher->match($row['name'], $row['vendor_domain'] ?? null);
                 $start = Carbon::parse($row['start_date'] ?? now()->toDateString())->startOfDay();
                 $interval = $row['billing_interval'] ?? 'monthly';
@@ -94,6 +116,15 @@ class SubscriptionOperationsController extends Controller
                 $importedIds[] = $sub->id;
             }
         });
+
+        if ($quotaExceeded) {
+            return response()->json([
+                'success' => false,
+                'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                'message' => 'CSV import exceeds the Free Forever 5-subscription limit. Upgrade to Pro or Enterprise for unlimited tracking.',
+                'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+            ], 402);
+        }
 
         $batchUuid = (string) Str::uuid();
         DB::table('saas_subscription_import_batches')->insert([
@@ -331,6 +362,18 @@ class SubscriptionOperationsController extends Controller
             return response()->json(['success' => false, 'message' => 'Subscription not found.'], 404);
         }
 
+        $duplicate = DB::table('saas_subscription_ledger_syncs')
+            ->where('tenant_id', $tenantId)
+            ->where('khqr_md5', $validated['khqr_md5'])
+            ->exists();
+        if ($duplicate) {
+            return response()->json([
+                'success' => false,
+                'code' => 'DUPLICATE_KHQR_REFERENCE',
+                'message' => 'This KHQR reference has already been recorded.',
+            ], 409);
+        }
+
         $uuid = (string) Str::uuid();
         DB::table('saas_subscription_ledger_syncs')->insert([
             'uuid' => $uuid,
@@ -341,7 +384,7 @@ class SubscriptionOperationsController extends Controller
             'payment_method' => 'bakong_khqr',
             'reference_no' => 'KHQR-'.substr($validated['khqr_md5'], 0, 10),
             'khqr_md5' => $validated['khqr_md5'],
-            'status' => 'synced',
+            'status' => 'pending_verification',
             'synced_at' => now(),
             'synced_by' => $request->user()?->id,
             'created_at' => now(),
@@ -350,8 +393,8 @@ class SubscriptionOperationsController extends Controller
 
         return response()->json([
             'success' => true,
-            'message' => 'Bakong KHQR payment matched and recorded.',
-            'data' => ['sync_uuid' => $uuid, 'khqr_md5' => $validated['khqr_md5']],
+            'message' => 'Bakong KHQR reference recorded and pending provider verification.',
+            'data' => ['sync_uuid' => $uuid, 'khqr_md5' => $validated['khqr_md5'], 'status' => 'pending_verification'],
         ], 201);
     }
 
@@ -501,9 +544,19 @@ class SubscriptionOperationsController extends Controller
             ->orderByDesc('created_at')
             ->get()
             ->map(function ($w) {
-                $w->events = json_decode((string) $w->events, true) ?: [];
-
-                return $w;
+                return [
+                    'id' => $w->id,
+                    'uuid' => $w->uuid,
+                    'tenant_id' => $w->tenant_id,
+                    'name' => $w->name,
+                    'channel' => $w->channel,
+                    'endpoint_url' => $this->maskWebhookUrl((string) $w->endpoint_url),
+                    'events' => json_decode((string) $w->events, true) ?: [],
+                    'is_active' => (bool) $w->is_active,
+                    'has_secret' => ! empty($w->secret_key),
+                    'created_at' => $w->created_at,
+                    'updated_at' => $w->updated_at,
+                ];
             });
 
         return response()->json(['success' => true, 'data' => $hooks]);
@@ -523,6 +576,14 @@ class SubscriptionOperationsController extends Controller
             'events' => ['nullable', 'array'],
         ]);
 
+        if (! $this->isSafeOutboundWebhookUrl($validated['endpoint_url'])) {
+            return response()->json([
+                'success' => false,
+                'code' => 'UNSAFE_WEBHOOK_URL',
+                'message' => 'Webhook endpoint URL must use HTTPS and point to a public, non-internal destination.',
+            ], 422);
+        }
+
         $uuid = (string) Str::uuid();
         $secret = 'whsec_'.Str::random(24);
         DB::table('saas_subscription_webhooks')->insert([
@@ -531,18 +592,75 @@ class SubscriptionOperationsController extends Controller
             'name' => $validated['name'],
             'channel' => $validated['channel'],
             'endpoint_url' => $validated['endpoint_url'],
-            'secret_key' => $secret,
+            'secret_key' => Crypt::encryptString($secret),
             'events' => json_encode($validated['events'] ?? ['renewal.upcoming', 'budget.warning']),
             'is_active' => true,
             'created_at' => now(),
             'updated_at' => now(),
         ]);
 
+        if (class_exists(AuditLogController::class) && $request->user()) {
+            AuditLogController::log(
+                $request->user()->id,
+                $request->user()->name ?? $request->user()->email ?? 'user',
+                'subscription.webhook_created',
+                'subscriptions',
+                $request->ip(),
+                ['webhook_uuid' => $uuid, 'channel' => $validated['channel'], 'tenant_id' => $tenantId]
+            );
+        }
+
         return response()->json([
             'success' => true,
             'message' => 'Webhook endpoint registered.',
-            'data' => ['uuid' => $uuid, 'secret_key' => $secret],
+            'data' => ['uuid' => $uuid, 'has_secret' => true],
         ], 201);
+    }
+
+    private function maskWebhookUrl(string $url): string
+    {
+        $parts = parse_url($url);
+        if (! is_array($parts) || empty($parts['host'])) {
+            return '***';
+        }
+        $scheme = $parts['scheme'] ?? 'https';
+        $host = $parts['host'];
+        $port = isset($parts['port']) ? ':'.$parts['port'] : '';
+
+        return "{$scheme}://{$host}{$port}/***";
+    }
+
+    private function isSafeOutboundWebhookUrl(string $url): bool
+    {
+        $parts = parse_url($url);
+        if (! is_array($parts)) {
+            return false;
+        }
+
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        if ($scheme !== 'https') {
+            return false;
+        }
+
+        $host = strtolower((string) ($parts['host'] ?? ''));
+        if ($host === '' || $host === 'localhost' || str_ends_with($host, '.local') || str_ends_with($host, '.internal')) {
+            return false;
+        }
+
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            return filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+        }
+
+        $resolvedIps = @gethostbynamel($host);
+        if (is_array($resolvedIps) && $resolvedIps !== []) {
+            foreach ($resolvedIps as $ip) {
+                if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /**

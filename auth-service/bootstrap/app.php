@@ -2,6 +2,7 @@
 
 use App\Http\Middleware\ApiClientMiddleware;
 use App\Http\Middleware\ApiKeyMiddleware;
+use App\Http\Middleware\ApiRateLimitMiddleware;
 use App\Http\Middleware\AuthenticateJwt;
 use App\Http\Middleware\AuthorizeMeetingAccess;
 use App\Http\Middleware\CheckMaintenanceMode;
@@ -72,6 +73,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'subscription_quota' => SubscriptionQuotaMiddleware::class,
             'api_key' => ApiKeyMiddleware::class,
             'api_client' => ApiClientMiddleware::class,
+            'api_rate_limit' => ApiRateLimitMiddleware::class,
             'auth_throttle' => RateLimitAuthMiddleware::class,
             'protect_attack' => ProtectAttackMiddleware::class,
             'module' => CheckModuleAccess::class,
