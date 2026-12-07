@@ -286,6 +286,7 @@ data:
             ~*^/api/v1/payment-callbacks 1;
             ~*^/api/v1/payments/webhook 1;
             ~*^/api/v1/payments/callback 1;
+            ~*^/api/v1/billing/webhooks/ 1;
             ~*^/api/v1/reconciliation 1;
         }
 
