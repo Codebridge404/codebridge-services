@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-08
+ * Task: Register ClientTierSeeder in DatabaseSeeder so fresh DBs seed baseline tiers
+ */
+
 namespace Database\Seeders;
 
 use App\Models\Auth\User;
@@ -20,6 +26,7 @@ class DatabaseSeeder extends Seeder
             RoleSeeder::class,
             RolePermissionSeeder::class,
             PlatformModuleSeeder::class,
+            ClientTierSeeder::class,
             SubscriptionPlanSeeder::class,
             PaymentProviderAccountSeeder::class,
             ApiClientSeeder::class,

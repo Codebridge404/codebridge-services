@@ -1,9 +1,16 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-07
+ * Task: Super Admin QA Fixes — Expose outlet_name and role_name in UserResource
+ */
+
 namespace App\Http\Resources\User;
 
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
+use Illuminate\Support\Facades\DB;
 
 class UserResource extends JsonResource
 {
@@ -37,14 +44,14 @@ class UserResource extends JsonResource
 
         $roleRecord = null;
         if ($roleId) {
-            $roleRecord = \Illuminate\Support\Facades\DB::table('roles')->where('id', $roleId)->first();
+            $roleRecord = DB::table('roles')->where('id', $roleId)->first();
         } elseif ($roleSlug) {
-            $roleRecord = \Illuminate\Support\Facades\DB::table('roles')->where('slug', $roleSlug)->first();
+            $roleRecord = DB::table('roles')->where('slug', $roleSlug)->first();
         }
 
         // Resolve parent_role (super_admin, organization, employee)
         $parentRole = $roleRecord?->parent_role;
-        if (!$parentRole) {
+        if (! $parentRole) {
             if ($roleSlug === 'super_admin') {
                 $parentRole = 'super_admin';
             } elseif (in_array($roleSlug, ['organization', 'admin', 'administrator', 'owner'])) {
@@ -59,7 +66,7 @@ class UserResource extends JsonResource
         if ($parentRole === 'super_admin' || $parentRole === 'organization') {
             $permissions = ['*'];
         } elseif ($roleRecord) {
-            $permissions = \Illuminate\Support\Facades\DB::table('role_permissions')
+            $permissions = DB::table('role_permissions')
                 ->join('permissions', 'permissions.id', '=', 'role_permissions.permission_id')
                 ->where('role_permissions.role_id', $roleRecord->id)
                 ->pluck('permissions.name')
@@ -78,33 +85,59 @@ class UserResource extends JsonResource
             $hasHrm = in_array('hrm.employees.view', $permissions) || in_array('hrm.employees.manage', $permissions) || str_contains($roleSlug ?? '', 'hr');
 
             foreach ($permissions as $p) {
-                if (str_starts_with($p, 'pos.')) $hasPos = true;
-                if (str_starts_with($p, 'catalog.')) { $hasPos = true; $hasInventory = true; }
-                if (str_starts_with($p, 'inventory.')) $hasInventory = true;
-                if (str_starts_with($p, 'finance.')) $hasFinance = true;
-                if (str_starts_with($p, 'meetings.')) $hasMeetings = true;
-                if (str_starts_with($p, 'hrm.')) $hasHrm = true;
+                if (str_starts_with($p, 'pos.')) {
+                    $hasPos = true;
+                }
+                if (str_starts_with($p, 'catalog.')) {
+                    $hasPos = true;
+                    $hasInventory = true;
+                }
+                if (str_starts_with($p, 'inventory.')) {
+                    $hasInventory = true;
+                }
+                if (str_starts_with($p, 'finance.')) {
+                    $hasFinance = true;
+                }
+                if (str_starts_with($p, 'meetings.')) {
+                    $hasMeetings = true;
+                }
+                if (str_starts_with($p, 'hrm.')) {
+                    $hasHrm = true;
+                }
             }
 
-            if ($hasPos) $assignedModules[] = 'pos';
-            if ($hasInventory) $assignedModules[] = 'inventory';
-            if ($hasFinance) $assignedModules[] = 'finance';
-            if ($hasMeetings) $assignedModules[] = 'meetings';
-            if ($hasHrm) $assignedModules[] = 'hrm';
+            if ($hasPos) {
+                $assignedModules[] = 'pos';
+            }
+            if ($hasInventory) {
+                $assignedModules[] = 'inventory';
+            }
+            if ($hasFinance) {
+                $assignedModules[] = 'finance';
+            }
+            if ($hasMeetings) {
+                $assignedModules[] = 'meetings';
+            }
+            if ($hasHrm) {
+                $assignedModules[] = 'hrm';
+            }
 
             $assignedModules = array_values(array_unique($assignedModules));
         }
 
         $tenantId = data_get($this->resource, 'tenant_id');
         $tenantName = data_get($this->resource, 'tenant_name') ?: data_get($this->resource, 'company_name');
-        if (!$tenantName && $tenantId) {
-            $tenantRecord = \Illuminate\Support\Facades\DB::table('tenants')->where('id', $tenantId)->first();
+        if (! $tenantName && $tenantId) {
+            $tenantRecord = DB::table('tenants')->where('id', $tenantId)->first();
             $tenantName = $tenantRecord?->name;
         }
 
         $id = data_get($this->resource, 'id');
         $uuid = data_get($this->resource, 'uuid');
         $outletUuid = data_get($this->resource, 'outlet_uuid');
+        $outletId = data_get($this->resource, 'outlet_id');
+        $outletName = data_get($this->resource, 'outlet_name');
+        $roleName = data_get($this->resource, 'role_name') ?: $roleRecord?->name;
         $name = data_get($this->resource, 'name');
         $email = data_get($this->resource, 'email');
         $phone = data_get($this->resource, 'phone');
@@ -120,15 +153,18 @@ class UserResource extends JsonResource
             'tenant_id' => $tenantId !== null ? (int) $tenantId : null,
             'tenant_name' => $tenantName !== null ? (string) $tenantName : null,
             'company_name' => $tenantName !== null ? (string) $tenantName : null,
+            'outlet_id' => $outletId !== null ? (int) $outletId : null,
             'outlet_uuid' => $outletUuid !== null ? (string) $outletUuid : null,
+            'outlet_name' => $outletName !== null ? (string) $outletName : null,
             'name' => (string) ($name ?? 'Staff User'),
             'email' => (string) ($email ?? 'staff@sunnycafe.kh'),
             'phone' => $phone !== null ? (string) $phone : null,
             'avatar_url' => $avatarUrl !== null ? (string) $avatarUrl : null,
             'role' => (string) ($role ?? 'employee'),
+            'role_name' => $roleName !== null ? (string) $roleName : null,
             'is_active' => (bool) data_get($this->resource, 'is_active', true),
             'email_verified_at' => $emailVerifiedAt !== null ? (string) $emailVerifiedAt : null,
-            'is_email_verified' => !is_null($emailVerifiedAt),
+            'is_email_verified' => ! is_null($emailVerifiedAt),
             'two_factor_enabled' => (bool) data_get($this->resource, 'two_factor_enabled', false),
             'preferred_language' => (string) (data_get($this->resource, 'preferred_language') ?: 'en'),
             'created_at' => $createdAt !== null ? (string) $createdAt : null,
