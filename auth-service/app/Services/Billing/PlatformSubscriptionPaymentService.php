@@ -719,6 +719,17 @@ class PlatformSubscriptionPaymentService
             ? $now->copy()->addYear()
             : $now->copy()->addMonth();
 
+        // Supersede any prior active/trial/past_due subscriptions for this tenant when switching plans
+        DB::table('tenant_subscriptions')
+            ->where('tenant_id', $sub->tenant_id)
+            ->where('id', '!=', $sub->id)
+            ->whereIn('status', ['active', 'trial', 'past_due'])
+            ->update([
+                'status' => 'cancelled',
+                'cancelled_at' => $now,
+                'updated_at' => $now,
+            ]);
+
         DB::table('tenant_subscriptions')
             ->where('id', $sub->id)
             ->update([
@@ -732,6 +743,14 @@ class PlatformSubscriptionPaymentService
             ? (json_decode($sub->entitlements_json, true) ?: [])
             : [];
 
+        $planRow = ! empty($sub->plan_id)
+            ? DB::table('subscription_plans')->where('id', $sub->plan_id)->first()
+            : null;
+        $planFeatures = $planRow && is_string($planRow->features_json ?? null)
+            ? (json_decode($planRow->features_json, true) ?: [])
+            : [];
+        $resolvedTier = (string) ($planFeatures['tier_code'] ?? $planRow->slug ?? $sub->plan_name ?? '');
+
         $tenantUpdates = [
             'status' => 'active',
             'max_outlets' => (int) ($sub->max_outlets ?? 5),
@@ -739,6 +758,9 @@ class PlatformSubscriptionPaymentService
             'max_users' => (int) ($sub->max_users ?? 25),
             'updated_at' => $now,
         ];
+        if ($resolvedTier !== '') {
+            $tenantUpdates['client_tier'] = $resolvedTier;
+        }
         if (! empty($entitlements)) {
             $tenantUpdates['enabled_modules'] = json_encode(array_values(array_unique($entitlements)));
         }
@@ -746,9 +768,30 @@ class PlatformSubscriptionPaymentService
         DB::table('tenants')->where('id', $sub->tenant_id)->update($tenantUpdates);
 
         if (! empty($entitlements)) {
-            foreach ($entitlements as $moduleId) {
+            $normalizedEntitlements = array_values(array_unique(array_map(
+                fn ($m) => strtolower((string) $m),
+                $entitlements
+            )));
+
+            try {
+                $coreModules = DB::table('platform_modules')
+                    ->where('is_core', true)
+                    ->pluck('id')
+                    ->map(fn ($id) => strtolower((string) $id))
+                    ->all();
+                $keepModules = array_values(array_unique(array_merge($normalizedEntitlements, $coreModules)));
+
+                DB::table('tenant_modules')
+                    ->where('tenant_id', $sub->tenant_id)
+                    ->whereNotIn('module_id', $keepModules)
+                    ->update(['is_active' => false, 'updated_at' => $now]);
+            } catch (\Throwable) {
+                // platform_modules may be absent in minimal schemas
+            }
+
+            foreach ($normalizedEntitlements as $moduleId) {
                 DB::table('tenant_modules')->updateOrInsert(
-                    ['tenant_id' => $sub->tenant_id, 'module_id' => strtolower((string) $moduleId)],
+                    ['tenant_id' => $sub->tenant_id, 'module_id' => $moduleId],
                     ['is_active' => true, 'activated_at' => $now, 'updated_at' => $now, 'created_at' => $now]
                 );
             }

@@ -128,64 +128,6 @@ class SubscriptionController extends Controller
             }
         }
 
-        $reactivating = isset($validated['status'])
-            && in_array($validated['status'], ['active', 'trial'], true)
-            && ! in_array($subscription->status, ['active', 'trial'], true);
-
-        if ($reactivating) {
-            $blocked = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
-            if ($blocked) {
-                return response()->json([
-                    'success' => false,
-                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
-                    'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
-                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
-                ], 402);
-            }
-        }
-
-        if (! empty($validated['outlet_id'])) {
-            $outletExists = DB::table('outlets')
-                ->where('id', (int) $validated['outlet_id'])
-                ->where('tenant_id', $tenantId)
-                ->exists();
-            if (! $outletExists) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Selected outlet does not belong to the active tenant.',
-                ], 422);
-            }
-        }
-
-        $reactivating = isset($validated['status'])
-            && in_array($validated['status'], ['active', 'trial'], true)
-            && ! in_array($subscription->status, ['active', 'trial'], true);
-
-        if ($reactivating) {
-            $blocked = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
-            if ($blocked) {
-                return response()->json([
-                    'success' => false,
-                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
-                    'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
-                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
-                ], 402);
-            }
-        }
-
-        if (! empty($validated['outlet_id'])) {
-            $outletExists = DB::table('outlets')
-                ->where('id', (int) $validated['outlet_id'])
-                ->where('tenant_id', $tenantId)
-                ->exists();
-            if (! $outletExists) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Selected outlet does not belong to the active tenant.',
-                ], 422);
-            }
-        }
-
         $matched = $this->catalogMatcher->match(
             $validated['name'],
             $validated['vendor_domain'] ?? null,
@@ -321,51 +263,6 @@ class SubscriptionController extends Controller
             }
         }
 
-        $reactivating = isset($validated['status'])
-            && in_array($validated['status'], ['active', 'trial'], true)
-            && ! in_array($subscription->status, ['active', 'trial'], true);
-
-        if ($reactivating) {
-            $blocked = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
-            if ($blocked) {
-                return response()->json([
-                    'success' => false,
-                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
-                    'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
-                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
-                ], 402);
-            }
-        }
-
-        if (! empty($validated['outlet_id'])) {
-            $outletExists = DB::table('outlets')
-                ->where('id', (int) $validated['outlet_id'])
-                ->where('tenant_id', $tenantId)
-                ->exists();
-            if (! $outletExists) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Selected outlet does not belong to the active tenant.',
-                ], 422);
-            }
-        }
-
-        $reactivating = isset($validated['status'])
-            && in_array($validated['status'], ['active', 'trial'], true)
-            && ! in_array($subscription->status, ['active', 'trial'], true);
-
-        if ($reactivating) {
-            $blocked = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
-            if ($blocked) {
-                return response()->json([
-                    'success' => false,
-                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
-                    'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
-                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
-                ], 402);
-            }
-        }
-
         if (array_key_exists('vendor_domain', $validated) || array_key_exists('catalog_id', $validated)) {
             $matched = $this->catalogMatcher->match(
                 $validated['name'] ?? $subscription->name,
@@ -393,23 +290,46 @@ class SubscriptionController extends Controller
             $validated['next_renewal_date'] = $this->renewalEngine->nextUpcomingDate($start, $interval, $anchor)->toDateString();
         }
 
-        $oldAmount = (float) $subscription->amount;
-        $subscription->update($validated);
-        $newAmount = (float) $subscription->amount;
+        $quotaReached = false;
+        DB::transaction(function () use ($tenantId, $subscription, $validated, $request, &$quotaReached) {
+            $lockedSub = SaasSubscription::where('id', $subscription->id)->lockForUpdate()->first();
+            $reactivating = isset($validated['status'])
+                && in_array($validated['status'], ['active', 'trial'], true)
+                && ! in_array($lockedSub->status, ['active', 'trial'], true);
 
-        if (abs($newAmount - $oldAmount) > 0.001) {
-            $variancePct = $oldAmount > 0 ? round((($newAmount - $oldAmount) / $oldAmount) * 100, 2) : 0;
-            SaasSubscriptionPriceHistory::create([
-                'tenant_id' => $tenantId,
-                'saas_subscription_id' => $subscription->id,
-                'old_amount' => $oldAmount,
-                'new_amount' => $newAmount,
-                'currency' => $subscription->currency,
-                'variance_pct' => $variancePct,
-                'source' => 'manual',
-                'recorded_at' => now(),
-                'changed_by' => $request->user()?->id,
-            ]);
+            if ($reactivating && SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1)) {
+                $quotaReached = true;
+
+                return;
+            }
+
+            $oldAmount = (float) $lockedSub->amount;
+            $lockedSub->update($validated);
+            $newAmount = (float) $lockedSub->amount;
+
+            if (abs($newAmount - $oldAmount) > 0.001) {
+                $variancePct = $oldAmount > 0 ? round((($newAmount - $oldAmount) / $oldAmount) * 100, 2) : 0;
+                SaasSubscriptionPriceHistory::create([
+                    'tenant_id' => $tenantId,
+                    'saas_subscription_id' => $lockedSub->id,
+                    'old_amount' => $oldAmount,
+                    'new_amount' => $newAmount,
+                    'currency' => $lockedSub->currency,
+                    'variance_pct' => $variancePct,
+                    'source' => 'manual',
+                    'recorded_at' => now(),
+                    'changed_by' => $request->user()?->id,
+                ]);
+            }
+        });
+
+        if ($quotaReached) {
+            return response()->json([
+                'success' => false,
+                'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                'message' => 'Free Forever plan allows up to 5 active tracked subscriptions. Upgrade to Pro or Enterprise for unlimited tracking.',
+                'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+            ], 402);
         }
 
         return response()->json([

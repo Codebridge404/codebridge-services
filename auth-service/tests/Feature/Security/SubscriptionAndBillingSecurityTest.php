@@ -616,4 +616,139 @@ class SubscriptionAndBillingSecurityTest extends TestCase
             'uuid' => $shadowUuid,
         ])->assertStatus(402)->assertJsonPath('code', 'SUBSCRIPTION_QUOTA_REACHED');
     }
+
+    public function test_store_update_policy_allowlist_and_cross_tenant_protection(): void
+    {
+        $tenantA = $this->createTenant('policy-a');
+        $tenantB = $this->createTenant('policy-b');
+        $adminA = $this->createUser($tenantA, 'organization');
+        $adminB = $this->createUser($tenantB, 'organization');
+        $cashierA = $this->createUser($tenantA, 'cashier');
+
+        // Unauthenticated POST/PATCH returns 401
+        $this->postJson('/api/v1/subscriptions', ['name' => 'NoAuth'])->assertStatus(401);
+        $this->patchJson('/api/v1/subscriptions/fake-uuid', ['name' => 'NoAuth'])->assertStatus(401);
+
+        // Policy denies cashier
+        $this->assertFalse($cashierA->can('viewAny', SaasSubscription::class));
+        $this->assertFalse($cashierA->can('create', SaasSubscription::class));
+
+        // Tenant A creates with explicit status => 'active' (regression check for store() bug)
+        Sanctum::actingAs($adminA);
+        $created = $this->postJson('/api/v1/subscriptions', [
+            'name' => 'Notion',
+            'amount' => 10,
+            'billing_interval' => 'monthly',
+            'start_date' => now()->toDateString(),
+            'status' => 'active',
+        ])->assertCreated();
+
+        $subUuidA = $created->json('data.uuid');
+        $subA = SaasSubscription::where('uuid', $subUuidA)->firstOrFail();
+
+        // Policy allows owner of Tenant A, denies owner of Tenant B
+        $this->assertTrue($adminA->can('view', $subA));
+        $this->assertTrue($adminA->can('update', $subA));
+        $this->assertFalse($adminB->can('view', $subA));
+        $this->assertFalse($adminB->can('update', $subA));
+
+        // Forged ownership/payment/plan fields are rejected with 422
+        $this->postJson('/api/v1/subscriptions', [
+            'name' => 'Forged',
+            'amount' => 0.01,
+            'billing_interval' => 'monthly',
+            'start_date' => now()->toDateString(),
+            'tenant_id' => $tenantB->id,
+            'plan' => 'enterprise',
+            'is_paid' => true,
+        ])->assertStatus(422)->assertJsonValidationErrors(['tenant_id', 'plan', 'is_paid']);
+
+        $this->patchJson("/api/v1/subscriptions/{$subUuidA}", [
+            'name' => 'Forged Update',
+            'plan_id' => 999,
+        ])->assertStatus(422)->assertJsonValidationErrors(['plan_id']);
+
+        // Tenant B cannot PATCH Tenant A's record
+        Sanctum::actingAs($adminB);
+        $this->patchJson("/api/v1/subscriptions/{$subUuidA}", [
+            'name' => 'Hijacked',
+        ])->assertStatus(404);
+
+        $this->assertSame('Notion', $subA->fresh()->name);
+    }
+
+    public function test_switching_plan_via_checkout_updates_tier_and_supersedes_previous_subscription(): void
+    {
+        $tenant = $this->createTenant('switch-plan', 'free_personal');
+        $owner = $this->createUser($tenant, 'organization');
+
+        $proPlanId = DB::table('subscription_plans')->insertGetId([
+            'uuid' => (string) Str::uuid(),
+            'name' => 'Pro Plan',
+            'slug' => 'pro-plan',
+            'price' => 30.00,
+            'currency' => 'USD',
+            'billing_cycle' => 'monthly',
+            'features_json' => json_encode(['tier_code' => 'pro']),
+            'max_outlets' => 5,
+            'max_registers' => 10,
+            'max_users' => 25,
+            'is_active' => true,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $oldSubId = DB::table('tenant_subscriptions')->insertGetId([
+            'uuid' => (string) Str::uuid(),
+            'tenant_id' => $tenant->id,
+            'plan_name' => 'free_personal',
+            'status' => 'active',
+            'agreed_price' => 0,
+            'price' => 0,
+            'currency' => 'USD',
+            'billing_cycle' => 'monthly',
+            'starts_at' => now()->subDays(10),
+            'expires_at' => now()->addDays(20),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $provider = PaymentProviderAccount::create([
+            'name' => 'Bakong Switch',
+            'provider' => 'bakong_khqr',
+            'merchant_id' => 'M-SWITCH',
+            'environment' => 'sandbox',
+            'api_base_url' => 'https://bakong.test',
+            'api_key_encrypted' => Crypt::encryptString('switch-secret-123'),
+            'is_active' => true,
+        ]);
+
+        Sanctum::actingAs($owner);
+        $checkout = $this->postJson('/api/v1/billing/checkout', [
+            'plan_id' => $proPlanId,
+            'provider_account_id' => $provider->id,
+        ])->assertCreated();
+
+        $merchantRef = $checkout->json('data.payment.merchant_reference');
+        $payload = [
+            'event_id' => 'evt_switch_pro_1',
+            'event_type' => 'payment.succeeded',
+            'merchant_id' => 'M-SWITCH',
+            'merchant_reference' => $merchantRef,
+            'tran_id' => 'TXN-SWITCH-1',
+            'status' => 'paid',
+            'paid_amount' => 30.00,
+            'paid_currency' => 'USD',
+        ];
+        $sig = 'sha256='.hash_hmac('sha256', (string) json_encode($payload), 'switch-secret-123');
+
+        $this->withHeaders(['X-Signature' => $sig])
+            ->postJson("/api/v1/billing/webhooks/{$provider->uuid}", $payload)
+            ->assertOk();
+
+        $this->assertSame('pro', $tenant->fresh()->client_tier);
+        $this->assertSame(5, (int) $tenant->fresh()->max_outlets);
+        $this->assertSame('cancelled', DB::table('tenant_subscriptions')->where('id', $oldSubId)->value('status'));
+        $this->assertSame(1, DB::table('tenant_subscriptions')->where('tenant_id', $tenant->id)->where('status', 'active')->count());
+    }
 }

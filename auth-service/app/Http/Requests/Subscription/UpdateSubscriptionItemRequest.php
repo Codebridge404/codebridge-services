@@ -8,13 +8,15 @@
 
 namespace App\Http\Requests\Subscription;
 
+use App\Models\Subscription\SaasSubscription;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Support\Facades\Gate;
 
 class UpdateSubscriptionItemRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return true;
+        return $this->user() !== null && Gate::forUser($this->user())->allows('create', SaasSubscription::class);
     }
 
     /**
@@ -41,6 +43,12 @@ class UpdateSubscriptionItemRequest extends FormRequest
             'rating' => ['nullable', 'integer', 'min:1', 'max:5'],
             'status' => ['nullable', 'in:active,trial,paused,cancelled,expired'],
             'notes' => ['nullable', 'string', 'max:2000'],
+            'tenant_id' => ['missing'],
+            'user_id' => ['missing'],
+            'is_paid' => ['missing'],
+            'plan_id' => ['missing'],
+            'plan' => ['missing'],
+            'plan_name' => ['missing'],
         ];
     }
 }

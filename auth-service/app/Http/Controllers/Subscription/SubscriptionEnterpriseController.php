@@ -138,26 +138,31 @@ class SubscriptionEnterpriseController extends Controller
 
         $newStatus = $validated['action'] === 'approve' ? 'approved' : 'deprovisioned';
 
-        if ($newStatus === 'approved') {
-            $quotaExceeded = DB::transaction(fn () => SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1));
-            if ($quotaExceeded) {
-                return response()->json([
-                    'success' => false,
-                    'code' => 'SUBSCRIPTION_QUOTA_REACHED',
-                    'message' => 'Approving this Shadow IT item exceeds the Free Forever 5-subscription limit.',
-                    'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
-                ], 402);
+        $quotaExceeded = DB::transaction(function () use ($tenantId, $detection, $newStatus, $request) {
+            if ($newStatus === 'approved' && SubscriptionQuotaMiddleware::exceedsFreeQuota($tenantId, 1)) {
+                return true;
             }
-        }
 
-        DB::table('saas_shadow_it_detections')
-            ->where('id', $detection->id)
-            ->update([
-                'status' => $newStatus,
-                'resolved_by' => $request->user()?->id,
-                'resolved_at' => now(),
-                'updated_at' => now(),
-            ]);
+            DB::table('saas_shadow_it_detections')
+                ->where('id', $detection->id)
+                ->update([
+                    'status' => $newStatus,
+                    'resolved_by' => $request->user()?->id,
+                    'resolved_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+            return false;
+        });
+
+        if ($quotaExceeded) {
+            return response()->json([
+                'success' => false,
+                'code' => 'SUBSCRIPTION_QUOTA_REACHED',
+                'message' => 'Approving this Shadow IT item exceeds the Free Forever 5-subscription limit.',
+                'limit' => SubscriptionQuotaMiddleware::FREE_FOREVER_LIMIT,
+            ], 402);
+        }
 
         if ($newStatus === 'approved') {
             SaasSubscription::create([
