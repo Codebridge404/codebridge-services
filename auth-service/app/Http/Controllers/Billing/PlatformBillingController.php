@@ -8,6 +8,7 @@ use App\Models\Billing\PaymentProviderAccount;
 use App\Models\Billing\SubscriptionBillingEvent;
 use App\Models\Billing\SubscriptionPayment;
 use App\Models\Organization\Tenant;
+use App\Models\System\PlatformDeliveryLog;
 use App\Services\Billing\PlatformSubscriptionPaymentService;
 use App\Services\PasskeyService;
 use App\Services\UserAuthorizationService;
@@ -76,6 +77,7 @@ class PlatformBillingController extends Controller
         $validated = $request->validate([
             'plan_id' => ['required', 'integer'],
             'provider_account_id' => ['required', 'integer'],
+            'promo_code' => ['nullable', 'string', 'max:50'],
         ]);
 
         $tenant = Tenant::find((int) $tenantId);
@@ -92,7 +94,8 @@ class PlatformBillingController extends Controller
                 tenant: $tenant,
                 planId: (int) $validated['plan_id'],
                 providerAccount: $provider,
-                actorId: $request->user()?->id
+                actorId: $request->user()?->id,
+                promoCode: $validated['promo_code'] ?? null
             );
         } catch (\InvalidArgumentException $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
@@ -165,6 +168,7 @@ class PlatformBillingController extends Controller
             return response()->json(['success' => false, 'message' => 'event_id is required.'], 422);
         }
 
+        $startedAt = microtime(true);
         $result = $this->billingService->processWebhookEvent(
             providerAccount: $provider,
             eventId: $eventId,
@@ -172,6 +176,36 @@ class PlatformBillingController extends Controller
             payload: $payload,
             signature: $signature
         );
+        $latencyMs = (int) max(1, round((microtime(true) - $startedAt) * 1000));
+
+        try {
+            $sanitized = collect($payload)->except(['signature', 'api_key', 'secret', 'token', 'access_token'])->all();
+            $webhookEvent = \App\Models\Billing\SubscriptionPaymentWebhookEvent::where('provider_account_id', $provider->id)
+                ->where('event_id', $eventId)
+                ->first();
+
+            PlatformDeliveryLog::updateOrCreate(
+                ['idempotency_key' => "webhook:{$provider->id}:{$eventId}"],
+                [
+                    'direction' => 'inbound',
+                    'provider' => (string) $provider->provider,
+                    'event_type' => $eventType,
+                    'status' => ($result['status'] ?? '') === 'rejected' ? 'failed' : 'delivered',
+                    'attempts' => (int) ($webhookEvent?->attempts ?? 1),
+                    'latency_ms' => $latencyMs,
+                    'http_status' => ($result['status'] ?? '') === 'rejected' ? 422 : 200,
+                    'destination_masked' => "provider:{$provider->uuid}",
+                    'sanitized_payload' => $sanitized,
+                    'last_error' => $result['reason'] ?? null,
+                    'source_table' => 'subscription_payment_webhook_events',
+                    'source_id' => $webhookEvent?->id,
+                    'request_id' => $request->header('X-Request-ID'),
+                    'trace_id' => $request->header('X-Trace-ID'),
+                ]
+            );
+        } catch (\Throwable) {
+            // Never block webhook ACK on secondary log persistence
+        }
 
         return response()->json(['success' => true, 'data' => $result]);
     }

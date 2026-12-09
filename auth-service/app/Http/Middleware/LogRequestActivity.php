@@ -85,8 +85,11 @@ class LogRequestActivity
         $elapsedMs = round((microtime(true) - $startTime) * 1000, 2);
         $durationMs = (int) max(1, round($elapsedMs));
 
-        // Sanitize input payload
+        // Sanitize input payload (redact search queries on omni-search to keep PII out of request logs)
         $sanitizedInput = $this->sanitizeInput($request->all());
+        if ($request->is('api/v1/super-admin/search') && array_key_exists('q', $sanitizedInput)) {
+            $sanitizedInput['q'] = '[REDACTED_SEARCH_QUERY]';
+        }
 
         // Extract user and tenant context
         $user = $request->user() ?? Auth::user();
