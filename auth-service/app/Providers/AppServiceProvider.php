@@ -6,9 +6,11 @@ use App\Models\Auth\User;
 use App\Models\Organization\Outlet;
 use App\Models\Organization\Tenant;
 use App\Models\Security\SecurityEvent;
+use App\Models\Subscription\SaasSubscription;
 use App\Models\System\Role;
 use App\Policies\OutletPolicy;
 use App\Policies\RolePolicy;
+use App\Policies\SaasSubscriptionPolicy;
 use App\Policies\SecurityEventPolicy;
 use App\Policies\TenantPolicy;
 use App\Policies\UserPolicy;
@@ -89,6 +91,7 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(Outlet::class, OutletPolicy::class);
         Gate::policy(Role::class, RolePolicy::class);
         Gate::policy(SecurityEvent::class, SecurityEventPolicy::class);
+        Gate::policy(SaasSubscription::class, SaasSubscriptionPolicy::class);
 
         if (! $this->app->bound('_telemetry_db_listener_registered')) {
             $this->app->instance('_telemetry_db_listener_registered', true);
