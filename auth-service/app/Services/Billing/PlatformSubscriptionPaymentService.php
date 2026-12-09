@@ -5,6 +5,8 @@ namespace App\Services\Billing;
 use App\Http\Controllers\Security\AuditLogController;
 use App\Models\Auth\User;
 use App\Models\Billing\PaymentProviderAccount;
+use App\Models\Billing\PlatformPromoCode;
+use App\Models\Billing\PlatformPromoRedemption;
 use App\Models\Billing\SubscriptionBillingEvent;
 use App\Models\Billing\SubscriptionPayment;
 use App\Models\Billing\SubscriptionPaymentWebhookEvent;
@@ -73,7 +75,8 @@ class PlatformSubscriptionPaymentService
         Tenant $tenant,
         int $planId,
         PaymentProviderAccount $providerAccount,
-        ?int $actorId = null
+        ?int $actorId = null,
+        ?string $promoCode = null
     ): array {
         $plan = DB::table('subscription_plans')
             ->where('id', $planId)
@@ -94,18 +97,78 @@ class PlatformSubscriptionPaymentService
             ->values()
             ->all();
 
-        return DB::transaction(function () use ($tenant, $plan, $planModules, $providerAccount, $actorId) {
+        return DB::transaction(function () use ($tenant, $plan, $planModules, $providerAccount, $actorId, $promoCode) {
             $now = now();
+            $basePriceCents = (int) round(((float) ($plan->price ?? 0)) * 100);
+            $planCurrency = strtoupper((string) ($plan->currency ?? 'USD'));
+            $discountCents = 0;
+            $promo = null;
+
+            if ($promoCode !== null && trim($promoCode) !== '') {
+                $normalizedCode = strtoupper(trim($promoCode));
+                $promo = PlatformPromoCode::where('code', $normalizedCode)->lockForUpdate()->first();
+
+                if (! $promo || ! $promo->is_active) {
+                    throw new \InvalidArgumentException('Promo code is invalid or inactive.');
+                }
+                if ($promo->starts_at && $promo->starts_at->isFuture()) {
+                    throw new \InvalidArgumentException('Promo code is not active yet.');
+                }
+                if ($promo->expires_at && $promo->expires_at->isPast()) {
+                    throw new \InvalidArgumentException('Promo code has expired.');
+                }
+                if (! empty($promo->eligible_plan_ids) && ! in_array((int) $plan->id, array_map('intval', $promo->eligible_plan_ids), true)) {
+                    throw new \InvalidArgumentException('Promo code is not eligible for the selected plan.');
+                }
+                if ($promo->max_total_uses !== null && $promo->times_used >= $promo->max_total_uses) {
+                    throw new \InvalidArgumentException('Promo code usage limit has been reached.');
+                }
+
+                $tenantUsedCount = PlatformPromoRedemption::where('promo_code_id', $promo->id)
+                    ->where('tenant_id', $tenant->id)
+                    ->whereIn('status', ['reserved', 'redeemed'])
+                    ->count();
+
+                if ($tenantUsedCount >= $promo->max_uses_per_tenant) {
+                    throw new \InvalidArgumentException('Tenant promo code usage limit has been reached.');
+                }
+
+                if (! $promo->applies_to_renewals) {
+                    $hasPriorSub = DB::table('tenant_subscriptions')
+                        ->where('tenant_id', $tenant->id)
+                        ->whereIn('status', ['active', 'past_due', 'expired', 'cancelled'])
+                        ->exists();
+                    if ($hasPriorSub) {
+                        throw new \InvalidArgumentException('Promo code applies only to first-time subscriptions.');
+                    }
+                }
+
+                if ($promo->discount_type === 'percentage') {
+                    $discountCents = (int) round($basePriceCents * ((float) $promo->discount_value / 100));
+                } else {
+                    if (strtoupper((string) $promo->currency) !== $planCurrency) {
+                        throw new \InvalidArgumentException('Promo code currency does not match plan currency.');
+                    }
+                    $discountCents = (int) round(((float) $promo->discount_value) * 100);
+                }
+                $discountCents = max(0, min($basePriceCents, $discountCents));
+            }
+
+            $finalPrice = round(max(0, $basePriceCents - $discountCents) / 100, 2);
+            $discountAmount = round($discountCents / 100, 2);
+
             $subId = DB::table('tenant_subscriptions')->insertGetId([
                 'uuid' => (string) Str::uuid(),
                 'tenant_id' => $tenant->id,
                 'plan_id' => $plan->id,
+                'promo_code_id' => $promo?->id,
                 'plan_name' => $plan->slug ?? $plan->name,
                 'status' => 'pending',
                 'billing_cycle' => $plan->billing_cycle ?? 'monthly',
-                'agreed_price' => $plan->price ?? 0,
-                'price' => $plan->price ?? 0,
-                'currency' => strtoupper((string) ($plan->currency ?? 'USD')),
+                'agreed_price' => $finalPrice,
+                'discount_amount' => $discountAmount,
+                'price' => $finalPrice,
+                'currency' => $planCurrency,
                 'entitlements_json' => json_encode($planModules),
                 'max_outlets' => (int) ($plan->max_outlets ?? $tenant->max_outlets ?? 5),
                 'max_registers' => (int) ($plan->max_registers ?? $tenant->max_registers ?? 10),
@@ -121,11 +184,24 @@ class PlatformSubscriptionPaymentService
                 'tenant_subscription_id' => $subId,
                 'provider_account_id' => $providerAccount->id,
                 'merchant_reference' => 'CB-SUB-'.$tenant->id.'-'.Str::upper(Str::random(10)),
-                'expected_amount' => $plan->price ?? 0,
-                'expected_currency' => strtoupper((string) ($plan->currency ?? 'USD')),
+                'expected_amount' => $finalPrice,
+                'expected_currency' => $planCurrency,
                 'status' => 'pending',
                 'expires_at' => $now->copy()->addMinutes(30),
             ]);
+
+            if ($promo) {
+                $promo->increment('times_used');
+                PlatformPromoRedemption::create([
+                    'promo_code_id' => $promo->id,
+                    'tenant_id' => $tenant->id,
+                    'tenant_subscription_id' => $subId,
+                    'subscription_payment_id' => $payment->id,
+                    'discount_amount' => $discountAmount,
+                    'currency' => $planCurrency,
+                    'status' => 'reserved',
+                ]);
+            }
 
             SubscriptionBillingEvent::create([
                 'tenant_subscription_id' => $subId,
@@ -134,7 +210,12 @@ class PlatformSubscriptionPaymentService
                 'amount' => $payment->expected_amount,
                 'currency' => $payment->expected_currency,
                 'old_values' => null,
-                'new_values' => ['status' => 'pending', 'plan' => $plan->slug ?? $plan->name],
+                'new_values' => array_filter([
+                    'status' => 'pending',
+                    'plan' => $plan->slug ?? $plan->name,
+                    'promo_code' => $promo?->code,
+                    'discount_amount' => $promo ? $discountAmount : null,
+                ], fn ($v) => $v !== null),
                 'triggered_by' => $actorId,
                 'created_at' => $now,
             ]);
@@ -374,6 +455,13 @@ class PlatformSubscriptionPaymentService
                 $tenantIdForCache = (int) $sub->tenant_id;
                 $this->activateSubscriptionAndEntitlements($sub, $now);
             }
+
+            PlatformPromoRedemption::where('subscription_payment_id', $payment->id)
+                ->where('status', 'reserved')
+                ->update([
+                    'status' => 'redeemed',
+                    'redeemed_at' => $now,
+                ]);
 
             SubscriptionBillingEvent::create([
                 'tenant_subscription_id' => $payment->tenant_subscription_id,

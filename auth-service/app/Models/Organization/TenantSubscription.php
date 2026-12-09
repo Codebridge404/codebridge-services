@@ -41,22 +41,36 @@ class TenantSubscription extends Model
     protected $table = 'tenant_subscriptions';
 
     protected $fillable = [
+        'uuid',
         'tenant_id',
+        'plan_id',
+        'promo_code_id',
         'plan_name',
         'billing_cycle',
+        'agreed_price',
+        'discount_amount',
         'price',
         'currency',
         'status',
         'starts_at',
         'expires_at',
+        'grace_period_ends_at',
+        'last_reminder_sent_at',
+        'last_reminder_type',
         'notes',
     ];
 
     protected $casts = [
         'tenant_id' => 'integer',
+        'plan_id' => 'integer',
+        'promo_code_id' => 'integer',
+        'agreed_price' => 'decimal:2',
+        'discount_amount' => 'decimal:2',
         'price' => 'decimal:2',
         'starts_at' => 'datetime',
         'expires_at' => 'datetime',
+        'grace_period_ends_at' => 'datetime',
+        'last_reminder_sent_at' => 'datetime',
     ];
 
     /**

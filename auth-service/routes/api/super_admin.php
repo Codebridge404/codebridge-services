@@ -1,12 +1,16 @@
 <?php
 
+use App\Http\Controllers\Billing\PlatformPromoCodeController;
+use App\Http\Controllers\Billing\PlatformSubscriptionRadarController;
 use App\Http\Controllers\Organization\ClientTierController;
 use App\Http\Controllers\Organization\SubscriptionPlanController;
 use App\Http\Controllers\Organization\TenantController;
 use App\Http\Controllers\Security\IpRuleController;
 use App\Http\Controllers\System\MaintenanceController;
+use App\Http\Controllers\System\PlatformDeliveryController;
 use App\Http\Controllers\System\PlatformModuleController;
 use App\Http\Controllers\System\QueueMonitorController;
+use App\Http\Controllers\System\SuperAdminSearchController;
 use App\Http\Controllers\System\SupportController;
 use App\Http\Controllers\System\TelemetryController;
 use Illuminate\Support\Facades\Route;
@@ -70,4 +74,23 @@ Route::middleware('role:super_admin')->prefix('super-admin')->group(function () 
     Route::get('/security/ip-rules', [IpRuleController::class, 'index']);
     Route::post('/security/ip-rules', [IpRuleController::class, 'store']);
     Route::delete('/security/ip-rules/{id}', [IpRuleController::class, 'destroy']);
+
+    // Global Super Admin Omni-Search
+    Route::get('/search', [SuperAdminSearchController::class, 'index'])
+        ->middleware('throttle:60,1');
+
+    // Subscription Renewal Radar, Grace Period & SaaS Promo Codes
+    Route::get('/subscriptions/expiring', [PlatformSubscriptionRadarController::class, 'expiring']);
+    Route::post('/subscriptions/{id}/extend-grace-period', [PlatformSubscriptionRadarController::class, 'extendGracePeriod']);
+
+    Route::get('/promo-codes', [PlatformPromoCodeController::class, 'index']);
+    Route::post('/promo-codes', [PlatformPromoCodeController::class, 'store']);
+    Route::get('/promo-codes/{id}', [PlatformPromoCodeController::class, 'show']);
+    Route::patch('/promo-codes/{id}', [PlatformPromoCodeController::class, 'update']);
+    Route::delete('/promo-codes/{id}', [PlatformPromoCodeController::class, 'destroy']);
+
+    // Webhook & Notification Delivery Log & Replay
+    Route::get('/deliveries', [PlatformDeliveryController::class, 'index']);
+    Route::get('/deliveries/{id}', [PlatformDeliveryController::class, 'show']);
+    Route::post('/deliveries/{id}/replay', [PlatformDeliveryController::class, 'replay']);
 });

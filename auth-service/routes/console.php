@@ -18,15 +18,6 @@ Schedule::call(function () {
     }
 })->name('monitoring:auth:scheduler:heartbeat')->everyMinute();
 
-// Scheduler heartbeat for infrastructure queue/cron monitoring
-Schedule::call(function () {
-    try {
-        Cache::put('monitoring:auth:scheduler:last_seen', now()->toIso8601String(), 86400);
-    } catch (Throwable) {
-        // Safe fall-through
-    }
-})->name('monitoring:auth:scheduler:heartbeat')->everyMinute();
-
 // CodeBridges Meeting Module Scheduled Background Turnovers & Reminders
 Schedule::command('meetings:auto-release')->everyMinute()->withoutOverlapping();
 Schedule::command('meetings:send-reminders')->everyMinute()->withoutOverlapping();
