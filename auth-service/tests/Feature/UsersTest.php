@@ -4,6 +4,8 @@ namespace Tests\Feature;
 
 use App\Models\Auth\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
@@ -46,8 +48,8 @@ class UsersTest extends TestCase
         $tenantId = $admin->tenant_id;
 
         // Create tenant-owned outlet
-        $outletUuid = (string) \Illuminate\Support\Str::uuid();
-        \Illuminate\Support\Facades\DB::table('outlets')->insert([
+        $outletUuid = (string) Str::uuid();
+        DB::table('outlets')->insert([
             'uuid' => $outletUuid,
             'tenant_id' => $tenantId,
             'name' => 'Branch 1',
@@ -57,14 +59,14 @@ class UsersTest extends TestCase
         ]);
 
         // Create other tenant and outlet
-        $otherTenantId = \Illuminate\Support\Facades\DB::table('tenants')->insertGetId([
+        $otherTenantId = DB::table('tenants')->insertGetId([
             'name' => 'Other Tenant',
-            'slug' => 'other-tenant-' . uniqid(),
+            'slug' => 'other-tenant-'.uniqid(),
             'created_at' => now(),
             'updated_at' => now(),
         ]);
-        $otherOutletUuid = (string) \Illuminate\Support\Str::uuid();
-        \Illuminate\Support\Facades\DB::table('outlets')->insert([
+        $otherOutletUuid = (string) Str::uuid();
+        DB::table('outlets')->insert([
             'uuid' => $otherOutletUuid,
             'tenant_id' => $otherTenantId,
             'name' => 'Foreign Branch',
@@ -74,19 +76,19 @@ class UsersTest extends TestCase
         ]);
 
         // Create tenant-owned role
-        $roleId = \Illuminate\Support\Facades\DB::table('roles')->insertGetId([
+        $roleId = DB::table('roles')->insertGetId([
             'tenant_id' => $tenantId,
             'name' => 'Barista',
-            'slug' => 'barista-' . uniqid(),
+            'slug' => 'barista-'.uniqid(),
             'created_at' => now(),
             'updated_at' => now(),
         ]);
 
         // Create role belonging to another tenant
-        $otherRoleId = \Illuminate\Support\Facades\DB::table('roles')->insertGetId([
+        $otherRoleId = DB::table('roles')->insertGetId([
             'tenant_id' => $otherTenantId,
             'name' => 'Foreign Role',
-            'slug' => 'foreign-role-' . uniqid(),
+            'slug' => 'foreign-role-'.uniqid(),
             'created_at' => now(),
             'updated_at' => now(),
         ]);
@@ -118,7 +120,7 @@ class UsersTest extends TestCase
         $res->assertJsonPath('data.outlet_uuid', $outletUuid);
 
         // Verify stored invitation in user_invitations
-        $invitation = \Illuminate\Support\Facades\DB::table('user_invitations')
+        $invitation = DB::table('user_invitations')
             ->where('email', 'new.staff@example.com')
             ->first();
         $this->assertNotNull($invitation);
@@ -127,5 +129,50 @@ class UsersTest extends TestCase
         $this->assertEquals($outletUuid, $invitation->outlet_uuid);
         $this->assertEquals($admin->id, $invitation->invited_by);
         $this->assertNotNull($invitation->token_hash);
+    }
+
+    public function test_deleting_user_with_security_events_nullifies_user_id_and_deletes_user(): void
+    {
+        $tenantId = DB::table('tenants')->insertGetId([
+            'name' => 'Delete User Tenant',
+            'slug' => 'delete-user-'.uniqid(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $admin = User::factory()->create([
+            'tenant_id' => $tenantId,
+            'role' => 'organization',
+        ]);
+        $target = User::factory()->create([
+            'tenant_id' => $tenantId,
+            'role' => 'cashier',
+        ]);
+
+        DB::table('security_events')->insert([
+            'uuid' => (string) Str::uuid(),
+            'tenant_id' => $tenantId,
+            'user_id' => $target->id,
+            'request_id' => (string) Str::uuid(),
+            'event_type' => 'login_failed',
+            'severity' => 'low',
+            'rule_code' => 'AUTH_FAILED',
+            'summary' => 'Failed login test',
+            'occurred_at' => now(),
+            'created_at' => now(),
+        ]);
+
+        Sanctum::actingAs($admin, ['*']);
+
+        $this->deleteJson("/api/v1/users/{$target->id}")
+            ->assertOk()
+            ->assertJsonPath('status', 'success');
+
+        $this->assertDatabaseMissing('users', ['id' => $target->id]);
+        $this->assertDatabaseHas('security_events', [
+            'tenant_id' => $tenantId,
+            'user_id' => null,
+            'event_type' => 'login_failed',
+        ]);
     }
 }
