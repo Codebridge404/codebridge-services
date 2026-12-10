@@ -810,24 +810,7 @@ class UserController extends Controller
                     DB::table('api_keys')->where('user_id', $id)->delete();
                     DB::table('support_tickets')->where('user_id', $id)->delete();
                     DB::table('meeting_notifications')->where('user_id', $id)->delete();
-                    if (SchemaGuard::hasTable('employees')) {
-                        DB::table('employees')->where('user_id', $id)->update(['user_id' => null]);
-                    }
-                    if (SchemaGuard::hasTable('tenants')) {
-                        DB::table('tenants')->where('owner_user_id', $id)->update(['owner_user_id' => null]);
-                    }
-                    if (SchemaGuard::hasTable('attendances')) {
-                        DB::table('attendances')->where('user_id', $id)->update(['user_id' => null]);
-                    }
-                    if (SchemaGuard::hasTable('audit_logs')) {
-                        DB::table('audit_logs')->where('user_id', $id)->update(['user_id' => null]);
-                    }
-                    if (SchemaGuard::hasTable('api_request_logs')) {
-                        DB::table('api_request_logs')->where('user_id', $id)->update(['user_id' => null]);
-                    }
-                    if (SchemaGuard::hasTable('meeting_attendees')) {
-                        DB::table('meeting_attendees')->where('user_id', $id)->update(['user_id' => null]);
-                    }
+                    $this->nullifyUserAuditReferences($id);
 
                     DB::table('users')->where('id', $id)->delete();
                 }
@@ -854,25 +837,7 @@ class UserController extends Controller
             DB::table('api_keys')->where('user_id', $id)->delete();
             DB::table('support_tickets')->where('user_id', $id)->delete();
             DB::table('meeting_notifications')->where('user_id', $id)->delete();
-
-            if (SchemaGuard::hasTable('employees')) {
-                DB::table('employees')->where('user_id', $id)->update(['user_id' => null]);
-            }
-            if (SchemaGuard::hasTable('tenants')) {
-                DB::table('tenants')->where('owner_user_id', $id)->update(['owner_user_id' => null]);
-            }
-            if (SchemaGuard::hasTable('attendances')) {
-                DB::table('attendances')->where('user_id', $id)->update(['user_id' => null]);
-            }
-            if (SchemaGuard::hasTable('audit_logs')) {
-                DB::table('audit_logs')->where('user_id', $id)->update(['user_id' => null]);
-            }
-            if (SchemaGuard::hasTable('api_request_logs')) {
-                DB::table('api_request_logs')->where('user_id', $id)->update(['user_id' => null]);
-            }
-            if (SchemaGuard::hasTable('meeting_attendees')) {
-                DB::table('meeting_attendees')->where('user_id', $id)->update(['user_id' => null]);
-            }
+            $this->nullifyUserAuditReferences($id);
 
             DB::table('users')->where('id', $id)->delete();
 
@@ -883,6 +848,21 @@ class UserController extends Controller
             DB::rollBack();
 
             return response()->json(['status' => 'error', 'message' => 'Failed to delete user account: '.$e->getMessage()], 500);
+        }
+    }
+
+    private function nullifyUserAuditReferences(int $userId): void
+    {
+        if (SchemaGuard::hasTable('employees')) {
+            DB::table('employees')->where('user_id', $userId)->update(['user_id' => null]);
+        }
+        if (SchemaGuard::hasTable('tenants')) {
+            DB::table('tenants')->where('owner_user_id', $userId)->update(['owner_user_id' => null]);
+        }
+        foreach (['attendances', 'audit_logs', 'api_request_logs', 'security_events', 'meeting_attendees'] as $table) {
+            if (SchemaGuard::hasTable($table)) {
+                DB::table($table)->where('user_id', $userId)->update(['user_id' => null]);
+            }
         }
     }
 }
