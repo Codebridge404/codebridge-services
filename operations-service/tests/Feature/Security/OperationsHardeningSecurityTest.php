@@ -193,14 +193,16 @@ class OperationsHardeningSecurityTest extends TestCase
         ])->assertStatus(422)
             ->assertJsonPath('paid', false);
 
-        // Webhook with force_settle flag must not bypass verification
-        $this->postJson('/api/v1/payments/khqr-webhook', [
+        config(['services.bakong.webhook_secret' => 'bakong-test-signature-key', 'services.bakong.token' => 'test-provider-token']);
+        $payload = [
             'merchant_reference' => 'BILL-SEC-001',
             'hash' => 'hash_tampered_1usd',
-            'force_settle' => true,
             'status' => 'SUCCESS',
-        ])->assertStatus(202)
-            ->assertJsonPath('data.settled', false);
+        ];
+        $this->postJson('/api/v1/payments/khqr-webhook', $payload)->assertUnauthorized();
+        $signature = hash_hmac('sha256', json_encode($payload), 'bakong-test-signature-key');
+        $this->withHeader('X-Bakong-Signature', $signature)->postJson('/api/v1/payments/khqr-webhook', $payload)
+            ->assertStatus(202)->assertJsonPath('data.settled', false);
 
         $this->assertDatabaseHas('payment_attempts', [
             'id' => $attemptId,
@@ -311,6 +313,58 @@ class OperationsHardeningSecurityTest extends TestCase
         ])->assertStatus(422);
     }
 
+    public function test_checkout_uses_outlet_tax_coupon_quota_and_idempotent_refunds(): void
+    {
+        config(['services.pos.tax_enabled' => true, 'services.pos.tax_rate' => 10]);
+        $product = Product::create([
+            'tenant_id' => '101', 'name' => 'Coffee beans', 'sku' => 'server-priced-coffee',
+            'selling_price' => 10, 'is_active' => true,
+        ]);
+        $this->assertNotNull($product->id);
+        $cashier = User::factory()->create(['role' => 'cashier']);
+        $cashier->tenant_id = '101';
+        Sanctum::actingAs($cashier, ['*']);
+        $checkout = [
+            'outlet_id' => 1, 'register_id' => 1, 'tender_type' => 'cash',
+            'items' => [['product_id' => $product->id, 'quantity' => 1]],
+            'tax_total' => 0,
+        ];
+
+        $this->postJson('/api/v1/sales', $checkout)->assertUnprocessable();
+        $this->postJson('/api/v1/sales', $checkout + ['idempotency_key' => 'unapproved-discount', 'discount_total' => 10])
+            ->assertUnprocessable();
+
+        $coupon = DB::table('coupons')->insertGetId([
+            'tenant_id' => 101, 'code' => 'LIMITED10', 'discount_type' => 'percentage',
+            'discount_value' => 10, 'usage_limit' => 1,
+        ]);
+        $payload = $checkout + ['idempotency_key' => 'one-verified-checkout', 'coupon_code' => 'LIMITED10'];
+        $this->postJson('/api/v1/sales', $payload)->assertCreated();
+        $this->postJson('/api/v1/sales', $payload)->assertSuccessful();
+        $this->postJson('/api/v1/sales', array_replace($payload, ['idempotency_key' => 'second-checkout']))
+            ->assertUnprocessable();
+        $this->assertDatabaseHas('coupons', ['id' => $coupon, 'used_count' => 1]);
+        $sale = DB::table('sales')->where('idempotency_key', 'one-verified-checkout')->first();
+        $this->assertEquals(0.90, $sale->tax_total);
+        $this->assertEquals(9.90, $sale->grand_total);
+
+        $supervisor = User::factory()->create(['role' => 'supervisor']);
+        $supervisor->tenant_id = '101';
+        Sanctum::actingAs($supervisor, ['*']);
+        $line = DB::table('sale_lines')->where('sale_id', $sale->id)->first();
+        $refund = [
+            'idempotency_key' => 'one-return',
+            'reason' => 'Returned unopened',
+            'items' => [['sale_line_id' => $line->id, 'quantity' => 1, 'restock_decision' => 'wastage']],
+        ];
+
+        $this->postJson("/api/v1/sales/{$sale->id}/refund", $refund)->assertCreated();
+        $this->postJson("/api/v1/sales/{$sale->id}/refund", $refund)->assertSuccessful();
+        $this->assertSame(1, DB::table('refunds')->where('sale_id', $sale->id)->count());
+        $this->assertDatabaseHas('refunds', ['sale_id' => $sale->id, 'amount' => 9.90]);
+        $this->assertDatabaseHas('inventory_movements', ['product_id' => $product->id, 'movement_type' => 'wastage', 'quantity_change' => 0]);
+    }
+
     public function test_rbac_denies_customer_role_on_protected_finance_reports_and_shifts(): void
     {
         $customer = User::factory()->create(['role' => 'customer']);
@@ -404,6 +458,37 @@ class OperationsHardeningSecurityTest extends TestCase
                 ],
             ],
         ])->assertStatus(422);
+    }
+
+    public function test_received_transfer_cannot_be_reopened_and_credited_again(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $admin->tenant_id = '101';
+        Sanctum::actingAs($admin, ['*']);
+
+        $transferId = DB::table('stock_transfers')->insertGetId([
+            'tenant_id' => 101,
+            'transfer_number' => 'TRF-101-RECEIVED',
+            'from_outlet_id' => 1,
+            'to_outlet_id' => 2,
+            'user_id' => $admin->id,
+            'status' => 'received',
+            'dispatched_at' => now()->subDay(),
+            'received_at' => now(),
+        ]);
+        $url = "/api/v1/inventory/transfers/{$transferId}";
+        $this->patchJson($url.'/dispute', [
+            'dispute_notes' => 'Already received',
+            'items' => [['product_id' => 1, 'disputed_quantity' => 1, 'dispute_reason' => 'short_shipped']],
+        ])->assertStatus(409);
+        $this->assertDatabaseHas('stock_transfers', ['id' => $transferId, 'status' => 'received']);
+
+        // Older records may already have been reopened after receipt.
+        DB::table('stock_transfers')->where('id', $transferId)->update(['status' => 'disputed']);
+        $this->patchJson($url.'/resolve-dispute', [
+            'resolution_action' => 'accept_shortage',
+            'resolution_notes' => 'Check prior receipt',
+        ])->assertStatus(409);
     }
 
     public function test_inventory_transfers_purchases_and_expired_enforce_tenant_isolation(): void

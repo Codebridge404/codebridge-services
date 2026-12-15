@@ -76,7 +76,7 @@ class ApiRequestLogController extends Controller
 
         // Filter by path / endpoint
         if ($request->filled('path')) {
-            $query->where('path', 'like', '%' . trim($request->input('path')) . '%');
+            $query->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [\App\Support\SchemaGuard::containsLikePattern($request->input('path'))]);
         }
 
         // Date range filter
@@ -91,12 +91,12 @@ class ApiRequestLogController extends Controller
 
         // Search in path, IP address, request_id, or error_message
         if ($request->filled('search')) {
-            $search = '%' . trim($request->input('search')) . '%';
+            $search = \App\Support\SchemaGuard::containsLikePattern($request->input('search'));
             $query->where(function ($q) use ($search) {
-                $q->where('path', 'like', $search)
-                    ->orWhere('ip_address', 'like', $search)
-                    ->orWhere('request_id', 'like', $search)
-                    ->orWhere('error_message', 'like', $search);
+                $q->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(ip_address) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(request_id) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(error_message) LIKE ? ESCAPE '!'", [$search]);
             });
         }
 

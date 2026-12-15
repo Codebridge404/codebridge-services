@@ -2,7 +2,9 @@
 
 namespace App\Http\Controllers\Internal;
 
+use App\Http\Controllers\Api\V1\PaymentController;
 use App\Http\Controllers\Controller;
+use App\Support\LogRedactor;
 use App\Support\SchemaGuard;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -75,7 +77,7 @@ class InternalOperationsSyncController extends Controller
      * List POS payment webhook events (ABA PayWay / Bakong KHQR) for Super Admin Delivery Logs.
      * GET /api/v1/internal/deliveries
      */
-    public function deliveries(Request $request): JsonResponse
+    public function deliveries(Request $request, ?int $id = null): JsonResponse
     {
         $validated = $request->validate([
             'provider' => ['nullable', 'string', 'max:50'],
@@ -114,6 +116,9 @@ class InternalOperationsSyncController extends Controller
                 'ppa.merchant_id as merchant_id',
             ]);
 
+        if ($id !== null) {
+            $query->where('pwe.id', $id);
+        }
         if (! empty($validated['provider'])) {
             $query->where('ppa.provider', $validated['provider']);
         }
@@ -139,9 +144,8 @@ class InternalOperationsSyncController extends Controller
                 ? (json_decode($row->verified_payload, true) ?: [])
                 : (is_array($row->verified_payload) ? $row->verified_payload : []);
 
-            $sanitizedPayload = collect($payload)
-                ->except(['signature', 'hash', 'api_key', 'secret', 'token', 'access_token'])
-                ->all();
+            $sanitizedPayload = LogRedactor::sanitizeArray(collect($payload)
+                ->except(['signature', 'hash', 'api_key', 'secret', 'token', 'access_token'])->all());
 
             return [
                 'id' => 'ops-'.$row->id,
@@ -153,7 +157,7 @@ class InternalOperationsSyncController extends Controller
                 'event_type' => (string) $row->event_type,
                 'status' => (string) $row->status,
                 'attempts' => (int) $row->attempts,
-                'destination_masked' => $row->merchant_id ? 'merchant:'.$row->merchant_id : null,
+                'destination_masked' => $row->merchant_id ? 'merchant:***'.substr($row->merchant_id, -4) : null,
                 'sanitized_payload' => $sanitizedPayload,
                 'last_error' => $row->last_error,
                 'idempotency_key' => (string) $row->dedup_key,
@@ -161,6 +165,12 @@ class InternalOperationsSyncController extends Controller
                 'processed_at' => $row->processed_at,
             ];
         })->values()->all();
+
+        if ($id !== null) {
+            $row = $rows[0] ?? null;
+
+            return response()->json(['status' => $row ? 'success' : 'error', 'data' => $row], $row ? 200 : 404);
+        }
 
         return response()->json([
             'status' => 'success',
@@ -173,70 +183,31 @@ class InternalOperationsSyncController extends Controller
      * Safely replay an operations-service payment webhook event with idempotency protection.
      * POST /api/v1/internal/deliveries/{id}/replay
      */
-    public function replayDelivery(int $id): JsonResponse
+    public function replayDelivery(int $id, PaymentController $payments): JsonResponse
     {
-        if (! SchemaGuard::hasTable('payment_webhook_events')) {
-            return response()->json(['status' => 'error', 'message' => 'Webhook table unavailable.'], 404);
+        $event = DB::table('payment_webhook_events')->where('id', $id)->first();
+        if (! $event) {
+            return response()->json(['status' => 'error', 'message' => 'Operations delivery event not found.'], 404);
+        }
+        if ($event->status === 'completed') {
+            return response()->json([
+                'status' => 'success',
+                'data' => ['id' => 'ops-'.$id, 'status' => 'duplicate', 'applied' => false],
+            ]);
         }
 
-        $result = DB::transaction(function () use ($id) {
-            $event = DB::table('payment_webhook_events')->where('id', $id)->lockForUpdate()->first();
-            if (! $event) {
-                return ['http' => 404, 'body' => ['status' => 'error', 'message' => 'Operations delivery event not found.']];
-            }
+        $result = $payments->verifyBakongDelivery($id);
+        if (! $result['settled']) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'REPLAY_REQUIRES_MANUAL_INVESTIGATION',
+                'message' => 'The provider could not verify a payment for this delivery.',
+            ], 422);
+        }
 
-            if ($event->status === 'processed') {
-                DB::table('payment_webhook_events')->where('id', $id)->update([
-                    'attempts' => ((int) $event->attempts) + 1,
-                    'updated_at' => now(),
-                ]);
-
-                return [
-                    'http' => 200,
-                    'body' => [
-                        'status' => 'success',
-                        'data' => [
-                            'id' => 'ops-'.$id,
-                            'status' => 'duplicate',
-                            'applied' => false,
-                            'message' => 'Payment webhook already processed; skipped duplicate settlement.',
-                        ],
-                    ],
-                ];
-            }
-
-            if (empty($event->verified_payload)) {
-                return [
-                    'http' => 422,
-                    'body' => [
-                        'status' => 'error',
-                        'code' => 'REPLAY_REQUIRES_MANUAL_INVESTIGATION',
-                        'message' => 'Missing verified payload; manual investigation required.',
-                    ],
-                ];
-            }
-
-            DB::table('payment_webhook_events')->where('id', $id)->update([
-                'attempts' => ((int) $event->attempts) + 1,
-                'status' => 'processed',
-                'processed_at' => now(),
-                'last_error' => null,
-                'updated_at' => now(),
-            ]);
-
-            return [
-                'http' => 200,
-                'body' => [
-                    'status' => 'success',
-                    'data' => [
-                        'id' => 'ops-'.$id,
-                        'status' => 'replayed',
-                        'applied' => true,
-                    ],
-                ],
-            ];
-        });
-
-        return response()->json($result['body'], $result['http']);
+        return response()->json([
+            'status' => 'success',
+            'data' => ['id' => 'ops-'.$id, 'status' => $result['applied'] ? 'replayed' : 'duplicate', 'applied' => $result['applied']],
+        ]);
     }
 }

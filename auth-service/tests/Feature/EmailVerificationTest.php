@@ -294,8 +294,10 @@ class EmailVerificationTest extends TestCase
     /**
      * Test preview email verification HTML template endpoint.
      */
-    public function test_can_preview_email_verification_template(): void
+    public function test_can_preview_email_verification_template_only_locally(): void
     {
+        $this->get('/api/v1/auth/email/template-preview')->assertNotFound();
+        $this->app->detectEnvironment(fn () => 'local');
         $response = $this->get('/api/v1/auth/email/template-preview?name=TestUser&code=123456');
 
         $response->assertStatus(200);

@@ -45,7 +45,7 @@ class SuperAdminSearchController extends Controller
         }
 
         $limit = (int) ($validated['limit'] ?? 5);
-        $like = '%'.$this->escapeLike($query).'%';
+        $like = SchemaGuard::containsLikePattern($query);
         $permissions = $this->resolvePermissions($actor);
 
         $results = [
@@ -59,11 +59,11 @@ class SuperAdminSearchController extends Controller
         if ($this->canSearchType($permissions, 'platform.search.tenants') && SchemaGuard::hasTable('tenants')) {
             $results['tenants'] = DB::table('tenants')
                 ->where(function ($q) use ($like) {
-                    $q->where('name', 'like', $like)
-                        ->orWhere('slug', 'like', $like)
-                        ->orWhere('email', 'like', $like)
-                        ->orWhere('company_code', 'like', $like)
-                        ->orWhere('uuid', 'like', $like);
+                    $q->whereRaw("LOWER(name) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(slug) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(email) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(company_code) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(uuid) LIKE ? ESCAPE '!'", [$like]);
                 })
                 ->orderBy('name')
                 ->limit($limit)
@@ -83,9 +83,9 @@ class SuperAdminSearchController extends Controller
         if ($this->canSearchType($permissions, 'platform.search.users') && SchemaGuard::hasTable('users')) {
             $results['users'] = DB::table('users')
                 ->where(function ($q) use ($like) {
-                    $q->where('name', 'like', $like)
-                        ->orWhere('email', 'like', $like)
-                        ->orWhere('uuid', 'like', $like);
+                    $q->whereRaw("LOWER(name) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(email) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(uuid) LIKE ? ESCAPE '!'", [$like]);
                 })
                 ->orderBy('name')
                 ->limit($limit)
@@ -106,9 +106,9 @@ class SuperAdminSearchController extends Controller
             $results['outlets'] = DB::table('outlets as o')
                 ->leftJoin('tenants as t', 't.id', '=', 'o.tenant_id')
                 ->where(function ($q) use ($like) {
-                    $q->where('o.name', 'like', $like)
-                        ->orWhere('o.code', 'like', $like)
-                        ->orWhere('o.uuid', 'like', $like);
+                    $q->whereRaw("LOWER(o.name) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(o.code) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(o.uuid) LIKE ? ESCAPE '!'", [$like]);
                 })
                 ->orderBy('o.name')
                 ->limit($limit)
@@ -130,9 +130,9 @@ class SuperAdminSearchController extends Controller
             if (SchemaGuard::hasTable('store_credit_invoices')) {
                 $invoices = DB::table('store_credit_invoices')
                     ->where(function ($q) use ($like) {
-                        $q->where('invoice_number', 'like', $like)
-                            ->orWhere('payment_reference', 'like', $like)
-                            ->orWhere('uuid', 'like', $like);
+                        $q->whereRaw("LOWER(invoice_number) LIKE ? ESCAPE '!'", [$like])
+                            ->orWhereRaw("LOWER(payment_reference) LIKE ? ESCAPE '!'", [$like])
+                            ->orWhereRaw("LOWER(uuid) LIKE ? ESCAPE '!'", [$like]);
                     })
                     ->orderByDesc('id')
                     ->limit($limit)
@@ -157,9 +157,9 @@ class SuperAdminSearchController extends Controller
         if ($this->canSearchType($permissions, 'platform.search.api_clients') && SchemaGuard::hasTable('api_clients')) {
             $results['api_clients'] = DB::table('api_clients')
                 ->where(function ($q) use ($like) {
-                    $q->where('name', 'like', $like)
-                        ->orWhere('client_type', 'like', $like)
-                        ->orWhere('uuid', 'like', $like);
+                    $q->whereRaw("LOWER(name) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(client_type) LIKE ? ESCAPE '!'", [$like])
+                        ->orWhereRaw("LOWER(uuid) LIKE ? ESCAPE '!'", [$like]);
                 })
                 ->orderBy('name')
                 ->limit($limit)

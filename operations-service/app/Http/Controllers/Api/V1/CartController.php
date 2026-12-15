@@ -71,8 +71,7 @@ class CartController extends Controller
         $outletId = (int) ($validated['outlet_id'] ?? $request->user()?->outlet_id ?? 1);
         [$scopedTenantId, $cacheKey] = $this->resolveScopedCartCacheKey($request, $outletId);
 
-        $heldCarts = Cache::get($cacheKey, []);
-        $holdCode = 'HOLD-' . strtoupper(Str::random(5));
+        $holdCode = 'HOLD-'.Str::upper((string) Str::ulid());
 
         $newCart = [
             'id' => $holdCode,
@@ -86,8 +85,10 @@ class CartController extends Controller
             'held_at' => now()->toIso8601String(),
         ];
 
-        $heldCarts[$holdCode] = $newCart;
-        Cache::put($cacheKey, $heldCarts, now()->addDays(7));
+        DB::table('pos_held_carts')->where('scope', $cacheKey)->where('expires_at', '<=', now())->delete();
+        DB::table('pos_held_carts')->insert([
+            'id' => $holdCode, 'scope' => $cacheKey, 'payload' => json_encode($newCart), 'expires_at' => now()->addDays(7),
+        ]);
 
         return response()->json([
             'status' => 'success',
@@ -99,53 +100,63 @@ class CartController extends Controller
     public function held(Request $request)
     {
         $outletId = (int) $request->query('outlet_id', $request->user()?->outlet_id ?? 1);
-        [, $cacheKey] = $this->resolveScopedCartCacheKey($request, $outletId);
+        [, $scope] = $this->resolveScopedCartCacheKey($request, $outletId);
+        $this->importLegacyCarts($scope);
+        $carts = DB::table('pos_held_carts')->where('scope', $scope)->where('expires_at', '>', now())
+            ->pluck('payload')->map(fn ($payload) => json_decode($payload, true))->all();
 
-        $heldCarts = Cache::get($cacheKey, []);
-
-        return response()->json([
-            'status' => 'success',
-            'data' => array_values($heldCarts),
-        ]);
+        return response()->json(['status' => 'success', 'data' => $carts]);
     }
 
     public function resume(Request $request, $id)
     {
         $outletId = (int) $request->query('outlet_id', $request->user()?->outlet_id ?? 1);
-        [, $cacheKey] = $this->resolveScopedCartCacheKey($request, $outletId);
+        [, $scope] = $this->resolveScopedCartCacheKey($request, $outletId);
+        $this->importLegacyCarts($scope);
+        $cart = DB::transaction(function () use ($scope, $id) {
+            $row = DB::table('pos_held_carts')->where('scope', $scope)->where('id', $id)
+                ->where('expires_at', '>', now())->lockForUpdate()->first();
+            if ($row) {
+                DB::table('pos_held_carts')->where('scope', $scope)->where('id', $row->id)->delete();
+            }
 
-        $heldCarts = Cache::get($cacheKey, []);
-
-        if (!isset($heldCarts[$id])) {
+            return $row ? json_decode($row->payload, true) : null;
+        }, 3);
+        if (! $cart) {
             return response()->json(['status' => 'error', 'message' => 'Held cart not found or already resumed.'], 404);
         }
 
-        $cart = $heldCarts[$id];
-        unset($heldCarts[$id]);
-        Cache::put($cacheKey, $heldCarts, now()->addDays(7));
-
-        return response()->json([
-            'status' => 'success',
-            'message' => 'Cart resumed successfully.',
-            'data' => $cart,
-        ]);
+        return response()->json(['status' => 'success', 'message' => 'Cart resumed successfully.', 'data' => $cart]);
     }
 
     public function destroy(Request $request, $id)
     {
         $outletId = (int) $request->query('outlet_id', $request->user()?->outlet_id ?? 1);
-        [, $cacheKey] = $this->resolveScopedCartCacheKey($request, $outletId);
+        [, $scope] = $this->resolveScopedCartCacheKey($request, $outletId);
+        $this->importLegacyCarts($scope);
+        DB::table('pos_held_carts')->where('scope', $scope)->where('id', $id)->delete();
 
-        $heldCarts = Cache::get($cacheKey, []);
+        return response()->json(['status' => 'success', 'message' => 'Held cart discarded.']);
+    }
 
-        if (isset($heldCarts[$id])) {
-            unset($heldCarts[$id]);
-            Cache::put($cacheKey, $heldCarts, now()->addDays(7));
+    private function importLegacyCarts(string $scope): void
+    {
+        try {
+            Cache::lock($scope.':legacy-import', 10)->block(3, function () use ($scope) {
+                $carts = Cache::get($scope, []);
+                if ($carts === []) {
+                    return;
+                }
+                foreach ($carts as $id => $cart) {
+                    DB::table('pos_held_carts')->insertOrIgnore([
+                        'id' => $id, 'scope' => $scope, 'payload' => json_encode($cart),
+                        'expires_at' => now()->parse($cart['held_at'])->addDays(7),
+                    ]);
+                }
+                Cache::forget($scope);
+            });
+        } catch (\Throwable $error) {
+            report($error);
         }
-
-        return response()->json([
-            'status' => 'success',
-            'message' => 'Held cart discarded.',
-        ]);
     }
 }

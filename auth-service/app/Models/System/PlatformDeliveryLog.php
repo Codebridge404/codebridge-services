@@ -2,6 +2,7 @@
 
 namespace App\Models\System;
 
+use App\Support\LogRedactor;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Str;
 
@@ -41,6 +42,13 @@ class PlatformDeliveryLog extends Model
         'replayed_by' => 'integer',
         'replayed_at' => 'datetime',
     ];
+
+    public function getSanitizedPayloadAttribute(?string $value): ?array
+    {
+        $payload = $value === null ? null : json_decode($value, true);
+
+        return is_array($payload) ? LogRedactor::sanitizeArray($payload) : null;
+    }
 
     protected static function booted(): void
     {

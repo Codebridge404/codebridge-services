@@ -81,20 +81,6 @@ class UserAuthorizationService
             return false;
         }
 
-        if (! empty($user->pendingRole) && $user->pendingRole === 'super_admin') {
-            return true;
-        }
-
-        $rawAttributes = method_exists($user, 'getAttributes') ? $user->getAttributes() : [];
-        if (($rawAttributes['role'] ?? null) === 'super_admin') {
-            return true;
-        }
-
-        // Canonical root platform super admin email
-        if (! empty($user->email) && $user->email === 'codebridge2026@gmail.com') {
-            return true;
-        }
-
         if (! empty($user->exists) && ! empty($user->id)) {
             try {
                 if (SchemaGuard::hasTable('user_roles') && SchemaGuard::hasTable('roles')) {
@@ -105,6 +91,7 @@ class UserAuthorizationService
                         ->whereNull('ur.tenant_id')
                         ->where('r.slug', 'super_admin')
                         ->whereNull('r.tenant_id')
+                        ->whereNull('r.company_id')
                         ->where(function ($q) {
                             $q->where('r.is_active', true)->orWhereNull('r.is_active');
                         })

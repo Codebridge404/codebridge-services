@@ -213,6 +213,9 @@ class PurchaseController extends Controller
         }
 
         DB::transaction(function () use ($po, $id, $writeTenantId, $userId, $outletId, $items) {
+            $locked = DB::table('purchase_orders')->where('id', $id)->lockForUpdate()->first();
+            abort_unless($locked && in_array($locked->status, ['pending', 'ordered', 'approved'], true), 409, 'This purchase order is no longer receivable.');
+            DB::table('outlets')->where('id', $outletId)->lockForUpdate()->first();
             DB::table('purchase_orders')->where('id', $id)->update([
                 'status' => 'received',
                 'updated_at' => now(),
@@ -239,12 +242,12 @@ class PurchaseController extends Controller
                     ->where('outlet_id', $outletId)
                     ->where('product_id', $productId)
                     ->when($writeTenantId !== null, fn ($q) => $q->where('tenant_id', $writeTenantId))
-                    ->first();
+                    ->lockForUpdate()->first();
 
                 if ($balance) {
                     DB::table('inventory_balances')
                         ->where('id', $balance->id)
-                        ->increment('on_hand', $qty);
+                        ->update(['on_hand' => $balance->on_hand + $qty, 'available' => $balance->on_hand + $qty - $balance->reserved, 'updated_at' => now()]);
                 } else {
                     DB::table('inventory_balances')->insert([
                         'tenant_id' => $writeTenantId,

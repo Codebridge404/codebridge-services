@@ -34,6 +34,21 @@ use Illuminate\Support\Str;
  */
 class CrmController extends Controller
 {
+    protected function getTenantId(Request $request): ?string
+    {
+        $context = $request->attributes->get('auth_context', []);
+        if (($context['is_platform_super_admin'] ?? false) === true) {
+            $targetTenantId = $request->attributes->get('target_tenant_id');
+
+            return $targetTenantId !== null ? (string) $targetTenantId : parent::getTenantId($request);
+        }
+
+        $tenantId = $context['tenant_id'] ?? null;
+        abort_unless(is_int($tenantId) && $tenantId > 0, 403, 'An active workspace is required to access CRM.');
+
+        return (string) $tenantId;
+    }
+
     // ==========================================
     // 1. Deals Pipeline
     // ==========================================

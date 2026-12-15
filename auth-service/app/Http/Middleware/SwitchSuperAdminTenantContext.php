@@ -101,7 +101,8 @@ class SwitchSuperAdminTenantContext
         $request->attributes->set('original_tenant_id', $originalTenantId);
         $request->attributes->set('auth_tenant_id', $targetTenantId);
         $request->attributes->set('target_tenant_id', $targetTenantId);
-        $user->tenant_id = $targetTenantId;
+        $previousRequestTenant = $user->requestTenantId;
+        $user->requestTenantId = $targetTenantId;
 
         if (class_exists(AuditLogController::class)) {
             AuditLogController::log(
@@ -122,9 +123,13 @@ class SwitchSuperAdminTenantContext
             );
         }
 
-        $response = $next($request);
-        $response->headers->set('X-Active-Tenant-ID', (string) $targetTenantId);
+        try {
+            $response = $next($request);
+            $response->headers->set('X-Active-Tenant-ID', (string) $targetTenantId);
 
-        return $response;
+            return $response;
+        } finally {
+            $user->requestTenantId = $previousRequestTenant;
+        }
     }
 }

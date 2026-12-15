@@ -21,6 +21,7 @@ class OfflineSyncConflictTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        config(['services.pos.tax_enabled' => true, 'services.pos.tax_rate' => 10]);
 
         $this->cashier = User::factory()->create([
             'role' => 'cashier',

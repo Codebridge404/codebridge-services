@@ -2,14 +2,21 @@
 
 namespace Tests\Feature\Security;
 
+use App\Http\Middleware\CheckMaintenanceMode;
+use App\Models\User;
 use App\Services\SharedSecurityStateReader;
 use Firebase\JWT\JWT;
+use Illuminate\Cache\ArrayStore;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Laravel\Sanctum\Sanctum;
+use Mockery;
+use RuntimeException;
 use Tests\TestCase;
 
 class RealTimeSecurityEnforcementAndDiagnosticsTest extends TestCase
@@ -90,6 +97,114 @@ class RealTimeSecurityEnforcementAndDiagnosticsTest extends TestCase
             ->getJson('/api/v1/expenses')
             ->assertStatus(503)
             ->assertJsonPath('code', 'SECURITY_STATE_UNAVAILABLE');
+    }
+
+    public function test_shared_redis_outage_uses_auth_token_version_over_populated_local_cache(): void
+    {
+        $this->simulateSharedRedisOutage();
+        Cache::put(SharedSecurityStateReader::userKey(801), ['token_version' => 1, 'version' => 1], 300);
+
+        Http::fake([
+            'http://auth.internal/api/v1/internal/security-state/user/801' => Http::response([
+                'status' => 'success',
+                'data' => ['token_version' => 2, 'version' => 2],
+            ]),
+        ]);
+
+        $this->withToken($this->makeJwt())
+            ->getJson('/api/v1/expenses')
+            ->assertUnauthorized()
+            ->assertJsonPath('code', 'SESSION_REVOKED');
+
+        Http::assertSent(fn (Request $request) => $request->url() === 'http://auth.internal/api/v1/internal/security-state/user/801'
+            && $request->hasHeader('X-Internal-Service-Token', 'test-internal-secret'));
+    }
+
+    public function test_shared_redis_and_auth_outage_rejects_a_token_even_with_populated_local_cache(): void
+    {
+        $this->simulateSharedRedisOutage();
+        Cache::put(SharedSecurityStateReader::userKey(801), ['token_version' => 1, 'version' => 1], 300);
+
+        Http::fake([
+            'http://auth.internal/api/v1/internal/security-state/user/801' => Http::failedConnection(),
+        ]);
+
+        $this->withToken($this->makeJwt())
+            ->getJson('/api/v1/expenses')
+            ->assertServiceUnavailable()
+            ->assertJsonPath('code', 'SECURITY_STATE_UNAVAILABLE');
+    }
+
+    public function test_shared_redis_outage_uses_auth_tenant_status_over_legacy_local_cache(): void
+    {
+        $this->simulateSharedRedisOutage();
+        Cache::put('tenant_status:88', 'active', 300);
+
+        Http::fake([
+            'http://auth.internal/api/v1/internal/security-state/user/801' => Http::response([
+                'data' => ['token_version' => 1, 'version' => 1],
+            ]),
+            'http://auth.internal/api/v1/internal/security-state/tenant/88' => Http::response([
+                'data' => ['status' => 'suspended', 'version' => 2],
+            ]),
+        ]);
+
+        $this->withToken($this->makeJwt())
+            ->getJson('/api/v1/expenses')
+            ->assertForbidden()
+            ->assertJsonPath('code', 'TENANT_SUSPENDED');
+    }
+
+    public function test_shared_redis_outage_rejects_a_request_when_auth_cannot_verify_the_session(): void
+    {
+        $this->simulateSharedRedisOutage();
+        $sid = (string) Str::uuid();
+        Cache::put(SharedSecurityStateReader::sessionKey($sid), ['revoked' => false], 300);
+
+        Http::fake([
+            'http://auth.internal/api/v1/internal/security-state/user/801' => Http::response([
+                'data' => ['token_version' => 1, 'version' => 1],
+            ]),
+            "http://auth.internal/api/v1/internal/security-state/session/{$sid}" => Http::failedConnection(),
+        ]);
+
+        $this->withToken($this->makeJwt(['sid' => $sid]))
+            ->getJson('/api/v1/expenses')
+            ->assertServiceUnavailable()
+            ->assertJsonPath('code', 'SECURITY_STATE_UNAVAILABLE');
+    }
+
+    public function test_shared_redis_outage_blocks_mutations_when_auth_cannot_verify_maintenance_state(): void
+    {
+        $this->simulateSharedRedisOutage();
+        Cache::put(CheckMaintenanceMode::CACHE_KEY, ['enabled' => false], 300);
+
+        Http::fake([
+            'http://auth.internal/api/v1/internal/security-state/maintenance/global' => Http::failedConnection(),
+        ]);
+
+        $user = User::factory()->make(['role' => 'accountant', 'tenant_id' => 88]);
+        $user->id = 801;
+        Sanctum::actingAs($user, ['*']);
+
+        $this->postJson('/api/v1/expenses', [])
+            ->assertServiceUnavailable()
+            ->assertJsonPath('code', 'SECURITY_STATE_UNAVAILABLE');
+    }
+
+    private function simulateSharedRedisOutage(): void
+    {
+        Config::set('services.auth.verify_via_http', false);
+        Config::set('services.auth.url', 'http://auth.internal/api/v1');
+        Config::set('services.auth.internal_token', 'test-internal-secret');
+        Config::set('cache.stores.revocation.enabled', true);
+        Config::set('cache.stores.revocation.driver', 'unavailable-redis');
+
+        $store = Mockery::mock(ArrayStore::class)->makePartial();
+        $store->shouldReceive('get')->andThrow(new RuntimeException('Shared Redis is unavailable.'));
+        Cache::extend('unavailable-redis', fn () => Cache::repository($store));
+
+        Http::preventStrayRequests();
     }
 
     public function test_internal_diagnostics_metrics_requires_token_and_aggregates_24h_logs(): void

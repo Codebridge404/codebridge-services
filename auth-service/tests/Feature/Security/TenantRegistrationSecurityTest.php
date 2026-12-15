@@ -6,6 +6,7 @@ use App\Models\System\Role;
 use App\Models\Organization\Tenant;
 use App\Models\Auth\User;
 use App\Services\JwtService;
+use App\Services\ModuleEntitlementService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
@@ -17,6 +18,42 @@ use Tests\TestCase;
 class TenantRegistrationSecurityTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_configured_trial_records_match_and_expiry_rolls_over_to_free_once(): void
+    {
+        $this->freezeSecond();
+        config(['billing.trial_days' => 5]);
+        Sanctum::actingAs(User::factory()->create(['is_active' => true]), ['*']);
+
+        $response = $this->postJson('/api/v1/tenants/register', ['name' => 'Trial Cafe'])
+            ->assertCreated()->assertJsonPath('data.status', 'trial');
+        $tenantId = $response->json('data.id');
+        $trial = DB::table('tenant_subscriptions')->where('tenant_id', $tenantId)->first();
+
+        $this->assertSame('trial', $trial->status);
+        $this->assertSame(now()->addDays(5)->toDateTimeString(), $trial->trial_ends_at);
+        $this->assertSame($trial->trial_ends_at, $trial->expires_at);
+        $this->assertSame($trial->trial_ends_at, $response->json('data.trial_ends_at'));
+        DB::table('tenants')->where('id', $tenantId)->update(['enabled_modules' => json_encode(['inventory-suite'])]);
+        $entitlements = app(ModuleEntitlementService::class);
+        $this->travel(5)->days();
+        $this->travel(-1)->seconds();
+        $this->assertSame(['inventory-suite'], $entitlements->getEnabledModulesForTenant($tenantId));
+        $this->travel(1)->seconds();
+        $this->assertSame([], $entitlements->getEnabledModulesForTenant($tenantId));
+
+        $this->artisan('billing:reconcile-subscriptions')->assertSuccessful();
+        $this->assertDatabaseHas('tenant_subscriptions', ['id' => $trial->id, 'status' => 'trial']);
+
+        $this->artisan('subscription:trial-rollover')->assertSuccessful();
+        $this->artisan('subscription:trial-rollover')->assertSuccessful();
+        $this->assertDatabaseHas('tenants', [
+            'id' => $tenantId, 'status' => 'active', 'client_tier' => 'free_personal', 'max_outlets' => 1,
+        ]);
+        $this->assertDatabaseHas('tenant_subscriptions', ['id' => $trial->id, 'status' => 'expired']);
+        $this->assertSame(1, DB::table('subscription_billing_events')
+            ->where('tenant_subscription_id', $trial->id)->where('event_type', 'trial_expired')->count());
+    }
 
     private function createVictimWorkspace(): array
     {

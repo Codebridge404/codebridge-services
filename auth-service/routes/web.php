@@ -36,11 +36,15 @@ Route::get('/.well-known/apple-app-site-association', function () {
 });
 
 Route::get('/docs/api/passkey-test', function () {
-    return response()->file(public_path('passkey-test.html'));
+    abort_unless(app()->environment('local'), 404);
+
+    return response()->file(resource_path('passkey-test.html'));
 });
 
 Route::get('/docs/passkey-test', function () {
-    return response()->file(public_path('passkey-test.html'));
+    abort_unless(app()->environment('local'), 404);
+
+    return response()->file(resource_path('passkey-test.html'));
 });
 
 

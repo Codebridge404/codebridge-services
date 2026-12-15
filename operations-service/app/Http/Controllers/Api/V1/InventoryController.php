@@ -182,7 +182,7 @@ class InventoryController extends Controller
         $query = DB::table('inventory_movements as im')
             ->join('products as p', 'im.product_id', '=', 'p.id')
             ->join('outlets as o', 'im.outlet_id', '=', 'o.id')
-            ->leftJoin('users as u', 'im.user_id', '=', 'u.id');
+            ->leftJoin('users as u', DB::raw('COALESCE(im.user_id, im.created_by)'), '=', 'u.id');
 
         if (!$isSuperAdminAll) {
             $query->where('im.tenant_id', $tenantId);
@@ -215,7 +215,7 @@ class InventoryController extends Controller
             'p.name as product_name',
             'p.sku',
             'im.movement_type',
-            'im.quantity',
+            DB::raw('COALESCE(im.quantity_change, im.quantity) as quantity'),
             'im.unit_cost',
             'im.reference_type',
             'im.reference_id',

@@ -19,6 +19,7 @@ Route::prefix('v1')->group(function () {
             Route::get('/diagnostics/metrics', [InternalDiagnosticsController::class, 'metrics']);
             Route::get('/search', [InternalOperationsSyncController::class, 'search']);
             Route::get('/deliveries', [InternalOperationsSyncController::class, 'deliveries']);
+            Route::get('/deliveries/{id}', [InternalOperationsSyncController::class, 'deliveries'])->whereNumber('id');
             Route::post('/deliveries/{id}/replay', [InternalOperationsSyncController::class, 'replayDelivery']);
         });
 

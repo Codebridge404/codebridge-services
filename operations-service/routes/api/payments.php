@@ -9,19 +9,19 @@ use Illuminate\Support\Facades\Route;
 | Public Webhook Callbacks (Bakong / ABA PayWay / KHQR)
 |--------------------------------------------------------------------------
 */
-Route::post('/payments/khqr-webhook', [PaymentController::class, 'khqrWebhook']);
-Route::post('/payments/callback', [PaymentController::class, 'khqrWebhook']);
-Route::post('/pos/payments/khqr-webhook', [PaymentController::class, 'khqrWebhook']);
-Route::post('/payment-callbacks/bakong', [PaymentController::class, 'khqrWebhook']);
-Route::post('/payment-callbacks/aba', [PaymentController::class, 'abaCallback']);
+Route::post('/payments/khqr-webhook', [PaymentController::class, 'khqrWebhook'])->middleware('throttle:60,1');
+Route::post('/payments/callback', [PaymentController::class, 'khqrWebhook'])->middleware('throttle:60,1');
+Route::post('/pos/payments/khqr-webhook', [PaymentController::class, 'khqrWebhook'])->middleware('throttle:60,1');
+Route::post('/payment-callbacks/bakong', [PaymentController::class, 'khqrWebhook'])->middleware('throttle:60,1');
+Route::post('/payment-callbacks/aba', [PaymentController::class, 'abaCallback'])->middleware('throttle:60,1');
 
 /*
 |--------------------------------------------------------------------------
 | Payments & KHQR Processing (Protected)
 |--------------------------------------------------------------------------
 */
-Route::middleware('auth:sanctum')->group(function () {
-    Route::middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,accountant,cashier')->group(function () {
+Route::middleware(['auth:sanctum', 'module:pos'])->group(function () {
+    Route::middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,cashier')->group(function () {
         Route::post('/payments/khqr/generate', [PaymentController::class, 'generateKhqr']);
         Route::match(['get', 'post'], '/payments/{id}/status', [PaymentController::class, 'checkStatus']);
         Route::post('/payments/{id}/confirm-hash', [PaymentController::class, 'confirmHash']);

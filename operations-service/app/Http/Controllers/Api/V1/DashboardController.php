@@ -66,6 +66,10 @@ class DashboardController extends Controller
             ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
             ->sum('amount');
 
+        $totalExpenses = (float) DB::table('expenses')
+            ->when(! $isSuperAdminAll, fn ($query) => $query->where('tenant_id', $tenantId))
+            ->sum('amount');
+
         // 3. Low Stock Count (Strictly tenant-scoped)
         $lowStockQuery = DB::table('inventory_balances')->where('on_hand', '<=', 10);
         if (!$isSuperAdminAll) {
@@ -104,7 +108,7 @@ class DashboardController extends Controller
                     'profit_change' => '0%',
                     'invoice_due' => 0.00,
                     'invoice_due_change' => '0%',
-                    'total_expenses' => 0.00,
+                    'total_expenses' => $totalExpenses,
                     'total_expenses_change' => '0%',
                     'total_payment_returns' => $totalSalesReturn,
                     'total_payment_returns_change' => '0%',
@@ -260,6 +264,15 @@ class DashboardController extends Controller
             }
         }
 
+        $monthlyPurchases = array_fill(1, 12, 0.0);
+        $purchases = DB::table('purchases')->whereBetween('received_date', [substr($yearStart, 0, 10), substr($yearEnd, 0, 10)])
+            ->where('status', 'received')
+            ->when(! $isSuperAdminAll, fn ($query) => $query->where('tenant_id', $tenantId))
+            ->get(['total_amount', 'received_date']);
+        foreach ($purchases as $purchase) {
+            $monthlyPurchases[(int) date('n', strtotime($purchase->received_date))] += (float) $purchase->total_amount;
+        }
+
         $salesPurchasesChart = [];
         $salesStatics = [];
 
@@ -268,7 +281,7 @@ class DashboardController extends Controller
 
             $salesPurchasesChart[] = [
                 'month' => $m,
-                'purchases' => 0.00,
+                'purchases' => $monthlyPurchases[$idx + 1],
                 'sales' => $monthSales,
             ];
 

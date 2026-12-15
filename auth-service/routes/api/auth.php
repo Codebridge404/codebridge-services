@@ -24,11 +24,15 @@ Route::middleware('auth_throttle:5,15')->group(function () {
 
     /* Public Passkey Authentication Ceremony */
     Route::get('/auth/passkey-test', function () {
-        return response()->file(public_path('passkey-test.html'));
+        abort_unless(app()->environment('local'), 404);
+
+        return response()->file(resource_path('passkey-test.html'));
     });
     Route::post('/auth/passkeys/authentication/options', [PasskeyController::class, 'authenticationOptions']);
     Route::post('/auth/passkeys/authentication/verify', [PasskeyController::class, 'authenticationVerify']);
+});
 
+Route::middleware('throttle:120,1')->group(function () {
     /* Mobile Platform Association (.well-known) */
     Route::get('/.well-known/assetlinks.json', [PasskeyController::class, 'assetLinks']);
     Route::get('/.well-known/apple-app-site-association', [PasskeyController::class, 'appleAppSiteAssociation']);

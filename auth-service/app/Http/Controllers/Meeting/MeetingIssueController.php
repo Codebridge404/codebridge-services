@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Meeting;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Meeting\ReportMeetingIssueRequest;
 use App\Http\Requests\Meeting\UpdateMeetingIssueStatusRequest;
+use App\Services\TenantAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -38,8 +39,6 @@ class MeetingIssueController extends Controller
      */
     public function index(Request $request)
     {
-        $user = $request->user();
-        $tenantId = $user?->tenant_id;
         $roomId = $request->query('room_id');
         $status = $request->query('status');
 
@@ -47,11 +46,7 @@ class MeetingIssueController extends Controller
             ->leftJoin('meeting_rooms as r', 'i.room_id', '=', 'r.id')
             ->leftJoin('users as u', 'i.reported_by', '=', 'u.id');
 
-        if ($user && $user->role !== 'super_admin' && !empty($tenantId)) {
-            $query->where(function ($q) use ($tenantId) {
-                $q->where('i.tenant_id', $tenantId)->orWhereNull('i.tenant_id');
-            });
-        }
+        TenantAccess::scope($query, $request, 'i.tenant_id');
 
         if (!empty($roomId)) {
             $query->where('i.room_id', $roomId);
@@ -81,14 +76,20 @@ class MeetingIssueController extends Controller
     {
         $validated = $request->validated();
 
-        $user = auth('sanctum')->user() ?? $request->user();
-        $room = DB::table('meeting_rooms')->where('id', $roomId)->first();
-        if (!$room) {
-            return response()->json(['status' => 'error', 'message' => 'Meeting room not found.'], 404);
+        if ($request->routeIs('meetings.public-issue')) {
+            $room = DB::table('meeting_rooms')->where('id', $roomId)->first();
+            abort_unless($room && $room->tenant_id, 404, 'Meeting room not found.');
+            $token = $request->header('X-Kiosk-Token') ?? $request->header('X-Device-Token');
+            abort_unless($token && DB::table('meeting_room_displays')->where('room_id', $room->id)
+                ->where('status', 'active')->where('device_token_hash', hash('sha256', $token))->exists(),
+                401, 'An active room display token is required.');
+            $reportedBy = null;
+        } else {
+            $room = TenantAccess::record('meeting_rooms', $roomId, $request);
+            abort_unless($room->tenant_id, 422, 'The meeting room must belong to a workspace.');
+            $reportedBy = $request->user()->id;
         }
-
-        $reportedBy = $user?->id ?? DB::table('users')->value('id') ?? 1;
-        $tenantId = $room->tenant_id ?? $user?->tenant_id ?? DB::table('tenants')->value('id') ?? 1;
+        $tenantId = $room->tenant_id;
         $desc = $validated['issue_description'] ?? $validated['description'] ?? 'Meeting Room Issue';
         if (!empty($validated['category'])) {
             $desc .= " [Category: {$validated['category']}]";

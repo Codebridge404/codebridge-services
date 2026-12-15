@@ -81,13 +81,13 @@ class SecurityEventController extends Controller
 
         // Full-text search
         if ($request->filled('search')) {
-            $search = '%' . trim($request->input('search')) . '%';
+            $search = \App\Support\SchemaGuard::containsLikePattern($request->input('search'));
             $query->where(function ($q) use ($search) {
-                $q->where('summary', 'like', $search)
-                    ->orWhere('ip_address', 'like', $search)
-                    ->orWhere('route_template', 'like', $search)
-                    ->orWhere('request_id', 'like', $search)
-                    ->orWhere('rule_code', 'like', $search);
+                $q->whereRaw("LOWER(summary) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(ip_address) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(route_template) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(request_id) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(rule_code) LIKE ? ESCAPE '!'", [$search]);
             });
         }
 

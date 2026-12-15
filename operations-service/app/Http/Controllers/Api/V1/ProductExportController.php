@@ -106,7 +106,7 @@ class ProductExportController extends Controller
             fputs($output, "\xEF\xBB\xBF");
 
             // CSV Header Row
-            fputcsv($output, [
+            \App\Support\SafeCsv::write($output, [
                 'ID',
                 'Name',
                 'SKU',
@@ -137,7 +137,7 @@ class ProductExportController extends Controller
             )->orderBy('p.id', 'asc')
             ->chunk(500, function ($products) use ($output) {
                 foreach ($products as $p) {
-                    fputcsv($output, [
+                    \App\Support\SafeCsv::write($output, [
                         $p->id,
                         $p->name,
                         $p->sku,

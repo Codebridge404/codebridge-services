@@ -109,6 +109,14 @@ class TenantController extends Controller
             'business_runner' => ['max_outlets' => 5,  'max_registers' => 15,  'max_users' => 50],
             default => ['max_outlets' => 1,  'max_registers' => 2,   'max_users' => 5],
         };
+        $tier = DB::table('client_tiers')->where('code', $clientTier)->where('is_active', true)->first();
+        if ($tier) {
+            $limits = [
+                'max_outlets' => (int) $tier->default_max_outlets,
+                'max_registers' => (int) $tier->default_max_registers,
+                'max_users' => (int) $tier->default_max_users,
+            ];
+        }
 
         $planMap = [
             'free_personal' => ['plan' => 'Personal Solopreneur Free', 'price' => 0],
@@ -117,8 +125,11 @@ class TenantController extends Controller
         ];
 
         $planInfo = $planMap[$clientTier];
+        $trialDays = (int) config('billing.trial_days', 14);
 
-        $result = DB::transaction(function () use ($request, $authUser, $clientTier, $baseSlug, $limits, $planInfo) {
+        $result = DB::transaction(function () use ($request, $authUser, $clientTier, $baseSlug, $limits, $planInfo, $trialDays) {
+            $now = now();
+            $trialEndsAt = $now->copy()->addDays($trialDays);
             $slug = $baseSlug;
             while (DB::table('tenants')->where('slug', $slug)->exists()) {
                 $slug = $baseSlug.'-'.Str::lower(Str::random(4));
@@ -145,23 +156,26 @@ class TenantController extends Controller
                 'max_outlets' => $limits['max_outlets'],
                 'max_registers' => $limits['max_registers'],
                 'max_users' => $limits['max_users'],
-                'trial_ends_at' => now()->addDays(14),
-                'created_at' => now(),
-                'updated_at' => now(),
+                'trial_ends_at' => $trialEndsAt,
+                'created_at' => $now,
+                'updated_at' => $now,
             ]);
 
             DB::table('tenant_subscriptions')->insert([
+                'uuid' => (string) Str::uuid(),
                 'tenant_id' => $id,
                 'plan_name' => $planInfo['plan'],
                 'billing_cycle' => 'monthly',
                 'price' => $planInfo['price'],
                 'currency' => 'USD',
-                'status' => 'pending',
-                'starts_at' => now(),
-                'expires_at' => now()->addDays(14),
-                'notes' => '14-day free trial period.',
-                'created_at' => now(),
-                'updated_at' => now(),
+                'status' => 'trial',
+                'starts_at' => $now,
+                'expires_at' => $trialEndsAt,
+                'trial_ends_at' => $trialEndsAt,
+                'notes' => "{$trialDays}-day free trial period.",
+                'created_at' => $now,
+                'updated_at' => $now,
+                ...$limits,
             ]);
 
             // Automatically provision Default Primary Store Outlet & Register for this tenant
@@ -305,7 +319,7 @@ class TenantController extends Controller
 
         return response()->json([
             'success' => true,
-            'message' => 'Tenant workspace registered successfully! Your 14-day trial has started.',
+            'message' => "Tenant workspace registered successfully! Your {$trialDays}-day trial has started.",
             'user' => $result['user'],
             'access_token' => $result['access_token'],
             'refresh_token' => $result['refresh_token'],

@@ -30,6 +30,10 @@ class OnlineOrderController extends Controller
     {
         $requestedTenantId = $this->getTenantId($request, false);
         $validated = $request->validated();
+        $suppliedKey = $request->header('Idempotency-Key') ?? $request->header('X-Idempotency-Key') ?? ($validated['idempotency_key'] ?? null);
+        abort_if($suppliedKey !== null && (! is_string($suppliedKey) || strlen($suppliedKey) > 128 || trim($suppliedKey) === ''), 422, 'Invalid idempotency key.');
+        unset($validated['idempotency_key']);
+        $requestHash = hash('sha256', json_encode($validated));
 
         $productIds = array_values(array_unique(array_map(
             fn ($item) => (int) $item['product_id'],
@@ -56,6 +60,7 @@ class OnlineOrderController extends Controller
             ->unique()
             ->values();
 
+        abort_if($products->contains(fn ($product) => ! $product->tenant_id), 422, 'Online orders require products from an identified workspace.');
         if ($productTenants->count() > 1) {
             return response()->json([
                 'status' => 'error',
@@ -75,7 +80,24 @@ class OnlineOrderController extends Controller
             $resolvedTenantId = $resolvedTenantId ?? (string) $requestedTenantId;
         }
 
-        return DB::transaction(function () use ($validated, $products, $resolvedTenantId) {
+        return DB::transaction(function () use ($validated, $products, $resolvedTenantId, $suppliedKey, $requestHash) {
+            DB::table('products')->where('id', $products->keys()->min())->lockForUpdate()->first();
+            $existing = DB::table('online_orders')->where('tenant_id', $resolvedTenantId);
+            if ($suppliedKey !== null) {
+                $existing->where('idempotency_key', $suppliedKey);
+            } else {
+                $existing->where('request_hash', $requestHash)->where('created_at', '>=', now()->subMinute());
+            }
+            if ($order = $existing->first()) {
+                abort_unless(hash_equals($order->request_hash ?? '', $requestHash), 409, 'This order key was already used for a different request.');
+
+                return response()->json(['status' => 'success', 'message' => 'Online order already placed.', 'data' => [
+                    'order_id' => $order->id, 'order_number' => $order->order_number, 'subtotal' => (float) $order->subtotal,
+                    'tax_amount' => (float) $order->tax_amount, 'delivery_fee' => (float) $order->delivery_fee,
+                    'grand_total' => (float) $order->grand_total, 'payment_status' => $order->payment_status,
+                    'fulfillment_status' => $order->fulfillment_status,
+                ]], 201);
+            }
             $orderNumber = 'ORD-ONLINE-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4));
 
             $subtotal = 0.0;
@@ -100,12 +122,16 @@ class OnlineOrderController extends Controller
             }
 
             $deliveryFee = $validated['delivery_type'] === 'delivery' ? 1.50 : 0.00;
-            $taxAmount = round($subtotal * 0.10, 2);
-            $grandTotal = round($subtotal + $taxAmount + $deliveryFee, 2);
+            [$taxAmount, $saleTotal] = \App\Services\PosPricing::totals($subtotal, 0, [
+                'taxEnabled' => true, 'taxRate' => config('services.pos.online_tax_rate', 10),
+            ]);
+            $grandTotal = round($saleTotal + $deliveryFee, 2);
 
             $orderId = DB::table('online_orders')->insertGetId([
                 'tenant_id' => $resolvedTenantId,
                 'order_number' => $orderNumber,
+                'idempotency_key' => $suppliedKey,
+                'request_hash' => $requestHash,
                 'customer_name' => $validated['customer_name'],
                 'customer_phone' => $validated['customer_phone'],
                 'delivery_type' => $validated['delivery_type'],

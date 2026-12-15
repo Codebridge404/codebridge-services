@@ -7,6 +7,7 @@ use App\Http\Controllers\Security\AuditLogController;
 use App\Models\Billing\PaymentProviderAccount;
 use App\Models\Billing\SubscriptionBillingEvent;
 use App\Models\Billing\SubscriptionPayment;
+use App\Models\Billing\SubscriptionPaymentWebhookEvent;
 use App\Models\Organization\Tenant;
 use App\Models\System\PlatformDeliveryLog;
 use App\Services\Billing\PlatformSubscriptionPaymentService;
@@ -161,11 +162,14 @@ class PlatformBillingController extends Controller
             return response()->json(['success' => false, 'message' => 'Invalid JSON webhook payload.'], 400);
         }
 
-        $eventId = (string) ($payload['event_id'] ?? '');
-        $eventType = (string) ($payload['event_type'] ?? 'payment.update');
+        $eventId = $payload['event_id'] ?? null;
+        $eventType = $payload['event_type'] ?? 'payment.update';
 
-        if ($eventId === '') {
+        if (! is_string($eventId) || trim($eventId) === '' || mb_strlen($eventId) > 100) {
             return response()->json(['success' => false, 'message' => 'event_id is required.'], 422);
+        }
+        if (! is_string($eventType) || trim($eventType) === '' || mb_strlen($eventType) > 100) {
+            return response()->json(['success' => false, 'message' => 'event_type must be a non-empty string of up to 100 characters.'], 422);
         }
 
         $startedAt = microtime(true);
@@ -179,24 +183,25 @@ class PlatformBillingController extends Controller
         $latencyMs = (int) max(1, round((microtime(true) - $startedAt) * 1000));
 
         try {
-            $sanitized = collect($payload)->except(['signature', 'api_key', 'secret', 'token', 'access_token'])->all();
-            $webhookEvent = \App\Models\Billing\SubscriptionPaymentWebhookEvent::where('provider_account_id', $provider->id)
+            $webhookEvent = SubscriptionPaymentWebhookEvent::where('provider_account_id', $provider->id)
                 ->where('event_id', $eventId)
                 ->first();
+            $failed = $webhookEvent?->status === 'rejected';
+            $deliveryKey = "webhook:{$provider->id}:{$eventId}";
 
             PlatformDeliveryLog::updateOrCreate(
-                ['idempotency_key' => "webhook:{$provider->id}:{$eventId}"],
+                ['idempotency_key' => mb_strlen($deliveryKey) <= 120 ? $deliveryKey : 'webhook:'.hash('sha256', $deliveryKey)],
                 [
                     'direction' => 'inbound',
                     'provider' => (string) $provider->provider,
                     'event_type' => $eventType,
-                    'status' => ($result['status'] ?? '') === 'rejected' ? 'failed' : 'delivered',
+                    'status' => $failed ? 'failed' : 'delivered',
                     'attempts' => (int) ($webhookEvent?->attempts ?? 1),
                     'latency_ms' => $latencyMs,
-                    'http_status' => ($result['status'] ?? '') === 'rejected' ? 422 : 200,
+                    'http_status' => 200,
                     'destination_masked' => "provider:{$provider->uuid}",
-                    'sanitized_payload' => $sanitized,
-                    'last_error' => $result['reason'] ?? null,
+                    'sanitized_payload' => $this->billingService->paymentEventFields($payload),
+                    'last_error' => $failed ? $webhookEvent->error_message : null,
                     'source_table' => 'subscription_payment_webhook_events',
                     'source_id' => $webhookEvent?->id,
                     'request_id' => $request->header('X-Request-ID'),
@@ -249,9 +254,14 @@ class PlatformBillingController extends Controller
             'api_key' => ['required', 'string', 'min:8'],
         ]);
 
+        $providerName = strtolower($validated['provider']);
+        if ($providerName === 'simulated' && ($validated['environment'] !== 'sandbox' || ! $this->billingService->allowsSimulation())) {
+            return response()->json(['success' => false, 'message' => 'Simulated billing providers require an enabled test environment and sandbox account.'], 422);
+        }
+
         $account = PaymentProviderAccount::create([
             'name' => $validated['name'],
-            'provider' => $validated['provider'],
+            'provider' => $providerName,
             'merchant_id' => $validated['merchant_id'],
             'environment' => $validated['environment'],
             'api_base_url' => $validated['api_base_url'],
@@ -271,6 +281,42 @@ class PlatformBillingController extends Controller
         }
 
         return response()->json(['success' => true, 'data' => $account], 201);
+    }
+
+    public function updateProvider(Request $request, string $uuid): JsonResponse
+    {
+        $actor = $request->user();
+        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        }
+
+        if ($denied = $this->requireFreshBillingReauth($request, $actor)) {
+            return $denied;
+        }
+
+        $validated = $request->validate([
+            'name' => ['sometimes', 'required', 'string', 'max:100'],
+            'is_active' => ['sometimes', 'required', 'boolean'],
+            'api_key' => ['sometimes', 'required', 'string', 'min:8'],
+        ]);
+        $account = PaymentProviderAccount::where('uuid', $uuid)->first();
+        if (! $account) {
+            return response()->json(['success' => false, 'message' => 'Provider account not found.'], 404);
+        }
+
+        $fields = array_keys($validated);
+        if (isset($validated['api_key'])) {
+            $validated['api_key_encrypted'] = Crypt::encryptString($validated['api_key']);
+            unset($validated['api_key']);
+        }
+        $account->update($validated);
+
+        AuditLogController::log($actor->id, $actor->name ?? $actor->email, 'billing.provider_updated', 'billing', $request->ip(), [
+            'provider_uuid' => $account->uuid,
+            'fields' => $fields,
+        ]);
+
+        return response()->json(['success' => true, 'data' => $account]);
     }
 
     /**

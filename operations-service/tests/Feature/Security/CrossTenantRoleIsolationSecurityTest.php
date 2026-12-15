@@ -650,6 +650,8 @@ class CrossTenantRoleIsolationSecurityTest extends TestCase
                         'is_super_admin' => false,
                         'is_platform_super_admin' => false,
                         'permissions' => ['*'],
+                        'enabled_modules' => ['inventory-suite'],
+                        'disabled_modules' => [],
                     ],
                 ], 200)
                 ->push(['message' => 'Internal server error'], 500),

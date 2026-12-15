@@ -471,35 +471,51 @@ class ProductController extends Controller
             ->first();
         $outletId = $outlet ? $outlet->id : 1;
 
-        $productId = DB::table('products')->insertGetId([
-            'tenant_id' => $writeTenantId,
-            'name' => $validated['name'],
-            'sku' => $validated['sku'],
-            'barcode' => $validated['barcode'] ?? null,
-            'selling_price' => $validated['selling_price'],
-            'cost_price' => $validated['cost_price'] ?? 0.00,
-            'category_id' => $validated['category_id'] ?? null,
-            'brand_id' => $validated['brand_id'] ?? null,
-            'expiry_date' => $validated['expiry_date'] ?? null,
-            'min_reorder_point' => isset($validated['min_reorder_point']) ? (int)$validated['min_reorder_point'] : 0,
-            'description' => $validated['description'] ?? null,
-            'image_url' => $imageUrl,
-            'is_active' => true,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
+        $productId = DB::transaction(function () use ($writeTenantId, $validated, $imageUrl, $outletId, $request) {
+            DB::table('outlets')->where('id', $outletId)->lockForUpdate()->first();
+            abort_if(DB::table('products')->where('tenant_id', $writeTenantId)->where('sku', $validated['sku'])->exists(), 422, 'The SKU is already in use.');
 
-        $initialStock = isset($validated['initial_stock']) ? (float)$validated['initial_stock'] : 0;
-        DB::table('inventory_balances')->insert([
-            'tenant_id' => $writeTenantId,
-            'outlet_id' => $outletId,
-            'product_id' => $productId,
-            'on_hand' => $initialStock,
-            'reserved' => 0,
-            'available' => $initialStock,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
+            $productId = DB::table('products')->insertGetId([
+                'tenant_id' => $writeTenantId,
+                'name' => $validated['name'],
+                'sku' => $validated['sku'],
+                'barcode' => $validated['barcode'] ?? null,
+                'selling_price' => $validated['selling_price'],
+                'cost_price' => $validated['cost_price'] ?? 0.00,
+                'category_id' => $validated['category_id'] ?? null,
+                'brand_id' => $validated['brand_id'] ?? null,
+                'expiry_date' => $validated['expiry_date'] ?? null,
+                'min_reorder_point' => isset($validated['min_reorder_point']) ? (int)$validated['min_reorder_point'] : 0,
+                'description' => $validated['description'] ?? null,
+                'image_url' => $imageUrl,
+                'is_active' => true,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            $initialStock = isset($validated['initial_stock']) ? (float)$validated['initial_stock'] : 0;
+            DB::table('inventory_balances')->insert([
+                'tenant_id' => $writeTenantId,
+                'outlet_id' => $outletId,
+                'product_id' => $productId,
+                'on_hand' => $initialStock,
+                'reserved' => 0,
+                'available' => $initialStock,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            if ($initialStock > 0) {
+                DB::table('inventory_movements')->insert([
+                    'tenant_id' => $writeTenantId, 'outlet_id' => $outletId, 'product_id' => $productId,
+                    'movement_type' => 'opening_stock', 'quantity' => $initialStock,
+                    'user_id' => $request->user()->id, 'reference_type' => 'Product', 'reference_id' => (string) $productId,
+                    'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
+
+            return $productId;
+        }, 3);
 
         TenantCatalogCache::invalidate($writeTenantId, 'products');
 
@@ -528,6 +544,11 @@ class ProductController extends Controller
         $this->authorizeTenantResource($product->tenant_id, $request, 'Product');
 
         $validated = $request->validated();
+        if (isset($validated['sku'])) {
+            abort_if(DB::table('products')->where('sku', $validated['sku'])
+                ->where('id', '!=', $id)->exists(), 422, 'The SKU is already in use.');
+        }
+
 
         if (!empty($validated['image_url']) && $this->hasForbiddenDataUri($validated['image_url'])) {
             return response()->json(['status' => 'error', 'message' => 'Unsupported or unsafe image data URI format.'], 422);

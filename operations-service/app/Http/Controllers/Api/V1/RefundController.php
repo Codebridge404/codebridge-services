@@ -170,11 +170,14 @@ class RefundController extends Controller
 
         $this->authorizeTenantResource($sale->tenant_id, $request, 'Sale');
 
+        $request->merge(['idempotency_key' => $request->input('idempotency_key')
+            ?? $request->header('Idempotency-Key') ?? $request->header('X-Idempotency-Key')]);
         $validated = $request->validate([
+            'idempotency_key' => 'nullable|string|max:128',
             'supervisor_pin' => 'nullable|string',
             'reason' => 'required|string|max:255',
             'items' => 'required|array|min:1',
-            'items.*.sale_line_id' => 'required|integer',
+            'items.*.sale_line_id' => 'required|integer|distinct',
             'items.*.quantity' => 'required|numeric|min:0.01',
             'items.*.restock_decision' => 'required|string|in:restock,wastage,non_returnable,resellable,damaged,expired',
             'items.*.reason' => 'nullable|string|max:255',
@@ -242,11 +245,35 @@ class RefundController extends Controller
 
         $saleTenantId = $sale->tenant_id ?? ($resolvedTenantId === 'all' ? null : $resolvedTenantId);
         $restockedAny = false;
+        $idempotencyKey = $validated['idempotency_key'] ?? null;
+        $requestHash = hash('sha256', json_encode([$validated['reason'], $validated['items']]));
 
-        $payload = DB::transaction(function () use ($sale, $saleTenantId, $validated, $user, &$restockedAny) {
+        $payload = DB::transaction(function () use ($sale, $saleTenantId, $validated, $user, $idempotencyKey, $requestHash, &$restockedAny) {
+
+            $sale = DB::table('sales')->where('id', $sale->id)->lockForUpdate()->first();
+            abort_unless($sale, 404);
+            if ($idempotencyKey !== null) {
+                $existing = DB::table('refunds')->where('sale_id', $sale->id)->where('idempotency_key', $idempotencyKey)->first();
+                if ($existing) {
+                    abort_unless(hash_equals($existing->request_hash ?? '', $requestHash), 409, 'This refund key is already used for a different request.');
+
+                    return ['status' => 'success', 'message' => 'Refund already processed.', 'data' => [
+                        'refund_id' => $existing->id,
+                        'refund_amount' => (float) $existing->amount,
+                        'new_sale_status' => $sale->status,
+                    ]];
+                }
+            }
+            abort_unless(in_array($sale->status, ['completed', 'partially_refunded'], true)
+                && $sale->split_status !== 'split_parent', 422, 'This sale is unavailable for refunds.');
+            $paidPayments = DB::table('payments')->where('sale_id', $sale->id)->where('status', 'paid')->lockForUpdate()->get();
+            abort_if($paidPayments->isEmpty(), 422, 'Refunds require a settled payment.');
+            $refunds = DB::table('refunds')->where('sale_id', $sale->id)->get();
+            $refundTotalCents = (int) round((float) $refunds->sum('amount') * 100);
+            $paidTotalCents = (int) round((float) $paidPayments->sum('amount') * 100);
 
             // Calculate returnable balances
-            $previousRefunds = DB::table('refunds')->where('sale_id', $sale->id)->pluck('id');
+            $previousRefunds = $refunds->pluck('id');
             $alreadyReturnedMap = [];
             if ($previousRefunds->isNotEmpty()) {
                 $returnedLines = DB::table('refund_lines')->whereIn('refund_id', $previousRefunds)->get();
@@ -257,12 +284,18 @@ class RefundController extends Controller
 
             $totalRefundAmount = 0;
             $refundLinesData = [];
-            $totalItemsRequested = 0;
+            $totalItemsRequested = array_sum($alreadyReturnedMap);
             $totalItemsPurchased = 0;
+            $grossPurchased = 0.0;
+            $grossReturned = 0.0;
 
             $allLines = DB::table('sale_lines')->where('sale_id', $sale->id)->get();
             foreach ($allLines as $al) {
                 $totalItemsPurchased += (float) $al->quantity;
+                $grossPurchased += (float) $al->subtotal;
+                if ((float) $al->quantity > 0) {
+                    $grossReturned += (float) $al->subtotal * ($alreadyReturnedMap[$al->id] ?? 0) / (float) $al->quantity;
+                }
             }
 
             foreach ($validated['items'] as $item) {
@@ -283,9 +316,14 @@ class RefundController extends Controller
                     abort(422, "Requested refund quantity ({$requestedQty}) exceeds returnable limit ({$maxReturnable}) for {$line->product_name}.");
                 }
 
-                $lineRefundSubtotal = $requestedQty * (float) $line->unit_price;
+                $nextGross = $grossReturned + (float) $line->subtotal * $requestedQty / (float) $line->quantity;
+                $saleCents = (int) round((float) $sale->grand_total * 100);
+                $cumulativeCents = $grossPurchased > 0 ? (int) round($nextGross * $saleCents / $grossPurchased) : 0;
+                $lineRefundCents = max(0, $cumulativeCents - $refundTotalCents - (int) round($totalRefundAmount * 100));
+                $lineRefundSubtotal = $lineRefundCents / 100;
+                $grossReturned = $nextGross;
                 $totalRefundAmount += $lineRefundSubtotal;
-                $totalItemsRequested += ($alreadyReturned + $requestedQty);
+                $totalItemsRequested += $requestedQty;
 
                 $refundLinesData[] = [
                     'line' => $line,
@@ -297,7 +335,9 @@ class RefundController extends Controller
             }
 
             // Insert Refund Record Header (tenant-scoped)
-            $payment = DB::table('payments')->where('sale_id', $sale->id)->first();
+            $totalRefundAmount = round($totalRefundAmount, 2);
+            abort_if($refundTotalCents + (int) round($totalRefundAmount * 100) > $paidTotalCents, 422, 'The refund would exceed the settled payment amount.');
+            $payment = $paidPayments->first();
             $refundId = DB::table('refunds')->insertGetId([
                 'tenant_id' => $saleTenantId,
                 'sale_id' => $sale->id,
@@ -305,6 +345,8 @@ class RefundController extends Controller
                 'user_id' => $user->id,
                 'amount' => $totalRefundAmount,
                 'reason' => $validated['reason'],
+                'idempotency_key' => $idempotencyKey,
+                'request_hash' => $idempotencyKey === null ? null : $requestHash,
                 'created_at' => now(),
                 'updated_at' => now(),
             ]);
@@ -333,6 +375,7 @@ class RefundController extends Controller
                     $balance = DB::table('inventory_balances')
                         ->where('outlet_id', $sale->outlet_id)
                         ->where('product_id', $line->product_id)
+                        ->where('variant_id', $line->variant_id)
                         ->when($saleTenantId !== null, fn ($q) => $q->where('tenant_id', $saleTenantId))
                         ->lockForUpdate()
                         ->first();
@@ -342,7 +385,7 @@ class RefundController extends Controller
                             ->where('id', $balance->id)
                             ->update([
                                 'on_hand' => (float) $balance->on_hand + $requestedQty,
-                                'available' => (float) $balance->available + $requestedQty,
+                                'available' => (float) $balance->on_hand + $requestedQty - (float) $balance->reserved,
                                 'updated_at' => now(),
                             ]);
                     } else {
@@ -350,6 +393,7 @@ class RefundController extends Controller
                             'tenant_id' => $saleTenantId,
                             'outlet_id' => $sale->outlet_id,
                             'product_id' => $line->product_id,
+                            'variant_id' => $line->variant_id,
                             'on_hand' => $requestedQty,
                             'reserved' => 0,
                             'available' => $requestedQty,
@@ -377,7 +421,8 @@ class RefundController extends Controller
                         'outlet_id' => $sale->outlet_id,
                         'product_id' => $line->product_id,
                         'variant_id' => $line->variant_id ?? null,
-                        'quantity_change' => -$requestedQty,
+                        'quantity_change' => 0,
+                        'notes' => 'Discarded '.$requestedQty.' previously sold units.',
                         'movement_type' => 'wastage',
                         'reference_type' => 'Refund',
                         'reference_id' => (string) $refundId,
@@ -402,7 +447,7 @@ class RefundController extends Controller
             ]);
 
             // Update Sale Status
-            $newStatus = ($totalItemsRequested >= $totalItemsPurchased) ? 'refunded' : 'partially_refunded';
+            $newStatus = (abs($totalItemsRequested - $totalItemsPurchased) < 0.00001) ? 'refunded' : 'partially_refunded';
             DB::table('sales')
                 ->where('id', $sale->id)
                 ->when($saleTenantId !== null, fn ($q) => $q->where('tenant_id', $saleTenantId))

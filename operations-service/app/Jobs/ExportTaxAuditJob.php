@@ -124,14 +124,14 @@ class ExportTaxAuditJob implements ShouldQueue
             fputs($file, "\xEF\xBB\xBF");
 
             // Header
-            fputcsv($file, ['KINGDOM OF CAMBODIA - GENERAL DEPARTMENT OF TAXATION (GDT)']);
-            fputcsv($file, ['ASYNC BATCH EXPORT - MONTHLY VALUE ADDED TAX (VAT) AUDIT']);
-            fputcsv($file, ['Export Job ID', $this->exportId, 'Generated At', now()->toDateTimeString()]);
-            fputcsv($file, ['Audit Period', "{$this->startDate} to {$this->endDate}", 'Official Exchange Rate', "1 USD = {$rate} KHR"]);
-            fputcsv($file, []);
+            \App\Support\SafeCsv::write($file, ['KINGDOM OF CAMBODIA - GENERAL DEPARTMENT OF TAXATION (GDT)']);
+            \App\Support\SafeCsv::write($file, ['ASYNC BATCH EXPORT - MONTHLY VALUE ADDED TAX (VAT) AUDIT']);
+            \App\Support\SafeCsv::write($file, ['Export Job ID', $this->exportId, 'Generated At', now()->toDateTimeString()]);
+            \App\Support\SafeCsv::write($file, ['Audit Period', "{$this->startDate} to {$this->endDate}", 'Official Exchange Rate', "1 USD = {$rate} KHR"]);
+            \App\Support\SafeCsv::write($file, []);
 
             // Column Headers
-            fputcsv($file, [
+            \App\Support\SafeCsv::write($file, [
                 'Line #',
                 'Invoice / Receipt No',
                 'Date & Time',
@@ -160,7 +160,7 @@ class ExportTaxAuditJob implements ShouldQueue
                 $taxableUsd += $sub;
                 $vatUsd += $vat;
 
-                fputcsv($file, [
+                \App\Support\SafeCsv::write($file, [
                     $i++,
                     $s->receipt_number,
                     $s->created_at,
@@ -177,8 +177,8 @@ class ExportTaxAuditJob implements ShouldQueue
             }
 
             // Summary Totals
-            fputcsv($file, []);
-            fputcsv($file, [
+            \App\Support\SafeCsv::write($file, []);
+            \App\Support\SafeCsv::write($file, [
                 'TOTAL AUDITED SUMMARY',
                 '',
                 '',

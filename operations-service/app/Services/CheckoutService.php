@@ -43,6 +43,19 @@ class CheckoutService
                 : ($cashier?->tenant_id !== null && $cashier->tenant_id !== 'all' ? (string) $cashier->tenant_id : null);
             $cashierId = (int) ($cashier?->id ?? $data['user_id'] ?? 1);
             $outletId = (int) $data['outlet_id'];
+            $outlet = DB::table('outlets')->where('id', $outletId)->lockForUpdate()->first();
+            if ($outlet && $effectiveTenantId !== null && (string) $outlet->tenant_id !== $effectiveTenantId) {
+                throw new Exception('Unauthorized: Outlet belongs to another organization.');
+            }
+            $requestHash = hash('sha256', json_encode([
+                $outletId, (int) $data['register_id'], $data['shift_id'] ?? null,
+                $data['customer_id'] ?? null, $data['customer_name'] ?? null, $data['table_id'] ?? null,
+                $data['order_type'] ?? null, $data['tender_type'] ?? 'cash', $data['currency'] ?? 'USD',
+                strtoupper(trim($data['coupon_code'] ?? '')), (float) ($data['discount_total'] ?? 0),
+                array_map(fn ($item) => [
+                    (int) $item['product_id'], (int) ($item['variant_id'] ?? 0), (float) $item['quantity'],
+                ], $data['items']),
+            ], JSON_THROW_ON_ERROR));
 
             // 1. Tenant-scoped Idempotency Check
             $existingQuery = DB::table('sales')->where('idempotency_key', $data['idempotency_key']);
@@ -51,6 +64,9 @@ class CheckoutService
             }
             $existingSale = $existingQuery->first();
             if ($existingSale) {
+                if ($existingSale->checkout_request_hash && ! hash_equals($existingSale->checkout_request_hash, $requestHash)) {
+                    abort(409, 'This checkout key belongs to a different sale request.');
+                }
                 $lines = DB::table('sale_lines')->where('sale_id', $existingSale->id)->get();
                 $existingOutlet = DB::table('outlets')
                     ->where('id', $existingSale->outlet_id)
@@ -66,7 +82,6 @@ class CheckoutService
             }
 
             // 2. Validate referenced outlet, register, shift, customer, and table belong to this tenant
-            $outlet = DB::table('outlets')->where('id', $outletId)->first();
             if ($outlet && $effectiveTenantId !== null && $outlet->tenant_id !== null && (string) $outlet->tenant_id !== $effectiveTenantId) {
                 throw new Exception('Unauthorized: Outlet belongs to another organization.');
             }
@@ -124,12 +139,12 @@ class CheckoutService
                 ];
             }
 
-            $discountTotal = max(0.0, (float) ($data['discount_total'] ?? 0));
-            if ($discountTotal > $subtotal) {
-                throw new Exception('Discount total cannot exceed sale subtotal.');
+            $discountTotal = 0.0;
+            if (!empty($data['coupon_code'])) {
+                [, $discountTotal] = PosPricing::coupon($data['coupon_code'], $effectiveTenantId, $subtotal, true);
+            } elseif ((float) ($data['discount_total'] ?? 0) > 0) {
+                throw new Exception('A valid coupon is required to apply a discount.');
             }
-            $taxTotal = max(0.0, (float) ($data['tax_total'] ?? 0));
-            $grandTotal = round(($subtotal - $discountTotal) + $taxTotal, 2);
 
             // 4. Create Immutable Sale Header
             $outletSettings = [];
@@ -143,6 +158,7 @@ class CheckoutService
                     $outletSettings = $decodedSettings;
                 }
             }
+            [$taxTotal, $grandTotal] = PosPricing::totals($subtotal, $discountTotal, $outletSettings);
 
             $startNumber = max(0, (int) ($outletSettings['receiptStartNumber'] ?? 0));
             $receiptDigits = min(12, max(1, (int) ($outletSettings['receiptDigits'] ?? 5)));
@@ -190,6 +206,7 @@ class CheckoutService
                 'order_type' => $orderType,
                 'receipt_number' => $receiptNumber,
                 'idempotency_key' => $data['idempotency_key'],
+                'checkout_request_hash' => $requestHash,
                 'subtotal' => $subtotal,
                 'tax_total' => $taxTotal,
                 'discount_total' => $discountTotal,
@@ -216,27 +233,21 @@ class CheckoutService
                 $targetProductId = $line['product_id'];
 
                 // Deduct stock from tenant-scoped balance if record exists
-                try {
-                    $balanceQuery = DB::table('inventory_balances')
-                        ->where('outlet_id', $targetOutletId)
-                        ->where('product_id', $targetProductId);
-                    if ($effectiveTenantId !== null) {
-                        $balanceQuery->where('tenant_id', $effectiveTenantId);
-                    }
-                    $balance = $balanceQuery->first();
-
-                    if ($balance) {
-                        DB::table('inventory_balances')
-                            ->where('id', $balance->id)
-                            ->decrement('on_hand', $line['quantity']);
-                    }
-                } catch (\Exception $balanceErr) {
-                    // Non-fatal if balance row doesn't exist
+                $balance = DB::table('inventory_balances')
+                    ->where('outlet_id', $targetOutletId)->where('product_id', $targetProductId)
+                    ->where('variant_id', $line['variant_id'])
+                    ->where('tenant_id', $effectiveTenantId)->lockForUpdate()->first();
+                if ($balance) {
+                    $onHand = (float) $balance->on_hand - $line['quantity'];
+                    DB::table('inventory_balances')->where('id', $balance->id)->update([
+                        'on_hand' => $onHand,
+                        'available' => $onHand - (float) $balance->reserved,
+                        'updated_at' => now(),
+                    ]);
                 }
 
                 // Record append-only movement
-                try {
-                    DB::table('inventory_movements')->insert([
+                DB::table('inventory_movements')->insert([
                         'tenant_id' => $effectiveTenantId,
                         'outlet_id' => $targetOutletId,
                         'product_id' => $targetProductId,
@@ -248,10 +259,7 @@ class CheckoutService
                         'created_by' => $cashierId,
                         'created_at' => now(),
                         'updated_at' => now(),
-                    ]);
-                } catch (\Exception $moveErr) {
-                    // Non-fatal
-                }
+                ]);
             }
 
             // 6. Record Payment (asynchronous tenders like KHQR remain pending until verified)
@@ -396,7 +404,7 @@ class CheckoutService
                 throw new Exception("No active dine-in sale found for this table to split.");
             }
 
-            $parentSale = DB::table('sales')->where('id', $saleId)->first();
+            $parentSale = DB::table('sales')->where('id', $saleId)->lockForUpdate()->first();
             if (!$parentSale) {
                 throw new Exception("Sale #{$saleId} not found.");
             }
@@ -404,6 +412,16 @@ class CheckoutService
                 throw new Exception('Unauthorized: Sale belongs to another organization.');
             }
             $saleTenantId = $parentSale->tenant_id !== null ? (string) $parentSale->tenant_id : $effectiveTenantId;
+
+            $tenders = DB::table('payments')->where('sale_id', $parentSale->id);
+            if ($parentSale->parent_sale_id || $parentSale->split_status === 'split_parent'
+                || (clone $tenders)->where('status', 'paid')->exists()
+                || DB::table('payment_attempts')->whereIn('payment_id', (clone $tenders)->select('id'))->exists()) {
+                throw new Exception('Only an unpaid sale without a payment attempt can be split once.');
+            }
+            if ($tableId && (int) $parentSale->table_id !== (int) $tableId) {
+                throw new Exception('The sale does not belong to this table.');
+            }
 
             $splitType = $data['split_type'] ?? 'equal';
             $cashierId = $cashier ? $cashier->id : ($parentSale->user_id ?? 1);
@@ -413,16 +431,13 @@ class CheckoutService
                 $splitsCount = max(2, (int) ($data['splits_count'] ?? 2));
                 $splitsPayload = $data['splits'] ?? [];
 
-                $baseAmount = round(floor(($parentSale->grand_total / $splitsCount) * 100) / 100, 2);
-                $roundingRemainder = round($parentSale->grand_total - ($baseAmount * $splitsCount), 2);
-                $subtotalPerSplit = round($parentSale->subtotal / $splitsCount, 2);
-                $taxPerSplit = round($parentSale->tax_total / $splitsCount, 2);
-                $discountPerSplit = round($parentSale->discount_total / $splitsCount, 2);
-
                 for ($i = 1; $i <= $splitsCount; $i++) {
                     $customTender = $splitsPayload[$i - 1]['tender_type'] ?? $data['default_tender_type'] ?? 'cash';
                     $guestName = $splitsPayload[$i - 1]['customer_name'] ?? "Guest #{$i}";
-                    $allocatedAmount = $baseAmount + ($i === 1 ? $roundingRemainder : 0);
+                    $allocatedAmount = $this->equalShare((float) $parentSale->grand_total, $i, $splitsCount);
+                    $subtotalPerSplit = $this->equalShare((float) $parentSale->subtotal, $i, $splitsCount);
+                    $taxPerSplit = $this->equalShare((float) $parentSale->tax_total, $i, $splitsCount);
+                    $discountPerSplit = $this->equalShare((float) $parentSale->discount_total, $i, $splitsCount);
 
                     $splitReceipt = "{$parentSale->receipt_number}-S{$i}";
 
@@ -478,6 +493,13 @@ class CheckoutService
                     throw new Exception("Itemized split requires at least one split seat configuration.");
                 }
 
+                $originalLines = DB::table('sale_lines')->where('sale_id', $parentSale->id)->get()
+                    ->groupBy(fn ($line) => $line->product_id.':'.$line->variant_id);
+                $remaining = $originalLines->map(fn ($lines) => (float) $lines->sum('quantity'))->all();
+                $allocatedSubtotal = 0.0;
+                $allocatedTax = 0.0;
+                $allocatedDiscount = 0.0;
+                $allocatedGrand = 0.0;
                 $seatIdx = 1;
                 foreach ($splits as $splitItem) {
                     $guestName = $splitItem['customer_name'] ?? "Seat #{$seatIdx}";
@@ -490,22 +512,25 @@ class CheckoutService
                     foreach ($items as $it) {
                         $pId = $it['product_id'] ?? $it['id'] ?? null;
                         $qty = (float) ($it['quantity'] ?? 1);
-                        $product = $pId ? DB::table('products')->where('id', $pId)->where('is_active', true)->first() : null;
-                        if (!$product) {
-                            throw new Exception("Product ID {$pId} not found or inactive for split bill.");
+                        $key = $pId.':'.($it['variant_id'] ?? null);
+                        $lines = $originalLines->get($key);
+                        if (! $lines || $qty <= 0 || ($remaining[$key] - $qty) < -0.00001) {
+                            throw new Exception('Each split item and quantity must match the original sale.');
                         }
-                        if ($saleTenantId !== null && $product->tenant_id !== null && (string) $product->tenant_id !== (string) $saleTenantId) {
-                            throw new Exception("Unauthorized: Product ID {$pId} belongs to another organization.");
-                        }
-                        $price = (float) $product->selling_price;
-                        $lineTotal = round($price * $qty, 2);
+
+                        $product = $lines->first();
+                        $soldQuantity = (float) $lines->sum('quantity');
+                        $price = (float) $lines->sum('subtotal') / $soldQuantity;
+                        $allocatedBefore = round(($soldQuantity - $remaining[$key]) * $price, 2);
+                        $remaining[$key] -= $qty;
+                        $lineTotal = round(round(($soldQuantity - $remaining[$key]) * $price, 2) - $allocatedBefore, 2);
                         $splitSubtotal += $lineTotal;
 
                         $splitLines[] = [
                             'tenant_id' => $saleTenantId,
-                            'product_id' => $product->id,
+                            'product_id' => $product->product_id,
                             'variant_id' => $it['variant_id'] ?? null,
-                            'product_name' => $product->name,
+                            'product_name' => $product->product_name,
                             'unit_price' => $price,
                             'quantity' => $qty,
                             'discount_amount' => 0,
@@ -515,8 +540,15 @@ class CheckoutService
                         ];
                     }
 
-                    $splitTax = round($splitSubtotal * 0.10, 2);
-                    $splitGrandTotal = $splitSubtotal + $splitTax;
+                    $lastSeat = $seatIdx === count($splits);
+                    $allocatedSubtotal += $splitSubtotal;
+                    $ratio = $lastSeat ? 1.0 : ($parentSale->subtotal > 0 ? min(1, $allocatedSubtotal / $parentSale->subtotal) : 0);
+                    $splitTax = round($parentSale->tax_total * $ratio - $allocatedTax, 2);
+                    $splitDiscount = round($parentSale->discount_total * $ratio - $allocatedDiscount, 2);
+                    $splitGrandTotal = round($parentSale->grand_total * $ratio - $allocatedGrand, 2);
+                    $allocatedTax += $splitTax;
+                    $allocatedDiscount += $splitDiscount;
+                    $allocatedGrand += $splitGrandTotal;
                     $splitReceipt = "{$parentSale->receipt_number}-S{$seatIdx}";
 
                     $childSaleId = DB::table('sales')->insertGetId([
@@ -538,7 +570,7 @@ class CheckoutService
                         'idempotency_key' => "split-item-{$parentSale->id}-{$seatIdx}-" . time(),
                         'subtotal' => $splitSubtotal,
                         'tax_total' => $splitTax,
-                        'discount_total' => 0,
+                        'discount_total' => $splitDiscount,
                         'grand_total' => $splitGrandTotal,
                         'currency' => $parentSale->currency ?? 'USD',
                         'status' => 'completed',
@@ -569,7 +601,11 @@ class CheckoutService
                     $splitSales[] = DB::table('sales')->where('id', $childSaleId)->first();
                     $seatIdx++;
                 }
+                if (array_filter($remaining, fn ($quantity) => abs($quantity) > 0.00001)) {
+                    throw new Exception('The split must allocate every original sale item.');
+                }
             }
+            $tenders->where('status', 'pending')->update(['status' => 'cancelled', 'updated_at' => now()]);
 
             // Mark Parent Sale as split_parent and completed
             DB::table('sales')->where('id', $parentSale->id)->update([
@@ -606,6 +642,13 @@ class CheckoutService
     /**
      * Resolve tenant-scoped Auth outlet branding/settings, preferring stable outlet UUID over numeric ID.
      */
+    private function equalShare(float $amount, int $position, int $pieces): float
+    {
+        $cents = (int) round($amount * 100);
+
+        return (intdiv($cents, $pieces) + ($position <= $cents % $pieces ? 1 : 0)) / 100;
+    }
+
     protected function resolveAuthOutletBranding(?object $outlet, ?string $effectiveTenantId): ?object
     {
         if (! $outlet || $effectiveTenantId === null || $effectiveTenantId === '') {

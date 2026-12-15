@@ -210,14 +210,14 @@ class CategoryController extends Controller
 
         $this->authorizeTenantResource($category->tenant_id, $request, 'Category');
 
-        DB::table('categories')
-            ->where('id', $id)
-            ->when(
-                $category->tenant_id !== null,
-                fn ($q) => $q->where('tenant_id', $category->tenant_id),
-                fn ($q) => $q->whereNull('tenant_id')
-            )
-            ->delete();
+        DB::transaction(function () use ($id) {
+            $locked = DB::table('categories')->where('id', $id)->lockForUpdate()->first();
+            abort_unless($locked, 404, 'Category not found.');
+            abort_if(DB::table('categories')->where('parent_id', $id)->exists()
+                || DB::table('products')->where('category_id', $id)->exists(),
+                409, 'Remove or reassign the child categories and products first.');
+            DB::table('categories')->where('id', $id)->delete();
+        }, 3);
 
         TenantCatalogCache::invalidate($category->tenant_id !== null ? (string) $category->tenant_id : null, ['categories', 'products']);
 

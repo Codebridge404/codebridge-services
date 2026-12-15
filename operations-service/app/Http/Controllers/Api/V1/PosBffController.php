@@ -141,6 +141,11 @@ class PosBffController extends Controller
                 'data' => $result,
             ], $result['is_duplicate'] ? 200 : 201);
         } catch (\Exception $e) {
+            if ($e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface
+                || $e instanceof \Illuminate\Validation\ValidationException
+                || $e instanceof \Illuminate\Database\QueryException) {
+                throw $e;
+            }
             $status = str_starts_with($e->getMessage(), 'Unauthorized:') ? 403 : 422;
 
             return response()->json([

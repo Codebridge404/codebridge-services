@@ -29,7 +29,12 @@ class AuthorizeMeetingAccess
             } else {
                 $meeting = TenantAccess::record('meetings', $id, $request);
             }
-            if (!$request->isMethodSafe() && !in_array($method, ['rsvp', 'updateStatus'], true)) {
+            $attendeeAction = in_array($method, ['checkIn', 'checkInBadge', 'submitFeedback'], true);
+            if ($attendeeAction && ! $admin && (int) $meeting->organizer_id !== (int) $user->id) {
+                abort_unless(DB::table('meeting_attendees')->where('meeting_id', $meeting->id)
+                    ->where('user_id', $user->id)->exists(), 403, 'This action is limited to meeting attendees.');
+            }
+            if (!$request->isMethodSafe() && !$attendeeAction && !in_array($method, ['rsvp', 'updateStatus'], true)) {
                 abort_unless($admin || $meeting->organizer_id == $user->id, 403, 'Only the organizer or a workspace administrator may change this meeting.');
             }
             if (in_array($method, ['approve', 'reject'], true)) {
@@ -38,6 +43,11 @@ class AuthorizeMeetingAccess
             if ($attachment = $request->route('attachmentId')) {
                 abort_unless(DB::table('meeting_attachments')->where('id', $attachment)->where('meeting_id', $meeting->id)->exists(), 404);
             }
+        }
+
+        if (in_array($controller, ['MeetingSettingController', 'MeetingTelegramController'], true)
+            || in_array($method, ['analyticsCosts', 'cateringBudgetSummary', 'getFeedback'], true)) {
+            abort_unless($admin || ($method === 'getFeedback' && (int) $meeting?->organizer_id === (int) $user->id), 403);
         }
 
         if ($controller === 'MeetingRoomController' && $id) {

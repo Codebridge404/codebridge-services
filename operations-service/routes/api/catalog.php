@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Route;
 | Note: Declared first so static routes like /products/export take precedence
 | over parameterized wildcard routes like /products/{id}.
 */
-Route::middleware(['auth:sanctum', 'role:organization,admin,super_admin,outlet_manager,inventory_clerk'])->group(function () {
+Route::middleware(['auth:sanctum', 'role:organization,admin,super_admin,outlet_manager,inventory_clerk', 'module:inventory'])->group(function () {
     // Product Catalog Export (Tenant Scoped)
     Route::get('/products/export', [ProductExportController::class, 'export']);
 
@@ -26,6 +26,9 @@ Route::middleware(['auth:sanctum', 'role:organization,admin,super_admin,outlet_m
     Route::post('/products/{id}', [ProductController::class, 'update'])->whereNumber('id');
     Route::put('/products/{id}', [ProductController::class, 'update'])->whereNumber('id');
     Route::delete('/products/{id}', [ProductController::class, 'destroy'])->whereNumber('id');
+
+    Route::post('/discounts', [DiscountController::class, 'store'])
+        ->middleware('role:organization,admin,super_admin,outlet_manager');
 
     // Categories CRUD
     Route::post('/categories', [CategoryController::class, 'store']);

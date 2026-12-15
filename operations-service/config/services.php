@@ -41,6 +41,7 @@ return [
         'app_key' => env('AUTH_SERVICE_APP_KEY', env('APP_CLIENT_KEY')),
         'internal_token' => env('INTERNAL_SERVICE_TOKEN', env('JWT_SECRET')),
         'verify_via_http' => filter_var(env('AUTH_VERIFY_VIA_HTTP', false), FILTER_VALIDATE_BOOLEAN),
+        'allow_unconfigured_entitlements' => filter_var(env('TEST_ALLOW_UNCONFIGURED_ENTITLEMENTS', false), FILTER_VALIDATE_BOOLEAN),
         'context_cache_ttl' => max(0, (int) env('AUTH_CONTEXT_CACHE_TTL', 30)),
     ],
 
@@ -51,6 +52,12 @@ return [
         'merchant_city' => env('BAKONG_MERCHANT_CITY', 'Phnom Penh'),
         'merchant_id' => env('BAKONG_MERCHANT_ID', 'merchant_pos'),
         'webhook_secret' => env('BAKONG_WEBHOOK_SECRET'),
+    ],
+
+    'pos' => [
+        'tax_enabled' => filter_var(env('POS_TAX_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'tax_rate' => (float) env('POS_TAX_RATE', 0),
+        'online_tax_rate' => (float) env('ONLINE_ORDER_TAX_RATE', 10),
     ],
 
     'payments' => [

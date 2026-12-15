@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Jobs\ExportTaxAuditJob;
 use App\Services\ExchangeRateService;
 use App\Services\TenantAuthorizationService;
+use App\Support\SafeCsv;
 use App\Traits\ResolvesTenantContext;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -84,14 +85,14 @@ class ReportController extends Controller
         $discountTotal = (float) $salesQuery->sum('discount_total');
         $transactionCount = $salesQuery->count();
         $avgBasket = $transactionCount > 0 ? $totalRevenue / $transactionCount : 0;
-        $netSales = max(0, $totalRevenue - $taxTotal);
 
         // Tender breakdowns (strictly tenant-scoped)
         $tenderQuery = DB::table('payments as p')
             ->join('sales as s', 'p.sale_id', '=', 's.id')
             ->whereDate('s.created_at', '>=', $startDate)
             ->whereDate('s.created_at', '<=', $endDate)
-            ->where('s.status', '!=', 'cancelled');
+            ->where('p.status', 'paid')
+            ->whereIn('s.status', ['completed', 'partially_refunded', 'refunded']);
 
         if (! $isSuperAdminAll) {
             $tenderQuery->where('s.tenant_id', $tenantId);
@@ -104,14 +105,8 @@ class ReportController extends Controller
         $khqrSales = (float) (clone $tenderQuery)->where('p.tender_type', 'khqr')->sum('p.amount');
         $cardSales = (float) (clone $tenderQuery)->where('p.tender_type', 'card')->sum('p.amount');
 
-        // Refunds Total (strictly tenant-scoped)
-        $refundsQuery = DB::table('refunds')
-            ->whereDate('created_at', '>=', $startDate)
-            ->whereDate('created_at', '<=', $endDate);
-        if (! $isSuperAdminAll) {
-            $refundsQuery->where('tenant_id', $tenantId);
-        }
-        $refundsTotal = (float) $refundsQuery->sum('amount');
+        [$refundsTotal, $refundTax] = $this->refundAmounts($startDate, $endDate, $isSuperAdminAll ? null : $tenantId, $outletId);
+        $netSales = round($totalRevenue - $taxTotal - $refundsTotal + $refundTax, 2);
 
         // Hourly distribution across standard operating hours
         $hours = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00'];
@@ -232,14 +227,17 @@ class ReportController extends Controller
             $query->where('s.tenant_id', $tenantId);
         }
 
+        $summary = (clone $query)->select([])->selectRaw(
+            'SUM(s.opening_float) as opening, SUM(s.expected_cash) as expected, SUM(s.counted_cash) as counted, SUM(s.cash_variance) as variance'
+        )->first();
         $paginator = $query->orderBy('s.created_at', 'desc')->paginate($perPage);
         $shifts = collect($paginator->items());
 
         $totalShifts = $paginator->total();
-        $totalOpeningFloat = (float) $shifts->sum('opening_float');
-        $totalExpectedCash = (float) $shifts->sum('expected_cash');
-        $totalActualCash = (float) $shifts->sum('counted_cash');
-        $totalVariance = (float) $shifts->sum('cash_variance');
+        $totalOpeningFloat = (float) $summary->opening;
+        $totalExpectedCash = (float) $summary->expected;
+        $totalActualCash = (float) $summary->counted;
+        $totalVariance = (float) $summary->variance;
 
         return response()->json([
             'status' => 'success',
@@ -273,20 +271,7 @@ class ReportController extends Controller
         $startDate = $request->query('start_date', now()->startOfMonth()->toDateString());
         $endDate = $request->query('end_date', now()->toDateString());
 
-        $salesQuery = DB::table('sales')
-            ->whereDate('created_at', '>=', $startDate)
-            ->whereDate('created_at', '<=', $endDate)
-            ->where('status', '!=', 'cancelled');
-
-        if (! $isSuperAdminAll) {
-            $salesQuery->where('tenant_id', $tenantId);
-        }
-
-        $sales = $salesQuery->get();
-
-        $taxableSales = (float) $sales->sum('subtotal');
-        $vatCollected = (float) $sales->sum('tax_total');
-        $grandTotalUsd = (float) $sales->sum('grand_total');
+        [$taxableSales, $vatCollected, $grandTotalUsd] = $this->taxAmounts($startDate, $endDate, $isSuperAdminAll ? null : $tenantId);
         $activeRate = $this->exchangeRateService->getActiveRate('USD', 'KHR', $isSuperAdminAll ? null : $tenantId);
         $khrEquivalent = round($grandTotalUsd * $activeRate);
         $vatKhrEquivalent = round($vatCollected * $activeRate);
@@ -314,6 +299,13 @@ class ReportController extends Controller
         $tenantId = $this->getTenantId($request, true);
         $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
 
+        $range = $request->validate([
+            'start_date' => ['nullable', 'date_format:Y-m-d'],
+            'end_date' => ['nullable', 'date_format:Y-m-d'],
+        ]);
+        $start = $range['start_date'] ?? now()->startOfMonth()->toDateString();
+        $end = $range['end_date'] ?? now()->toDateString();
+        abort_if($start > $end, 422, 'The report start date must precede its end date.');
         $type = $request->query('type', 'sales');
         $filename = 'pos_report_'.preg_replace('/[^a-zA-Z0-9_-]/', '', (string) $type).'_'.date('Ymd_His').'.csv';
 
@@ -322,41 +314,34 @@ class ReportController extends Controller
             'Content-Disposition' => "attachment; filename=\"{$filename}\"",
         ];
 
-        $callback = function () use ($type, $tenantId, $isSuperAdminAll) {
+        $callback = function () use ($type, $tenantId, $isSuperAdminAll, $start, $end) {
             $file = fopen('php://output', 'w');
 
             if ($type === 'sales') {
-                fputcsv($file, ['Sale ID', 'Receipt Number', 'Grand Total ($)', 'Tax ($)', 'Status', 'Date']);
-                DB::table('sales')
+                SafeCsv::write($file, ['Sale ID', 'Receipt Number', 'Grand Total ($)', 'Tax ($)', 'Status', 'Date']);
+                DB::table('sales')->whereDate('created_at', '>=', $start)->whereDate('created_at', '<=', $end)
                     ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
                     ->orderBy('created_at', 'desc')
                     ->limit(500)
                     ->get()
                     ->each(function ($s) use ($file) {
-                        fputcsv($file, [$s->id, $s->receipt_number, $s->grand_total, $s->tax_total ?? 0, $s->status, $s->created_at]);
+                        SafeCsv::write($file, [$s->id, $s->receipt_number, $s->grand_total, $s->tax_total ?? 0, $s->status, $s->created_at]);
                     });
             } elseif ($type === 'shifts') {
-                fputcsv($file, ['Shift ID', 'Cashier ID', 'Opening Float ($)', 'Expected Cash ($)', 'Actual Cash ($)', 'Variance ($)', 'Status']);
-                DB::table('shifts')
+                SafeCsv::write($file, ['Shift ID', 'Cashier ID', 'Opening Float ($)', 'Expected Cash ($)', 'Actual Cash ($)', 'Variance ($)', 'Status']);
+                DB::table('shifts')->whereDate('opened_at', '>=', $start)->whereDate('opened_at', '<=', $end)
                     ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
                     ->orderBy('created_at', 'desc')
                     ->limit(500)
                     ->get()
                     ->each(function ($sh) use ($file) {
-                        fputcsv($file, [$sh->id, $sh->user_id, $sh->opening_float, $sh->expected_cash, $sh->counted_cash ?? 0, $sh->cash_variance ?? 0, $sh->status]);
+                        SafeCsv::write($file, [$sh->id, $sh->user_id, $sh->opening_float, $sh->expected_cash, $sh->counted_cash ?? 0, $sh->cash_variance ?? 0, $sh->status]);
                     });
             } else {
                 $rate = $this->exchangeRateService->getActiveRate('USD', 'KHR', $isSuperAdminAll ? null : $tenantId) ?: 4100;
-                $summary = DB::table('sales')
-                    ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
-                    ->where('status', '!=', 'cancelled')
-                    ->selectRaw('COALESCE(SUM(subtotal), 0) as taxable, COALESCE(SUM(tax_total), 0) as vat, COALESCE(SUM(grand_total), 0) as grand')
-                    ->first();
-                $taxable = (float) ($summary->taxable ?? 0);
-                $vat = (float) ($summary->vat ?? 0);
-                $grand = (float) ($summary->grand ?? 0);
-                fputcsv($file, ['Report Date', 'Taxable Sales ($)', 'VAT 10% ($)', 'Total USD ($)', 'Total KHR (៛)']);
-                fputcsv($file, [date('Y-m-d'), $taxable, $vat, $grand, round($grand * $rate)]);
+                [$taxable, $vat, $grand] = $this->taxAmounts($start, $end, $isSuperAdminAll ? null : $tenantId);
+                SafeCsv::write($file, ['Report Date', 'Taxable Sales ($)', 'VAT ($)', 'Total USD ($)', 'Total KHR (៛)']);
+                SafeCsv::write($file, ["$start to $end", $taxable, $vat, $grand, round($grand * $rate)]);
             }
 
             fclose($file);
@@ -369,6 +354,31 @@ class ReportController extends Controller
      * [BD-0012] Comprehensive Sales Tax / VAT Audit Export Report (GDT Cambodia Compliant).
      * GET /api/v1/reports/tax-audit
      */
+    private function refundAmounts(string $start, string $end, ?string $tenantId, mixed $outletId = null): array
+    {
+        $refunds = DB::table('refunds as r')->join('sales as s', 'r.sale_id', '=', 's.id')
+            ->whereDate('r.created_at', '>=', $start)->whereDate('r.created_at', '<=', $end)
+            ->when($tenantId !== null, fn ($query) => $query->where('r.tenant_id', $tenantId))
+            ->when($outletId && $outletId !== 'all', fn ($query) => $query->where('s.outlet_id', $outletId))
+            ->selectRaw('COALESCE(SUM(r.amount), 0) as gross, COALESCE(SUM(r.amount * s.tax_total / NULLIF(s.grand_total, 0)), 0) as tax')->first();
+
+        return [(float) $refunds->gross, round((float) $refunds->tax, 2)];
+    }
+
+    private function taxAmounts(string $start, string $end, ?string $tenantId): array
+    {
+        $sales = DB::table('sales')->whereDate('created_at', '>=', $start)->whereDate('created_at', '<=', $end)
+            ->whereIn('status', ['completed', 'partially_refunded', 'refunded'])
+            ->where(fn ($query) => $query->whereNull('split_status')->orWhere('split_status', '!=', 'split_parent'))
+            ->when($tenantId !== null, fn ($query) => $query->where('tenant_id', $tenantId))
+            ->selectRaw('COALESCE(SUM(grand_total), 0) as gross, COALESCE(SUM(tax_total), 0) as tax')->first();
+        [$refundGross, $refundTax] = $this->refundAmounts($start, $end, $tenantId);
+        $gross = round((float) $sales->gross - $refundGross, 2);
+        $tax = round((float) $sales->tax - $refundTax, 2);
+
+        return [round($gross - $tax, 2), $tax, $gross];
+    }
+
     public function taxAudit(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
@@ -413,9 +423,11 @@ class ReportController extends Controller
             'o.code as outlet_code'
         )->orderBy('s.created_at', 'asc')->get();
 
-        $grossSalesUsd = (float) $sales->sum('grand_total');
-        $taxableSalesUsd = (float) $sales->sum('subtotal');
-        $vatCollectedUsd = (float) $sales->sum('tax_total');
+        $scope = $isSuperAdminAll ? null : $tenantId;
+        [$refundGross, $refundTax] = $this->refundAmounts($startDate, $endDate, $scope, $outletId);
+        $grossSalesUsd = round((float) $sales->sum('grand_total') - $refundGross, 2);
+        $vatCollectedUsd = round((float) $sales->sum('tax_total') - $refundTax, 2);
+        $taxableSalesUsd = round($grossSalesUsd - $vatCollectedUsd, 2);
         $discountTotalUsd = (float) $sales->sum('discount_total');
         $exemptSalesUsd = 0.00;
 
@@ -430,19 +442,19 @@ class ReportController extends Controller
                 'Content-Disposition' => "attachment; filename=\"{$filename}\"",
             ];
 
-            $callback = function () use ($sales, $rate, $startDate, $endDate, $grossSalesUsd, $taxableSalesUsd, $vatCollectedUsd, $grossSalesKhr, $taxableSalesKhr, $vatCollectedKhr) {
+            $callback = function () use ($sales, $rate, $startDate, $endDate, $grossSalesUsd, $taxableSalesUsd, $vatCollectedUsd, $refundGross, $refundTax, $grossSalesKhr, $taxableSalesKhr, $vatCollectedKhr) {
                 $file = fopen('php://output', 'w');
                 // UTF-8 BOM for Excel compatibility
                 fwrite($file, "\xEF\xBB\xBF");
 
                 // Cambodia GDT Header
-                fputcsv($file, ['KINGDOM OF CAMBODIA - GENERAL DEPARTMENT OF TAXATION (GDT)']);
-                fputcsv($file, ['MONTHLY VALUE ADDED TAX (VAT) SALES JOURNAL AUDIT']);
-                fputcsv($file, ['Audit Period', "{$startDate} to {$endDate}", 'Official Exchange Rate', "1 USD = {$rate} KHR"]);
-                fputcsv($file, []);
+                SafeCsv::write($file, ['KINGDOM OF CAMBODIA - GENERAL DEPARTMENT OF TAXATION (GDT)']);
+                SafeCsv::write($file, ['MONTHLY VALUE ADDED TAX (VAT) SALES JOURNAL AUDIT']);
+                SafeCsv::write($file, ['Audit Period', "{$startDate} to {$endDate}", 'Official Exchange Rate', "1 USD = {$rate} KHR"]);
+                SafeCsv::write($file, []);
 
                 // Column Headers
-                fputcsv($file, [
+                SafeCsv::write($file, [
                     'Line #',
                     'Invoice / Receipt No',
                     'Date & Time',
@@ -463,7 +475,7 @@ class ReportController extends Controller
                     $vat = (float) $s->tax_total;
                     $total = (float) $s->grand_total;
 
-                    fputcsv($file, [
+                    SafeCsv::write($file, [
                         $i++,
                         $s->receipt_number,
                         $s->created_at,
@@ -480,8 +492,8 @@ class ReportController extends Controller
                 }
 
                 // Summary footer
-                fputcsv($file, []);
-                fputcsv($file, [
+                SafeCsv::write($file, []);
+                SafeCsv::write($file, [
                     'TOTAL SUMMARY',
                     '',
                     '',
@@ -496,6 +508,7 @@ class ReportController extends Controller
                     'AUDIT VERIFIED',
                 ]);
 
+                SafeCsv::write($file, ['Refunds deducted (USD)', $refundGross, 'VAT credited (USD)', $refundTax]);
                 fclose($file);
             };
 
@@ -522,6 +535,8 @@ class ReportController extends Controller
                     'gross_sales_usd' => $grossSalesUsd,
                     'taxable_sales_usd' => $taxableSalesUsd,
                     'vat_output_usd' => $vatCollectedUsd,
+                    'refund_total_usd' => $refundGross,
+                    'refunded_vat_usd' => $refundTax,
                     'exempt_sales_usd' => $exemptSalesUsd,
                     'discount_total_usd' => $discountTotalUsd,
                     'gross_sales_khr' => $grossSalesKhr,

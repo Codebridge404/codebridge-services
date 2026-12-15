@@ -1476,12 +1476,14 @@ class AuthController extends Controller
      */
     public function previewEmailTemplate(Request $request)
     {
+        abort_unless(app()->environment('local'), 404);
+
         $mockUser = (object) [
             'name' => $request->input('name', 'Alex Johnson'),
             'email' => $request->input('email', 'alex.johnson@codebridge.dev'),
         ];
 
-        $verificationUrl = $request->input('url', url('/api/v1/auth/email/verify/1/samplehash1234567890abcdef'));
+        $verificationUrl = url('/api/v1/auth/email/verify/1/samplehash1234567890abcdef');
         $code = $request->input('code', '584920');
         $expireMinutes = (int) config('auth.verification.expire', 60);
 
@@ -1924,7 +1926,7 @@ class AuthController extends Controller
                 'is_super_admin' => $context['is_super_admin'],
                 'is_platform_super_admin' => $context['is_platform_super_admin'],
                 'permissions' => $context['permissions'],
-                'enabled_modules' => $entitlements->getEnabledModulesForTenant($effectiveTenantId),
+                'enabled_modules' => $entitlements->getAuthorizedModules($effectiveTenantId),
                 'disabled_modules' => $entitlements->getGloballyDisabledModules(),
                 'is_pos_session' => $isPosSession,
             ],

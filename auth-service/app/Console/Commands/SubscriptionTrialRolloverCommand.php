@@ -8,26 +8,18 @@
 
 namespace App\Console\Commands;
 
-use App\Models\Organization\Tenant;
+use App\Services\Billing\PlatformSubscriptionPaymentService;
 use Illuminate\Console\Command;
 
 class SubscriptionTrialRolloverCommand extends Command
 {
     protected $signature = 'subscription:trial-rollover';
 
-    protected $description = 'Gracefully transition expired 14-day trial tenants to Free Forever tier without locking accounts.';
+    protected $description = 'Transition expired trial tenants to the Free Forever tier without locking accounts.';
 
-    public function handle(): int
+    public function handle(PlatformSubscriptionPaymentService $billing): int
     {
-        $updated = Tenant::query()
-            ->where('status', 'trial')
-            ->whereNotNull('trial_ends_at')
-            ->where('trial_ends_at', '<', now())
-            ->update([
-                'status' => 'active',
-                'client_tier' => 'free_personal',
-                'updated_at' => now(),
-            ]);
+        $updated = $billing->rollOverExpiredTrials();
 
         $this->info("Trial rollover completed. Transitioned to Free Forever: {$updated}");
 
