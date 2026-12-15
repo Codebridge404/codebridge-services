@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands;
 
+use App\Services\Billing\PlatformBillingReminderService;
 use App\Services\Billing\PlatformSubscriptionPaymentService;
 use Illuminate\Console\Command;
 
@@ -11,16 +12,18 @@ class ReconcilePlatformBillingCommand extends Command
 
     protected $description = 'Expire stale pending subscription payments and apply grace-period/suspension rules';
 
-    public function handle(PlatformSubscriptionPaymentService $billingService): int
+    public function handle(PlatformSubscriptionPaymentService $billingService, PlatformBillingReminderService $reminders): int
     {
         $graceDays = max(1, (int) $this->option('grace-days'));
         $result = $billingService->reconcilePendingAndExpired($graceDays);
+        $remindersSent = $reminders->sendUpcoming();
 
         $this->info(sprintf(
-            'Billing reconciliation complete: expired_payments=%d, past_due=%d, suspended=%d',
+            'Billing reconciliation complete: expired_payments=%d, past_due=%d, suspended=%d, reminders_sent=%d',
             $result['expired_payments'],
             $result['past_due'],
-            $result['suspended']
+            $result['suspended'],
+            $remindersSent
         ));
 
         return self::SUCCESS;

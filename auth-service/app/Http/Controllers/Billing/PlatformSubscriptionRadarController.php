@@ -12,6 +12,7 @@ use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class PlatformSubscriptionRadarController extends Controller
 {
@@ -27,6 +28,10 @@ class PlatformSubscriptionRadarController extends Controller
                 'code' => 'FORBIDDEN',
                 'message' => 'Platform super admin authorization required.',
             ], 403);
+        }
+
+        if ($request->has('include_overdue')) {
+            $request->merge(['include_overdue' => filter_var($request->input('include_overdue'), FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? $request->input('include_overdue')]);
         }
 
         $validated = $request->validate([
@@ -46,10 +51,9 @@ class PlatformSubscriptionRadarController extends Controller
         $latestPayments = empty($allSubIds)
             ? collect()
             : SubscriptionPayment::query()
-                ->whereIn('tenant_subscription_id', $allSubIds)
-                ->orderByDesc('id')
+                ->whereIn('id', SubscriptionPayment::query()->whereIn('tenant_subscription_id', $allSubIds)
+                    ->selectRaw('MAX(id)')->groupBy('tenant_subscription_id'))
                 ->get(['id', 'tenant_subscription_id', 'status'])
-                ->unique('tenant_subscription_id')
                 ->keyBy('tenant_subscription_id');
 
         $formatRow = function ($row) use ($now, $latestPayments): array {
@@ -139,6 +143,10 @@ class PlatformSubscriptionRadarController extends Controller
             ? Carbon::parse($validated['grace_period_ends_at'])
             : $baseDate->addDays((int) $validated['days']);
 
+        if ($newGraceEnd->gt(now()->addDays(60))) {
+            throw ValidationException::withMessages(['grace_period_ends_at' => 'Grace periods cannot extend more than 60 days from today.']);
+        }
+
         DB::transaction(function () use ($subscription, $newGraceEnd, $oldGraceEnd, $oldStatus, $validated, $actor) {
             $subscription->grace_period_ends_at = $newGraceEnd;
             if ($oldStatus === 'expired') {
@@ -202,7 +210,7 @@ class PlatformSubscriptionRadarController extends Controller
     {
         $query = DB::table('tenant_subscriptions as ts')
             ->join('tenants as t', 't.id', '=', 'ts.tenant_id')
-            ->whereIn('ts.status', ['active', 'trial', 'past_due'])
+            ->whereIn('ts.status', $cutoff === null ? ['active', 'trial', 'past_due', 'expired', 'suspended'] : ['active', 'trial', 'past_due'])
             ->whereNotNull('ts.expires_at');
 
         if ($cutoff !== null) {

@@ -14,7 +14,7 @@ Route::post('/billing/webhooks/{providerUuid}', [PlatformBillingController::clas
     ->middleware('throttle:60,1');
 
 // Authenticated Tenant Billing Routes
-Route::middleware(['auth:sanctum', 'pos_scope', 'workspace'])->prefix('billing')->group(function () {
+Route::middleware(['auth:sanctum', 'pos_scope', 'workspace', 'api_rate_limit:standard'])->prefix('billing')->group(function () {
     Route::get('/subscription', [PlatformBillingController::class, 'showSubscription'])
         ->middleware('role:super_admin,organization,admin,accountant,outlet_manager');
     Route::post('/checkout', [PlatformBillingController::class, 'initiateCheckout'])
@@ -24,8 +24,9 @@ Route::middleware(['auth:sanctum', 'pos_scope', 'workspace'])->prefix('billing')
 });
 
 // Platform Super-Admin Provider Management & Manual Overrides
-Route::middleware(['auth:sanctum', 'pos_scope', 'role:super_admin'])->prefix('super-admin/billing')->group(function () {
+Route::middleware(['auth:sanctum', 'pos_scope', 'role:super_admin', 'api_rate_limit:standard'])->prefix('super-admin/billing')->group(function () {
     Route::get('/providers', [PlatformBillingController::class, 'listProviders']);
     Route::post('/providers', [PlatformBillingController::class, 'storeProvider']);
+    Route::patch('/providers/{uuid}', [PlatformBillingController::class, 'updateProvider']);
     Route::post('/payments/{uuid}/override', [PlatformBillingController::class, 'overridePayment']);
 });

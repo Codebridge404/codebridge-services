@@ -55,14 +55,26 @@ class ModuleEntitlementService
         $authContext = is_array($authContext) ? $authContext : [];
 
         $globalModules = $this->getGlobalModules();
+        $tenantId = $authContext['tenant_id'] ?? $user?->tenant_id ?? $request->attributes->get('auth_tenant_id');
+        $tenantId = is_numeric($tenantId) ? (int) $tenantId : null;
+        $enabledModules = $this->moduleIds($authContext['enabled_modules'] ?? null)
+            ?? ($tenantId ? $this->getCachedTenantModules($tenantId) : null);
+        $disabledModules = $this->moduleIds($authContext['disabled_modules'] ?? null);
+        $platformAdmin = ($authContext['is_platform_super_admin'] ?? $user?->isPlatformSuperAdmin) === true;
+
+        $isolatedTest = app()->environment('testing') && config('services.auth.allow_unconfigured_entitlements', false)
+            && ! $this->usesSharedStore() && ! config('services.auth.verify_via_http', false);
+
+        if (! $isolatedTest && (($globalModules === null && $disabledModules === null) || ($tenantId && $enabledModules === null))) {
+            $remote = $this->fetchAuthorizationContext($request, $user, $tenantId);
+            $enabledModules = $this->moduleIds($remote['enabled_modules'] ?? null) ?? $enabledModules;
+            $disabledModules = $this->moduleIds($remote['disabled_modules'] ?? null) ?? $disabledModules;
+            $platformAdmin = ($remote['is_platform_super_admin'] ?? $platformAdmin) === true;
+        }
 
         // 1. Global kill-switch via Auth authorize-context or shared Redis cache -> 503 MODULE_DISABLED
-        $disabledModules = is_array($authContext['disabled_modules'] ?? null)
-            ? array_map(fn ($id) => strtolower((string) $id), $authContext['disabled_modules'])
-            : [];
-
         foreach ($candidates as $candidate) {
-            if (in_array($candidate, $disabledModules, true)) {
+            if (in_array($candidate, $disabledModules ?? [], true)) {
                 return [
                     'allowed' => false,
                     'status' => 503,
@@ -81,8 +93,16 @@ class ModuleEntitlementService
             }
         }
 
+        if ($isolatedTest && $globalModules === null && $enabledModules === null && $disabledModules === null) {
+            return ['allowed' => true];
+        }
+
+        if ($globalModules === null && $disabledModules === null) {
+            return $this->unavailable();
+        }
+
         // 2. Verified platform super_admin bypasses per-tenant subscription requirement
-        if ($user && (! empty($user->isPlatformSuperAdmin) || in_array('super_admin', $user->scopedRoles ?? [], true) || $user->role === 'super_admin')) {
+        if ($platformAdmin) {
             return ['allowed' => true];
         }
 
@@ -96,21 +116,6 @@ class ModuleEntitlementService
         }
 
         // 4. Tenant-scoped subscription check via authorize-context or shared Redis cache
-        $tenantId = $authContext['tenant_id'] ?? $user?->tenant_id ?? $request->attributes->get('auth_tenant_id');
-        $tenantId = is_numeric($tenantId) ? (int) $tenantId : null;
-
-        $enabledModules = null;
-        if (array_key_exists('enabled_modules', $authContext) && is_array($authContext['enabled_modules'])) {
-            $enabledModules = array_map(fn ($id) => strtolower((string) $id), $authContext['enabled_modules']);
-        } elseif ($tenantId !== null) {
-            $enabledModules = $this->getCachedTenantModules($tenantId);
-        }
-
-        // If neither authorize-context nor Redis has entitlement metadata, allow (isolated/unconfigured fallback)
-        if ($enabledModules === null && $globalModules === null) {
-            return ['allowed' => true];
-        }
-
         if (! $tenantId) {
             return [
                 'allowed' => false,
@@ -121,8 +126,7 @@ class ModuleEntitlementService
         }
 
         if ($enabledModules === null) {
-            // Global modules are cached but tenant cache hasn't been warmed yet: fail closed only if tenant cache key exists as empty
-            return ['allowed' => true];
+            return $this->unavailable();
         }
 
         foreach ($candidates as $candidate) {
@@ -139,6 +143,53 @@ class ModuleEntitlementService
         ];
     }
 
+    private function moduleIds(mixed $value): ?array
+    {
+        if (! is_array($value) || ! array_is_list($value)) {
+            return null;
+        }
+
+        foreach ($value as $moduleId) {
+            if (! is_string($moduleId) || trim($moduleId) === '') {
+                return null;
+            }
+        }
+
+        return array_map('strtolower', $value);
+    }
+
+    private function fetchAuthorizationContext(Request $request, ?User $user, ?int $tenantId): array
+    {
+        if (! $user || ! $request->bearerToken()) {
+            return [];
+        }
+
+        try {
+            $contract = app(AuthServiceClient::class)->authorizeContext(
+                $request->bearerToken(),
+                $tenantId ? (string) $tenantId : null,
+                $request->header('X-App-Key'),
+            );
+        } catch (\Throwable) {
+            return [];
+        }
+
+        $data = $contract['data'] ?? [];
+
+        return ! empty($contract['authorized']) && (int) ($data['user_id'] ?? 0) === (int) $user->id
+            && ($tenantId === null || (int) ($data['tenant_id'] ?? 0) === $tenantId) ? $data : [];
+    }
+
+    private function unavailable(): array
+    {
+        return [
+            'allowed' => false,
+            'status' => 503,
+            'code' => 'ENTITLEMENTS_UNAVAILABLE',
+            'message' => 'Module access could not be verified. Please try again later.',
+        ];
+    }
+
     /**
      * @return array<string, array{is_active: bool, is_core: bool}>|null
      */
@@ -152,43 +203,27 @@ class ModuleEntitlementService
      */
     protected function getCachedTenantModules(int $tenantId): ?array
     {
-        return $this->readFromCaches(self::TENANT_CACHE_PREFIX.$tenantId);
+        return $this->moduleIds($this->readFromCaches(self::TENANT_CACHE_PREFIX.$tenantId));
     }
 
     protected function readFromCaches(string $key): ?array
     {
         try {
-            $local = Cache::get($key);
-            if (is_array($local)) {
-                return $local;
-            }
+            $value = $this->usesSharedStore() ? $this->sharedStore()?->get($key) : Cache::get($key);
+
+            return is_array($value) ? $value : null;
         } catch (\Throwable) {
+            return null;
         }
+    }
 
-        $shared = $this->sharedStore();
-        if ($shared) {
-            try {
-                $val = $shared->get($key);
-                if (is_array($val)) {
-                    return $val;
-                }
-            } catch (\Throwable) {
-            }
-        }
-
-        return null;
+    private function usesSharedStore(): bool
+    {
+        return (bool) config('cache.stores.revocation.enabled', false) || config('cache.default') === 'redis';
     }
 
     protected function sharedStore(): ?Repository
     {
-        if (! config('cache.stores.revocation.enabled', false) && config('cache.default') !== 'redis') {
-            return null;
-        }
-
-        try {
-            return Cache::store('revocation');
-        } catch (\Throwable) {
-            return null;
-        }
+        return SharedSecurityStateReader::sharedStore();
     }
 }

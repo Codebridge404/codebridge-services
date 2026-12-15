@@ -8,8 +8,8 @@ use Illuminate\Support\Facades\Route;
 | Cash Drawer Shifts & Till Floats (Protected)
 |--------------------------------------------------------------------------
 */
-Route::middleware('auth:sanctum')->group(function () {
-    Route::middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,accountant,cashier,inventory_clerk,employee')->group(function () {
+Route::middleware(['auth:sanctum', 'module:pos'])->group(function () {
+    Route::middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,cashier')->group(function () {
         Route::get('/shifts/active', [ShiftController::class, 'active']);
         Route::post('/shifts/open', [ShiftController::class, 'open']);
         Route::get('/shifts/history', [ShiftController::class, 'history']);

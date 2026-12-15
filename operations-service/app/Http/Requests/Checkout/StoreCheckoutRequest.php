@@ -5,7 +5,6 @@ namespace App\Http\Requests\Checkout;
 use App\Traits\ResolvesTenantContext;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 
 class StoreCheckoutRequest extends FormRequest
 {
@@ -58,8 +57,8 @@ class StoreCheckoutRequest extends FormRequest
 
         // 3. Auto-resolve idempotency_key
         $idempotencyKey = $this->input('idempotency_key')
-            ?? $this->header('X-Idempotency-Key')
-            ?? ('sale-' . time() . '-' . Str::random(8));
+            ?? $this->header('Idempotency-Key')
+            ?? $this->header('X-Idempotency-Key');
 
         // 4. Normalize tax and discount
         $taxTotal = $this->input('tax_total') ?? $this->input('tax_amount') ?? 0;
@@ -115,6 +114,7 @@ class StoreCheckoutRequest extends FormRequest
             'currency' => ['nullable', 'string', 'in:USD,KHR'],
             'tax_total' => ['nullable', 'numeric', 'min:0'],
             'discount_total' => ['nullable', 'numeric', 'min:0'],
+            'coupon_code' => ['nullable', 'string', 'max:255'],
         ];
     }
 }

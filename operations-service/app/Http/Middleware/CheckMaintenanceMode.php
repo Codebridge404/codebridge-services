@@ -2,10 +2,10 @@
 
 namespace App\Http\Middleware;
 
+use App\Services\SharedSecurityStateReader;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Cache;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -36,7 +36,16 @@ class CheckMaintenanceMode
             return $next($request);
         }
 
-        $config = $this->readMaintenanceConfig();
+        $state = SharedSecurityStateReader::readState('maintenance', 'global', self::CACHE_KEY);
+        if ($state['unavailable']) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'SECURITY_STATE_UNAVAILABLE',
+                'message' => 'Security state verification is temporarily unavailable.',
+            ], 503);
+        }
+
+        $config = $state['data'];
         if (! is_array($config) || empty($config['enabled']) || empty($config['block_mutations'])) {
             return $next($request);
         }
@@ -66,19 +75,6 @@ class CheckMaintenanceMode
                 'ends_at' => $config['ends_at'] ?? null,
             ],
         ], 503, $headers);
-    }
-
-    /**
-     * @return array<string, mixed>|null
-     */
-    protected function readMaintenanceConfig(): ?array
-    {
-        $namespaced = \App\Services\SharedSecurityStateReader::readState('maintenance', 'global', self::CACHE_KEY);
-        if ($namespaced['found'] && is_array($namespaced['data'])) {
-            return $namespaced['data'];
-        }
-
-        return null;
     }
 
     /**

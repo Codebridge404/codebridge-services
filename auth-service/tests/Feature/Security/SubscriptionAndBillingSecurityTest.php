@@ -5,6 +5,7 @@ namespace Tests\Feature\Security;
 use App\Models\Auth\User;
 use App\Models\Billing\PaymentProviderAccount;
 use App\Models\Billing\SubscriptionBillingEvent;
+use App\Models\Billing\SubscriptionPayment;
 use App\Models\Organization\Outlet;
 use App\Models\Organization\Tenant;
 use App\Models\Subscription\SaasSubscription;
@@ -305,6 +306,8 @@ class SubscriptionAndBillingSecurityTest extends TestCase
 
     public function test_platform_billing_http_checkout_signed_webhook_entitlements_and_provider_secret_hiding(): void
     {
+        config(['billing.allow_simulated_provider' => true]);
+        $secret = 'codebridge-test-only-secret';
         $tenant = $this->createTenant('http-billing', 'free_personal');
         $owner = $this->createUser($tenant, 'organization');
         $tenantScopedSuperAdmin = $this->createUser($tenant, 'super_admin');
@@ -369,12 +372,12 @@ class SubscriptionAndBillingSecurityTest extends TestCase
             ->createReauthGrant($superAdmin, 'sess_billing_1', 'billing_admin', 600);
         $providerRes = $this->withHeader('X-Session-Id', 'sess_billing_1')
             ->postJson('/api/v1/super-admin/billing/providers', [
-                'name' => 'Stripe Prod',
-                'provider' => 'stripe',
+                'name' => 'CodeBridge Simulator',
+                'provider' => 'simulated',
                 'merchant_id' => 'acct_123',
-                'environment' => 'production',
-                'api_base_url' => 'https://api.stripe.com',
-                'api_key' => 'whsec_super_secret_key_123',
+                'environment' => 'sandbox',
+                'api_base_url' => 'https://payments.example.test',
+                'api_key' => $secret,
                 'grant_token' => $grantToken,
             ])->assertCreated();
 
@@ -384,6 +387,9 @@ class SubscriptionAndBillingSecurityTest extends TestCase
 
         // Tenant initiates checkout; pending payment does not allow enabling paid modules
         Sanctum::actingAs($owner);
+        config(['billing.allow_simulated_provider' => false]);
+        $this->postJson('/api/v1/billing/checkout', ['plan_id' => $planId, 'provider_account_id' => $providerId])->assertUnprocessable();
+        config(['billing.allow_simulated_provider' => true]);
         $checkoutRes = $this->postJson('/api/v1/billing/checkout', [
             'plan_id' => $planId,
             'provider_account_id' => $providerId,
@@ -391,6 +397,9 @@ class SubscriptionAndBillingSecurityTest extends TestCase
 
         $merchantRef = $checkoutRes->json('data.payment.merchant_reference');
         $this->putJson('/api/v1/tenants/modules', ['modules' => ['inventory-suite']])->assertStatus(403);
+        Sanctum::actingAs($this->createUser($this->createTenant('different-workspace', 'free_personal'), 'organization'));
+        $this->getJson('/api/v1/billing/payments')->assertOk()->assertJsonCount(0, 'data');
+        Sanctum::actingAs($owner);
 
         // Unsigned / forged webhook rejected with 401
         $webhookPayload = [
@@ -407,13 +416,25 @@ class SubscriptionAndBillingSecurityTest extends TestCase
             ->assertStatus(401)
             ->assertJsonPath('code', 'INVALID_WEBHOOK_SIGNATURE');
 
-        // Valid HMAC-SHA256 signed webhook activates subscription and entitlements (ignoring unsigned query params)
+        $mismatched = array_replace($webhookPayload, ['paid_amount' => '30USD']);
+        $this->withHeader('X-Signature', 'sha256='.hash_hmac('sha256', json_encode($mismatched), $secret))
+            ->postJson("/api/v1/billing/webhooks/{$providerUuid}", $mismatched)
+            ->assertOk()->assertJsonPath('data.status', 'rejected')->assertJsonPath('data.applied', false);
+
+        // Signed redelivery is checked again. Payment cannot remove an administrative suspension.
+        $tenant->update(['status' => 'suspended']);
+        $webhookPayload['metadata'] = ['access_token' => 'must-not-be-stored'];
         $rawBody = json_encode($webhookPayload);
-        $sig = 'sha256='.hash_hmac('sha256', (string) $rawBody, 'whsec_super_secret_key_123');
+        $sig = 'sha256='.hash_hmac('sha256', (string) $rawBody, $secret);
         $this->withHeaders(['X-Signature' => $sig])
             ->postJson("/api/v1/billing/webhooks/{$providerUuid}?paid_amount=999.00", $webhookPayload)
             ->assertOk()
             ->assertJsonPath('data.applied', true);
+
+        $this->withHeader('X-Signature', $sig)->postJson("/api/v1/billing/webhooks/{$providerUuid}", $webhookPayload)
+            ->assertOk()->assertJsonPath('data.status', 'duplicate')->assertJsonPath('data.applied', false);
+        $this->assertSame('suspended', $tenant->fresh()->status);
+        $this->assertStringNotContainsString('must-not-be-stored', DB::table('platform_delivery_logs')->first()->sanitized_payload);
 
         $this->assertTrue(
             DB::table('tenant_modules')
@@ -434,7 +455,7 @@ class SubscriptionAndBillingSecurityTest extends TestCase
             'status' => 'refunded',
         ];
         $refundRaw = json_encode($refundPayload);
-        $refundSig = 'sha256='.hash_hmac('sha256', (string) $refundRaw, 'whsec_super_secret_key_123');
+        $refundSig = 'sha256='.hash_hmac('sha256', (string) $refundRaw, $secret);
         $this->withHeaders(['X-Signature' => $refundSig])
             ->postJson("/api/v1/billing/webhooks/{$providerUuid}", $refundPayload)
             ->assertOk()
@@ -447,6 +468,16 @@ class SubscriptionAndBillingSecurityTest extends TestCase
                 ->where('is_active', true)
                 ->exists()
         );
+
+        Sanctum::actingAs($superAdmin);
+        $grantToken = app(PasskeyService::class)->createReauthGrant($superAdmin, 'sess_billing_1', 'billing_admin', 600);
+        $this->withHeader('X-Session-Id', 'sess_billing_1')
+            ->patchJson("/api/v1/super-admin/billing/providers/{$providerUuid}", [
+                'is_active' => false,
+                'api_key' => 'rotated-test-only-secret',
+                'grant_token' => $grantToken,
+            ])->assertOk()->assertJsonPath('data.is_active', false)->assertJsonMissingPath('data.api_key_encrypted');
+        $this->assertSame('rotated-test-only-secret', Crypt::decryptString(PaymentProviderAccount::findOrFail($providerId)->api_key_encrypted));
     }
 
     public function test_billing_reconciliation_expires_pending_and_applies_grace_period_without_deleting_data(): void
@@ -750,5 +781,18 @@ class SubscriptionAndBillingSecurityTest extends TestCase
         $this->assertSame(5, (int) $tenant->fresh()->max_outlets);
         $this->assertSame('cancelled', DB::table('tenant_subscriptions')->where('id', $oldSubId)->value('status'));
         $this->assertSame(1, DB::table('tenant_subscriptions')->where('tenant_id', $tenant->id)->where('status', 'active')->count());
+
+        $payment = SubscriptionPayment::where('merchant_reference', $merchantRef)->firstOrFail();
+        $originalExpiry = DB::table('tenant_subscriptions')->where('id', $payment->tenant_subscription_id)->value('expires_at');
+        $actor = User::factory()->create(['role' => 'super_admin']);
+        $billing = app(PlatformSubscriptionPaymentService::class);
+
+        $this->travel(1)->day();
+        $billing->manualOverridePayment($payment, 'paid', 'Confirm prior settlement', $actor);
+        $this->assertSame($originalExpiry, DB::table('tenant_subscriptions')->where('id', $payment->tenant_subscription_id)->value('expires_at'));
+
+        $billing->manualOverridePayment($payment, 'refunded', 'Refund approved by finance', $actor);
+        $this->assertSame('refunded', $payment->fresh()->status);
+        $this->assertDatabaseHas('tenant_subscriptions', ['id' => $payment->tenant_subscription_id, 'status' => 'cancelled']);
     }
 }

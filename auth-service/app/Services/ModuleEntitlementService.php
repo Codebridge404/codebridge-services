@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Auth\User;
 use App\Support\SchemaGuard;
 use Illuminate\Contracts\Cache\Repository;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
@@ -99,11 +100,23 @@ class ModuleEntitlementService
             // Fall through to DB
         }
 
+        $ttl = self::CACHE_TTL_SECONDS;
+        if (SchemaGuard::hasTable('tenants') && SchemaGuard::hasColumn('tenants', 'trial_ends_at')) {
+            $trialEnd = DB::table('tenants')->where('id', $tenantId)->where('status', 'trial')->value('trial_ends_at');
+            if ($trialEnd !== null) {
+                $secondsLeft = Carbon::parse($trialEnd)->getTimestamp() - now()->getTimestamp();
+                if ($secondsLeft <= 0) {
+                    return [];
+                }
+                $ttl = min($ttl, $secondsLeft);
+            }
+        }
+
         $modules = $this->loadTenantModulesFromDb($tenantId);
 
         try {
-            Cache::put($cacheKey, $modules, self::CACHE_TTL_SECONDS);
-            $this->sharedStore()?->put($cacheKey, $modules, self::CACHE_TTL_SECONDS);
+            Cache::put($cacheKey, $modules, $ttl);
+            $this->sharedStore()?->put($cacheKey, $modules, $ttl);
         } catch (\Throwable) {
             // Safe fall-through
         }
@@ -128,10 +141,20 @@ class ModuleEntitlementService
         return $disabled;
     }
 
+    public function getAuthorizedModules(?int $tenantId): array
+    {
+        $coreModules = array_keys(array_filter($this->getGlobalModules(), fn ($module) => $module['is_active'] && $module['is_core']));
+
+        return array_values(array_unique(array_merge($coreModules, $this->getEnabledModulesForTenant($tenantId))));
+    }
+
     public function invalidateGlobalCache(): void
     {
         try {
             Cache::forget(self::GLOBAL_CACHE_KEY);
+        } catch (\Throwable) {
+        }
+        try {
             $this->sharedStore()?->forget(self::GLOBAL_CACHE_KEY);
         } catch (\Throwable) {
         }
@@ -143,6 +166,9 @@ class ModuleEntitlementService
 
         try {
             Cache::forget($cacheKey);
+        } catch (\Throwable) {
+        }
+        try {
             $this->sharedStore()?->forget($cacheKey);
         } catch (\Throwable) {
         }

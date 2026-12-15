@@ -14,9 +14,9 @@ class GenerateKhqrRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'amount' => ['required', 'numeric', 'min:0.01'],
+            'amount' => ['nullable', 'numeric', 'min:0.01'],
             'currency' => ['nullable', 'string', 'in:USD,KHR'],
-            'sale_id' => ['nullable', 'integer'],
+            'sale_id' => ['required', 'integer', 'min:1'],
             'bill_number' => ['nullable', 'string', 'max:64'],
             'merchant_id' => ['nullable', 'string', 'max:128'],
             'merchant_name' => ['nullable', 'string', 'max:100'],

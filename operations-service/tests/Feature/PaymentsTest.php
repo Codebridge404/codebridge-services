@@ -16,15 +16,14 @@ class PaymentsTest extends TestCase
      */
     public function test_payment_webhook_callback(): void
     {
-        $response = $this->postJson('/api/v1/payment-callbacks/aba', [
-            'tran_id' => 'TXN-998877',
-            'status' => 'APPROVED',
-        ]);
-
-        $response->assertStatus(200)
-            ->assertJson([
-                'status' => 'success',
-            ]);
+        config(['services.payments.aba_webhook_secret' => '']);
+        $payload = ['tran_id' => 'TXN-998877', 'status' => 'APPROVED'];
+        $this->postJson('/api/v1/payment-callbacks/aba', $payload)->assertServiceUnavailable();
+        config(['services.payments.aba_webhook_secret' => 'aba-test-signature-key']);
+        $this->postJson('/api/v1/payment-callbacks/aba', $payload)->assertUnauthorized();
+        $signature = hash_hmac('sha256', json_encode($payload), 'aba-test-signature-key');
+        $this->withHeader('X-ABA-Signature', $signature)->postJson('/api/v1/payment-callbacks/aba', $payload)
+            ->assertServiceUnavailable()->assertJsonPath('code', 'ABA_SETTLEMENT_UNAVAILABLE');
     }
 
     /**

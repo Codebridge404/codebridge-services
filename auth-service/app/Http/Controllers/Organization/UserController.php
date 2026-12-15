@@ -20,6 +20,7 @@ use App\Http\Resources\User\UserResource;
 use App\Models\Auth\User;
 use App\Models\Auth\UserPosPin;
 use App\Models\Organization\Outlet;
+use App\Models\Security\SecurityEvent;
 use App\Services\JwtService;
 use App\Services\PinService;
 use App\Services\TenantAccess;
@@ -228,26 +229,52 @@ class UserController extends Controller
 
     public function lookup(Request $request)
     {
-        $q = trim($request->query('q', ''));
+        $this->authorize('viewAny', User::class);
+
+        $q = trim((string) $request->query('q', ''));
         if (strlen($q) < 2) {
             return response()->json(['status' => 'success', 'data' => []]);
         }
 
         $currentUser = $request->user();
-        $currentTenantId = $currentUser?->tenant_id;
+        $isCallerPlatformSuper = UserAuthorizationService::hasPlatformSuperAdminRole($currentUser);
+        $currentTenantId = $this->getTenantId($request);
+        $currentTenantId = $currentTenantId !== null ? (int) $currentTenantId : null;
+
+        if (! $isCallerPlatformSuper && ! $currentTenantId) {
+            return response()->json(['status' => 'error', 'message' => 'Tenant context is required.'], 403);
+        }
 
         $escapedQ = SchemaGuard::escapeLike($q);
 
-        $users = DB::table('users as u')
-            ->leftJoin('tenant_users as tu', function ($j) {
+        $query = DB::table('users as u')
+            ->leftJoin('tenant_users as tu', function ($j) use ($currentTenantId, $isCallerPlatformSuper) {
                 $j->on('u.id', '=', 'tu.user_id');
+                if (! $isCallerPlatformSuper && $currentTenantId) {
+                    $j->where('tu.tenant_id', '=', $currentTenantId);
+                }
             })
             ->leftJoin('tenants as t', 'tu.tenant_id', '=', 't.id')
             ->where(function ($w) use ($escapedQ) {
                 $w->where('u.email', 'like', "%{$escapedQ}%")->orWhere('u.name', 'like', "%{$escapedQ}%");
-            })
-            ->select('u.id', 'u.name', 'u.email', 'u.avatar_url', DB::raw('COALESCE(tu.tenant_id, NULL) as tenant_id'), 't.name as tenant_name')
-            ->limit(10)->get()
+            });
+
+        // Strictly scope non-platform-super-admin lookups to the active tenant's own members
+        if (! $isCallerPlatformSuper) {
+            $query->where('tu.tenant_id', $currentTenantId);
+        }
+
+        $users = $query
+            ->select(
+                'u.id',
+                'u.name',
+                'u.email',
+                'u.avatar_url',
+                DB::raw('COALESCE(tu.tenant_id, NULL) as tenant_id'),
+                't.name as tenant_name'
+            )
+            ->limit(10)
+            ->get()
             ->map(function ($u) use ($currentTenantId) {
                 return [
                     'id' => $u->id,
@@ -306,7 +333,47 @@ class UserController extends Controller
 
         $tenantId = ($isCallerPlatformSuper && ! empty($validated['tenant_id']))
             ? (int) $validated['tenant_id']
-            : $currentUser?->tenant_id;
+            : ($this->getTenantId($request) !== null ? (int) $this->getTenantId($request) : null);
+
+        if (! $tenantId) {
+            return response()->json(['status' => 'error', 'message' => 'Tenant context is required.'], 403);
+        }
+
+        // Require explicit user consent (accepted invitation) before a tenant admin can attach an external user
+        if (! $isCallerPlatformSuper) {
+            $hasAcceptedInvite = ! empty($targetUser->email)
+                && SchemaGuard::hasTable('user_invitations')
+                && DB::table('user_invitations')
+                    ->where('tenant_id', $tenantId)
+                    ->where('email', $targetUser->email)
+                    ->whereNotNull('accepted_at')
+                    ->exists();
+
+            if (! $hasAcceptedInvite) {
+                try {
+                    if (SchemaGuard::hasTable('security_events')) {
+                        SecurityEvent::record(
+                            eventType: 'cross_tenant_attach_blocked',
+                            ruleCode: 'SEC_UNCONSENTED_USER_ATTACH',
+                            summary: 'Blocked unconsented cross-tenant user attachment attempt',
+                            severity: 'high',
+                            outcome: 'blocked',
+                            confidence: 'confirmed',
+                            request: $request,
+                            statusCode: 403,
+                            metadata: ['target_user_id' => $targetUser->id, 'tenant_id' => $tenantId]
+                        );
+                    }
+                } catch (\Throwable) {
+                }
+
+                return response()->json([
+                    'status' => 'error',
+                    'code' => 'INVITATION_CONSENT_REQUIRED',
+                    'message' => 'Users outside your workspace must accept an invitation before being attached. Send an invitation via /users/invite instead.',
+                ], 403);
+            }
+        }
 
         $isMember = DB::table('tenant_users')
             ->where('tenant_id', $tenantId)

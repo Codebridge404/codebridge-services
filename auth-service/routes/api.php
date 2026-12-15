@@ -24,7 +24,8 @@ Route::prefix('v1')->group(function () {
     */
     Route::get('/platform-modules', [PlatformModuleController::class, 'index']);
     Route::get('/platform-modules/{id}', [PlatformModuleController::class, 'show']);
-    Route::post('/meeting-rooms/{roomId}/issues/public', [MeetingIssueController::class, 'report']);
+    Route::post('/meeting-rooms/{roomId}/issues/public', [MeetingIssueController::class, 'report'])
+        ->middleware('throttle:10,1')->name('meetings.public-issue');
     Route::get('/meetings/room-display/{roomId}', [MeetingController::class, 'roomDisplay']);
     Route::post('/meetings/{id}/check-in/public', [MeetingController::class, 'checkIn'])
         ->middleware(['signed', 'throttle:30,1'])->name('meetings.public-check-in');

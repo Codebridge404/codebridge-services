@@ -175,4 +175,91 @@ class UsersTest extends TestCase
             'event_type' => 'login_failed',
         ]);
     }
+
+    public function test_lookup_and_attach_enforce_tenant_isolation_and_invitation_consent(): void
+    {
+        $tenantAId = DB::table('tenants')->insertGetId([
+            'name' => 'Tenant Alpha',
+            'slug' => 'tenant-alpha-'.uniqid(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $tenantBId = DB::table('tenants')->insertGetId([
+            'name' => 'Tenant Beta',
+            'slug' => 'tenant-beta-'.uniqid(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $adminA = User::factory()->create([
+            'tenant_id' => $tenantAId,
+            'role' => 'organization',
+            'name' => 'Alpha Admin',
+            'email' => 'alpha.admin@example.com',
+        ]);
+        $userB = User::factory()->create([
+            'tenant_id' => $tenantBId,
+            'role' => 'cashier',
+            'name' => 'Beta Target',
+            'email' => 'beta.target@example.com',
+        ]);
+        $superAdmin = User::factory()->create([
+            'tenant_id' => null,
+            'role' => 'super_admin',
+            'name' => 'Platform SA',
+            'email' => 'platform.sa.lookup@example.com',
+        ]);
+
+        // 1. Tenant A admin lookup must NOT enumerate Tenant B user PII or tenant_name
+        Sanctum::actingAs($adminA, ['*']);
+        $lookupA = $this->getJson('/api/v1/users/lookup?q=beta.target')->assertOk();
+        $this->assertCount(0, $lookupA->json('data'));
+
+        // Platform super_admin CAN still look up across tenants
+        Sanctum::actingAs($superAdmin, ['*']);
+        $lookupSa = $this->getJson('/api/v1/users/lookup?q=beta.target')->assertOk();
+        $this->assertCount(1, $lookupSa->json('data'));
+
+        // 2. Tenant A admin cannot silently attach Tenant B user without accepted invitation
+        Sanctum::actingAs($adminA, ['*']);
+        $this->postJson('/api/v1/users/attach', [
+            'user_id' => $userB->id,
+            'role' => 'cashier',
+        ])->assertStatus(403)
+            ->assertJsonPath('code', 'INVITATION_CONSENT_REQUIRED');
+
+        $this->assertDatabaseMissing('tenant_users', [
+            'tenant_id' => $tenantAId,
+            'user_id' => $userB->id,
+        ]);
+
+        // 3. Once user accepts an invitation for Tenant A, attach succeeds
+        DB::table('user_invitations')->insert([
+            'tenant_id' => $tenantAId,
+            'email' => $userB->email,
+            'invited_by' => $adminA->id,
+            'role_id' => DB::table('roles')->insertGetId([
+                'tenant_id' => $tenantAId,
+                'name' => 'Cashier',
+                'slug' => 'cashier',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]),
+            'token_hash' => hash('sha256', 'accepted-token-'.uniqid()),
+            'accepted_at' => now(),
+            'expires_at' => now()->addDay(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $this->postJson('/api/v1/users/attach', [
+            'user_id' => $userB->id,
+            'role' => 'cashier',
+        ])->assertOk();
+
+        $this->assertDatabaseHas('tenant_users', [
+            'tenant_id' => $tenantAId,
+            'user_id' => $userB->id,
+        ]);
+    }
 }

@@ -10,6 +10,7 @@ use App\Support\SchemaGuard;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 /**
  * [BD-0065] Human Resource Management & Staff Records Controller
@@ -112,6 +113,8 @@ class EmployeeController extends Controller
     {
         $tenantId = $this->getTenantId($request);
         $validated = $request->validated();
+        abort_unless($tenantId && $tenantId !== 'all', 422, 'Select a workspace for the employee.');
+        $this->validateWorkspaceReferences($validated, $tenantId);
 
         $code = 'EMP-'.strtoupper(substr(uniqid(), -4));
 
@@ -161,6 +164,8 @@ class EmployeeController extends Controller
             return response()->json(['status' => 'error', 'message' => 'Employee record not found or unauthorized.'], 404);
         }
 
+        $this->validateWorkspaceReferences($validated, (string) $employee->tenant_id);
+
         $query->update([
             'first_name' => $validated['first_name'],
             'last_name' => $validated['last_name'],
@@ -207,5 +212,14 @@ class EmployeeController extends Controller
             'status' => 'success',
             'message' => 'Employee record deactivated.',
         ]);
+    }
+
+    private function validateWorkspaceReferences(array $employee, string $tenantId): void
+    {
+        foreach (['department_id' => 'departments', 'outlet_id' => 'outlets'] as $field => $table) {
+            if (! empty($employee[$field]) && ! DB::table($table)->where('id', $employee[$field])->where('tenant_id', $tenantId)->exists()) {
+                throw ValidationException::withMessages([$field => 'Select a record from the employee workspace.']);
+            }
+        }
     }
 }

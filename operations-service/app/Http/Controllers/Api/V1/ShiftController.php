@@ -200,6 +200,22 @@ class ShiftController extends Controller
         return response()->json(['status' => 'success', 'message' => 'Shift opened successfully.', 'data' => $shift], 201);
     }
 
+    private function authorizeShiftMutation(Request $request, object $shift): void
+    {
+        if ((int) $shift->user_id === (int) $request->user()->id) {
+            return;
+        }
+
+        $claims = $request->attributes->get('jwt_claims');
+        $context = TenantAuthorizationService::resolveAuthorizationContext($request, $request->user(), is_array($claims) ? $claims : null, false);
+        $allowed = ! empty($context['authorized']) && (
+            TenantAuthorizationService::roleGrantsAccess($context['roles'] ?? [], ['organization', 'organization_owner', 'owner', 'admin'], (bool) ($context['is_super_admin'] ?? false))
+            || ((int) ($context['outlet_id'] ?? 0) === (int) $shift->outlet_id
+                && TenantAuthorizationService::roleGrantsAccess($context['roles'] ?? [], ['outlet_manager', 'supervisor'], false))
+        );
+        abort_unless($allowed, 403, 'You are not authorized to change this shift.');
+    }
+
     public function cashMovement(Request $request, $id = null)
     {
         $tenantId = $this->getTenantId($request, true);
@@ -218,6 +234,7 @@ class ShiftController extends Controller
                 return response()->json(['status' => 'error', 'message' => 'Active open shift not found.'], 404);
             }
             $this->authorizeTenantResource($shift->tenant_id, $request, 'Shift');
+            $this->authorizeShiftMutation($request, $shift);
         } else {
             $query->where('user_id', $request->user()->id);
             if ($tenantId !== 'all' || !$isPlatformSuperAdmin) {
@@ -263,6 +280,7 @@ class ShiftController extends Controller
                 return response()->json(['status' => 'error', 'message' => 'Active open shift not found.'], 404);
             }
             $this->authorizeTenantResource($shift->tenant_id, $request, 'Shift');
+            $this->authorizeShiftMutation($request, $shift);
         } else {
             $query->where('user_id', $request->user()->id);
             if ($tenantId !== 'all' || !$isPlatformSuperAdmin) {
@@ -279,7 +297,8 @@ class ShiftController extends Controller
         $countedCash = (float) $validated['counted_cash'];
         $cashVariance = $countedCash - $m['expectedCash'];
 
-        if (abs($cashVariance) > 5.00) {
+        $tolerance = (float) config('services.cash_drawer.variance_tolerance', 5.00);
+        if (abs($cashVariance) > $tolerance) {
             $supervisorPin = $request->input('supervisor_pin');
             $jwtClaims = $request->attributes->get('jwt_claims');
             $authContext = TenantAuthorizationService::resolveAuthorizationContext(
@@ -299,7 +318,7 @@ class ShiftController extends Controller
                 if (empty($supervisorPin)) {
                     return response()->json([
                         'status' => 'error',
-                        'message' => 'Cash drawer variance exceeds threshold ($5.00). Supervisor PIN authorization required.',
+                        'message' => 'Cash drawer variance exceeds the configured threshold. Supervisor PIN authorization required.',
                         'cash_variance' => $cashVariance,
                     ], 403);
                 }
@@ -338,8 +357,7 @@ class ShiftController extends Controller
             expectedCash: $m['expectedCash'],
             countedCash: $countedCash,
             closingNote: $closingNote,
-            cashier: $request->user(),
-            customTolerance: $request->input('tolerance_threshold') ? (float) $request->input('tolerance_threshold') : null
+            cashier: $request->user()
         );
 
         return response()->json([
@@ -587,7 +605,6 @@ class ShiftController extends Controller
         $subtotal = (float) (clone $completedSalesQuery)->sum('subtotal');
         $taxTotal = (float) (clone $completedSalesQuery)->sum('tax_total');
         $discountTotal = (float) (clone $completedSalesQuery)->sum('discount_total');
-        $netSales = max(0.0, $grossSales - $discountTotal);
 
         // 2. Payment Tender Breakdown (Strictly tenant-scoped)
         $paymentsQuery = DB::table('payments as p')
@@ -608,13 +625,15 @@ class ShiftController extends Controller
         $otherSales = (float) (clone $paymentsQuery)->whereNotIn('p.tender_type', ['cash', 'khqr', 'card'])->sum('p.amount');
 
         // 3. Refunds Summary (Strictly tenant-scoped)
-        $refundsQuery = DB::table('refunds')
-            ->whereBetween('created_at', ["{$targetDate} 00:00:00", "{$targetDate} 23:59:59"]);
+        $refundsQuery = DB::table('refunds as r')->join('sales as s', 's.id', '=', 'r.sale_id')
+            ->when($outletId, fn ($q) => $q->where('s.outlet_id', $outletId))
+            ->whereBetween('r.created_at', ["{$targetDate} 00:00:00", "{$targetDate} 23:59:59"]);
         if ($scopedTenantId !== null) {
-            $refundsQuery->where('tenant_id', $scopedTenantId);
+            $refundsQuery->where('r.tenant_id', $scopedTenantId);
         }
         $refundCount = (clone $refundsQuery)->count();
-        $refundTotal = (float) (clone $refundsQuery)->sum('amount');
+        $refundTotal = (float) (clone $refundsQuery)->sum('r.amount');
+        $netSales = round($grossSales - $refundTotal, 2);
 
         // 4. Auto-Close Open Registers (Strictly tenant-scoped)
         $closedRegistersCount = 0;
@@ -712,7 +731,7 @@ class ShiftController extends Controller
         $tenantId = $this->getTenantId($request, true);
         $outletId = $request->input('outlet_id') ?? $request->query('outlet_id');
         $date = $request->input('date') ?? $request->query('date');
-        $closeOpenRegisters = (bool) ($request->input('close_open_registers') ?? $request->query('close_open_registers', false));
+        $closeOpenRegisters = $request->isMethod('POST') && $request->boolean('close_open_registers');
 
         $data = $this->generateZReportData($tenantId, $outletId ? (int) $outletId : null, $date, $closeOpenRegisters);
 

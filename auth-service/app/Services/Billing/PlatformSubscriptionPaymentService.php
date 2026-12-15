@@ -13,10 +13,13 @@ use App\Models\Billing\SubscriptionPaymentWebhookEvent;
 use App\Models\Organization\Tenant;
 use App\Services\ModuleEntitlementService;
 use App\Services\NotificationInboxService;
+use App\Services\SharedSecurityStateService;
 use Carbon\Carbon;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class PlatformSubscriptionPaymentService
 {
@@ -44,12 +47,31 @@ class PlatformSubscriptionPaymentService
         return in_array($to, self::ALLOWED_TRANSITIONS[$from] ?? [], true);
     }
 
+    public function allowsProvider(PaymentProviderAccount $account): bool
+    {
+        return $account->is_active && (strtolower((string) $account->provider) !== 'simulated'
+            || ($account->environment === 'sandbox' && $this->allowsSimulation()));
+    }
+
+    public function allowsSimulation(): bool
+    {
+        return app()->environment(['local', 'testing', 'staging', 'demo']) && config('billing.allow_simulated_provider');
+    }
+
+    public function paymentEventFields(array $payload): array
+    {
+        return array_filter(Arr::only($payload, [
+            'event_id', 'event_type', 'merchant_id', 'merchant_reference', 'tran_id',
+            'status', 'paid_amount', 'paid_currency', 'bank_ref',
+        ]), fn ($value) => is_scalar($value));
+    }
+
     /**
      * Verify HMAC-SHA256 webhook signature against the decrypted provider API key.
      */
     public function verifyWebhookSignature(PaymentProviderAccount $account, string $rawPayload, ?string $signature): bool
     {
-        if (! $signature || trim($signature) === '') {
+        if (! $this->allowsProvider($account) || ! $signature || trim($signature) === '') {
             return false;
         }
 
@@ -87,8 +109,8 @@ class PlatformSubscriptionPaymentService
             throw new \InvalidArgumentException('Selected subscription plan is not available.');
         }
 
-        if (! $providerAccount->is_active) {
-            throw new \InvalidArgumentException('Selected payment provider account is inactive.');
+        if (! $this->allowsProvider($providerAccount)) {
+            throw new \InvalidArgumentException('Selected payment provider account is unavailable.');
         }
 
         $planModules = DB::table('subscription_plan_modules')
@@ -136,8 +158,12 @@ class PlatformSubscriptionPaymentService
                 if (! $promo->applies_to_renewals) {
                     $hasPriorSub = DB::table('tenant_subscriptions')
                         ->where('tenant_id', $tenant->id)
-                        ->whereIn('status', ['active', 'past_due', 'expired', 'cancelled'])
-                        ->exists();
+                        ->where(function ($query) {
+                            $query->whereIn('status', ['active', 'past_due', 'suspended'])
+                                ->orWhereExists(SubscriptionPayment::query()->selectRaw('1')
+                                    ->whereColumn('subscription_payments.tenant_subscription_id', 'tenant_subscriptions.id')
+                                    ->whereNotNull('applied_at'));
+                        })->exists();
                     if ($hasPriorSub) {
                         throw new \InvalidArgumentException('Promo code applies only to first-time subscriptions.');
                     }
@@ -240,13 +266,25 @@ class PlatformSubscriptionPaymentService
         array $payload,
         ?string $signature = null
     ): array {
-        $result = DB::transaction(function () use ($providerAccount, $eventId, $eventType, $payload, $signature) {
-            $existingEvent = SubscriptionPaymentWebhookEvent::where('provider_account_id', $providerAccount->id)
-                ->where('event_id', $eventId)
-                ->lockForUpdate()
-                ->first();
+        if (! $this->allowsProvider($providerAccount)) {
+            return ['status' => 'rejected', 'applied' => false, 'reason' => 'Payment provider is unavailable.'];
+        }
 
-            if ($existingEvent && in_array($existingEvent->status, ['processed', 'ignored_duplicate'], true)) {
+        $payload = $this->paymentEventFields($payload);
+        $result = DB::transaction(function () use ($providerAccount, $eventId, $eventType, $payload, $signature) {
+            $receipt = SubscriptionPaymentWebhookEvent::query()->createOrFirst([
+                'provider_account_id' => $providerAccount->id,
+                'event_id' => $eventId,
+            ], [
+                'event_type' => $eventType,
+                'payload' => $payload,
+                'signature' => $signature ? hash('sha256', $signature) : null,
+                'status' => 'pending',
+                'attempts' => 0,
+            ]);
+            $webhookEvent = SubscriptionPaymentWebhookEvent::query()->lockForUpdate()->findOrFail($receipt->id);
+
+            if (in_array($webhookEvent->status, ['processed', 'ignored_duplicate'], true)) {
                 return [
                     'status' => 'duplicate',
                     'applied' => false,
@@ -254,17 +292,13 @@ class PlatformSubscriptionPaymentService
                 ];
             }
 
-            $webhookEvent = $existingEvent ?: SubscriptionPaymentWebhookEvent::create([
-                'provider_account_id' => $providerAccount->id,
-                'event_id' => $eventId,
+            $webhookEvent->update([
+                'attempts' => $webhookEvent->attempts + 1,
                 'event_type' => $eventType,
                 'payload' => $payload,
                 'signature' => $signature ? hash('sha256', $signature) : null,
-                'status' => 'pending',
-                'attempts' => 0,
+                'error_message' => null,
             ]);
-
-            $webhookEvent->increment('attempts');
 
             if (empty($payload['merchant_id']) || (string) $payload['merchant_id'] !== (string) $providerAccount->merchant_id) {
                 $webhookEvent->update([
@@ -316,14 +350,14 @@ class PlatformSubscriptionPaymentService
                 ]);
 
                 $tenantIdForRevoke = null;
+                if (! $wasApplied) {
+                    $this->releasePromo($payment);
+                }
                 if ($wasApplied) {
                     $sub = DB::table('tenant_subscriptions')->where('id', $payment->tenant_subscription_id)->first();
                     if ($sub) {
                         $tenantIdForRevoke = (int) $sub->tenant_id;
-                        DB::table('tenant_subscriptions')
-                            ->where('id', $sub->id)
-                            ->update(['status' => 'cancelled', 'cancelled_at' => $now, 'updated_at' => $now]);
-                        $this->revokePaidEntitlementsForTenant($tenantIdForRevoke, $now);
+                        $this->cancelPaidSubscription($sub, $now);
                     }
                 }
 
@@ -367,6 +401,7 @@ class PlatformSubscriptionPaymentService
             }
 
             if (in_array($providerStatus, ['expired', 'failed', 'cancelled'], true)) {
+                $this->releasePromo($payment);
                 $payment->update([
                     'status' => $providerStatus,
                     'tran_id' => $tranId !== '' ? $tranId : $payment->tran_id,
@@ -400,8 +435,10 @@ class PlatformSubscriptionPaymentService
                 return ['status' => 'ignored', 'applied' => false, 'payment_status' => $payment->status];
             }
 
-            $paidAmount = isset($payload['paid_amount']) ? (float) $payload['paid_amount'] : null;
+            $amount = (string) ($payload['paid_amount'] ?? '');
+            $paidAmount = preg_match('/^\d{1,12}(?:\.\d{1,2})?$/D', $amount) ? (float) $amount : null;
             $paidCurrency = strtoupper((string) ($payload['paid_currency'] ?? ''));
+            $paidCurrency = preg_match('/^[A-Z]{3}$/D', $paidCurrency) ? $paidCurrency : null;
             $expectedCents = (int) round(((float) $payment->expected_amount) * 100);
             $paidCents = $paidAmount !== null ? (int) round($paidAmount * 100) : -1;
 
@@ -409,8 +446,7 @@ class PlatformSubscriptionPaymentService
                 $payment->update([
                     'status' => 'mismatch',
                     'paid_amount' => $paidAmount,
-                    'paid_currency' => $paidCurrency ?: null,
-                    'tran_id' => $tranId !== '' ? $tranId : $payment->tran_id,
+                    'paid_currency' => $paidCurrency,
                 ]);
                 SubscriptionBillingEvent::create([
                     'tenant_subscription_id' => $payment->tenant_subscription_id,
@@ -438,6 +474,16 @@ class PlatformSubscriptionPaymentService
             }
 
             $now = now();
+            if (! $this->redeemPromo($payment, $now)) {
+                $webhookEvent->update([
+                    'subscription_payment_id' => $payment->id,
+                    'status' => 'rejected',
+                    'error_message' => 'The promo reservation expired and requires manual reconciliation.',
+                    'processed_at' => $now,
+                ]);
+
+                return ['status' => 'rejected', 'applied' => false, 'reason' => $webhookEvent->error_message];
+            }
             $payment->update([
                 'status' => 'paid',
                 'paid_amount' => $paidAmount,
@@ -455,13 +501,6 @@ class PlatformSubscriptionPaymentService
                 $tenantIdForCache = (int) $sub->tenant_id;
                 $this->activateSubscriptionAndEntitlements($sub, $now);
             }
-
-            PlatformPromoRedemption::where('subscription_payment_id', $payment->id)
-                ->where('status', 'reserved')
-                ->update([
-                    'status' => 'redeemed',
-                    'redeemed_at' => $now,
-                ]);
 
             SubscriptionBillingEvent::create([
                 'tenant_subscription_id' => $payment->tenant_subscription_id,
@@ -488,7 +527,7 @@ class PlatformSubscriptionPaymentService
                 'amount' => $paidAmount,
                 'currency' => $paidCurrency,
             ];
-        });
+        }, 3);
 
         if (! empty($result['revoked']) && ! empty($result['tenant_id'])) {
             app(ModuleEntitlementService::class)->invalidateTenantCache((int) $result['tenant_id']);
@@ -523,14 +562,21 @@ class PlatformSubscriptionPaymentService
         User $actor,
         ?string $ip = null
     ): array {
-        $oldStatus = (string) $payment->status;
         $now = now();
 
-        $tenantId = DB::transaction(function () use ($payment, $targetStatus, $reason, $actor, $oldStatus, $now) {
+        [$tenantId, $oldStatus] = DB::transaction(function () use ($payment, $targetStatus, $reason, $actor, $now) {
             $locked = SubscriptionPayment::where('id', $payment->id)->lockForUpdate()->firstOrFail();
+            $oldStatus = (string) $locked->status;
 
             $updates = ['status' => $targetStatus];
-            if ($targetStatus === 'paid' && $locked->applied_at === null) {
+            $firstApplication = $targetStatus === 'paid' && $locked->applied_at === null;
+            if ($firstApplication && ! $this->redeemPromo($locked, $now)) {
+                throw ValidationException::withMessages(['status' => 'The promo reservation is no longer available.']);
+            }
+            if ($locked->applied_at === null && in_array($targetStatus, ['failed', 'expired', 'cancelled', 'refunded', 'reversed'], true)) {
+                $this->releasePromo($locked);
+            }
+            if ($firstApplication) {
                 $updates['paid_amount'] = $locked->expected_amount;
                 $updates['paid_currency'] = $locked->expected_currency;
                 $updates['paid_at'] = $now;
@@ -540,8 +586,11 @@ class PlatformSubscriptionPaymentService
             $locked->update($updates);
 
             $sub = DB::table('tenant_subscriptions')->where('id', $locked->tenant_subscription_id)->first();
-            if ($sub && $targetStatus === 'paid') {
+            if ($sub && $firstApplication) {
                 $this->activateSubscriptionAndEntitlements($sub, $now);
+            }
+            if ($sub && $locked->applied_at !== null && in_array($targetStatus, ['refunded', 'reversed'], true)) {
+                $this->cancelPaidSubscription($sub, $now);
             }
 
             SubscriptionBillingEvent::create([
@@ -556,8 +605,8 @@ class PlatformSubscriptionPaymentService
                 'created_at' => $now,
             ]);
 
-            return $sub ? (int) $sub->tenant_id : null;
-        });
+            return [$sub ? (int) $sub->tenant_id : null, $oldStatus];
+        }, 3);
 
         if ($tenantId) {
             app(ModuleEntitlementService::class)->invalidateTenantCache($tenantId);
@@ -595,8 +644,23 @@ class PlatformSubscriptionPaymentService
         $pastDue = 0;
         $suspended = 0;
 
+        // Release reservations on terminal payments written by older versions.
+        PlatformPromoRedemption::query()->where('status', 'reserved')
+            ->whereIn('subscription_payment_id', SubscriptionPayment::query()->whereNull('applied_at')
+                ->whereIn('status', ['expired', 'failed', 'cancelled', 'refunded', 'reversed'])->select('id'))
+            ->chunkById(100, function ($redemptions) {
+                foreach ($redemptions as $redemption) {
+                    DB::transaction(function () use ($redemption) {
+                        $payment = SubscriptionPayment::query()->lockForUpdate()->find($redemption->subscription_payment_id);
+                        if ($payment && $payment->applied_at === null && in_array($payment->status, ['expired', 'failed', 'cancelled', 'refunded', 'reversed'], true)) {
+                            $this->releasePromo($payment);
+                        }
+                    }, 3);
+                }
+            });
+
         // 1. Expire stale pending payments past expires_at
-        $stalePayments = SubscriptionPayment::where('status', 'pending')
+        $stalePayments = SubscriptionPayment::whereIn('status', ['pending', 'mismatch'])
             ->whereNotNull('expires_at')
             ->where('expires_at', '<', $now)
             ->get();
@@ -604,9 +668,10 @@ class PlatformSubscriptionPaymentService
         foreach ($stalePayments as $payment) {
             DB::transaction(function () use ($payment, $now, &$expiredPayments) {
                 $locked = SubscriptionPayment::where('id', $payment->id)->lockForUpdate()->first();
-                if (! $locked || $locked->status !== 'pending') {
+                if (! $locked || ! in_array($locked->status, ['pending', 'mismatch'], true)) {
                     return;
                 }
+                $this->releasePromo($locked);
                 $locked->update(['status' => 'expired']);
                 DB::table('tenant_subscriptions')
                     ->where('id', $locked->tenant_subscription_id)
@@ -627,25 +692,30 @@ class PlatformSubscriptionPaymentService
             });
         }
 
-        // 2. Move active/trial subscriptions past expires_at into past_due (grace window)
+        // 2. Move paid subscriptions into the grace window. Trials roll over to the free tier.
         $newlyPastDue = DB::table('tenant_subscriptions')
-            ->whereIn('status', ['active', 'trial'])
+            ->where('status', 'active')
             ->whereNotNull('expires_at')
             ->where('expires_at', '<', $now)
             ->get();
 
         foreach ($newlyPastDue as $sub) {
-            DB::table('tenant_subscriptions')
-                ->where('id', $sub->id)
-                ->update(['status' => 'past_due', 'updated_at' => $now]);
-            SubscriptionBillingEvent::create([
-                'tenant_subscription_id' => $sub->id,
-                'event_type' => 'subscription_past_due',
-                'old_values' => ['status' => $sub->status],
-                'new_values' => ['status' => 'past_due'],
-                'created_at' => $now,
-            ]);
-            $pastDue++;
+            $pastDue += DB::transaction(function () use ($sub, $now) {
+                $updated = DB::table('tenant_subscriptions')->where('id', $sub->id)
+                    ->where('status', 'active')->where('expires_at', '<', $now)
+                    ->update(['status' => 'past_due', 'updated_at' => $now]);
+                if ($updated) {
+                    SubscriptionBillingEvent::create([
+                        'tenant_subscription_id' => $sub->id,
+                        'event_type' => 'subscription_past_due',
+                        'old_values' => ['status' => 'active'],
+                        'new_values' => ['status' => 'past_due'],
+                        'created_at' => $now,
+                    ]);
+                }
+
+                return $updated;
+            }, 3);
         }
 
         // 3. Suspend past_due subscriptions past graceDays without deleting customer data
@@ -654,22 +724,29 @@ class PlatformSubscriptionPaymentService
             ->where('status', 'past_due')
             ->whereNotNull('expires_at')
             ->where('expires_at', '<', $graceCutoff)
-            ->get();
+            ->where(fn ($query) => $query->whereNull('grace_period_ends_at')->orWhere('grace_period_ends_at', '<=', $now));
 
-        foreach ($toSuspend as $sub) {
-            DB::table('tenant_subscriptions')
-                ->where('id', $sub->id)
-                ->update(['status' => 'suspended', 'updated_at' => $now]);
-            $this->revokePaidEntitlementsForTenant((int) $sub->tenant_id, $now);
-            app(ModuleEntitlementService::class)->invalidateTenantCache((int) $sub->tenant_id);
-            SubscriptionBillingEvent::create([
-                'tenant_subscription_id' => $sub->id,
-                'event_type' => 'subscription_suspended',
-                'old_values' => ['status' => 'past_due'],
-                'new_values' => ['status' => 'suspended', 'entitlements_revoked' => true],
-                'created_at' => $now,
-            ]);
-            $suspended++;
+        foreach ($toSuspend->get() as $sub) {
+            $updated = DB::transaction(function () use ($toSuspend, $sub, $now) {
+                DB::table('tenants')->where('id', $sub->tenant_id)->lockForUpdate()->first();
+                $updated = (clone $toSuspend)->where('id', $sub->id)->update(['status' => 'suspended', 'updated_at' => $now]);
+                if ($updated) {
+                    $this->revokePaidEntitlementsForTenant((int) $sub->tenant_id, $now);
+                    SubscriptionBillingEvent::create([
+                        'tenant_subscription_id' => $sub->id,
+                        'event_type' => 'subscription_suspended',
+                        'old_values' => ['status' => 'past_due'],
+                        'new_values' => ['status' => 'suspended', 'entitlements_revoked' => true],
+                        'created_at' => $now,
+                    ]);
+                }
+
+                return $updated;
+            }, 3);
+            if ($updated) {
+                app(ModuleEntitlementService::class)->invalidateTenantCache((int) $sub->tenant_id);
+                $suspended += $updated;
+            }
         }
 
         return [
@@ -679,13 +756,122 @@ class PlatformSubscriptionPaymentService
         ];
     }
 
+    public function rollOverExpiredTrials(): int
+    {
+        $now = now();
+        $freeTier = DB::table('client_tiers')->where('code', 'free_personal')->where('is_active', true)->first();
+        $updated = 0;
+
+        Tenant::query()->where('status', 'trial')->where('trial_ends_at', '<=', $now)->chunkById(100, function ($tenants) use ($now, $freeTier, &$updated) {
+            foreach ($tenants as $candidate) {
+                $version = DB::transaction(function () use ($candidate, $now, $freeTier) {
+                    $tenant = Tenant::query()->whereKey($candidate->id)
+                        ->where('status', 'trial')->where('trial_ends_at', '<=', $now)->lockForUpdate()->first();
+                    if (! $tenant) {
+                        return null;
+                    }
+
+                    $version = (int) $tenant->status_version + 1;
+                    DB::table('tenants')->where('id', $tenant->id)->update([
+                        'status' => 'active',
+                        'status_version' => $version,
+                        'client_tier' => 'free_personal',
+                        'max_outlets' => (int) ($freeTier->default_max_outlets ?? 1),
+                        'max_registers' => (int) ($freeTier->default_max_registers ?? 2),
+                        'max_users' => (int) ($freeTier->default_max_users ?? 5),
+                        'updated_at' => $now,
+                    ]);
+
+                    $trials = DB::table('tenant_subscriptions')->where('tenant_id', $tenant->id)
+                        ->where('status', 'trial')->pluck('id');
+                    DB::table('tenant_subscriptions')->whereIn('id', $trials)->update([
+                        'status' => 'expired',
+                        'updated_at' => $now,
+                    ]);
+                    foreach ($trials as $trialId) {
+                        SubscriptionBillingEvent::create([
+                            'tenant_subscription_id' => $trialId,
+                            'event_type' => 'trial_expired',
+                            'old_values' => ['status' => 'trial'],
+                            'new_values' => ['status' => 'expired', 'client_tier' => 'free_personal'],
+                            'created_at' => $now,
+                        ]);
+                    }
+
+                    $this->revokePaidEntitlementsForTenant((int) $tenant->id, $now);
+
+                    return $version;
+                }, 3);
+
+                if ($version !== null) {
+                    app(ModuleEntitlementService::class)->invalidateTenantCache((int) $candidate->id);
+                    SharedSecurityStateService::publishTenantStatus((int) $candidate->id, 'active', $version);
+                    $updated++;
+                }
+            }
+        });
+
+        return $updated;
+    }
+
+    private function releasePromo(SubscriptionPayment $payment): void
+    {
+        $redemption = PlatformPromoRedemption::where('subscription_payment_id', $payment->id)
+            ->where('status', 'reserved')->first();
+        if (! $redemption) {
+            return;
+        }
+
+        $promo = PlatformPromoCode::query()->whereKey($redemption->promo_code_id)->lockForUpdate()->first();
+        $redemption->update(['status' => 'released']);
+        if ($promo && $promo->times_used > 0) {
+            $promo->decrement('times_used');
+        }
+    }
+
+    private function redeemPromo(SubscriptionPayment $payment, Carbon $now): bool
+    {
+        $redemption = PlatformPromoRedemption::where('subscription_payment_id', $payment->id)->first();
+        if (! $redemption || $redemption->status === 'redeemed') {
+            return true;
+        }
+
+        if ($redemption->status === 'released') {
+            $promo = PlatformPromoCode::query()->whereKey($redemption->promo_code_id)->lockForUpdate()->first();
+            if (! $promo || ($promo->max_total_uses !== null && $promo->times_used >= $promo->max_total_uses)
+                || PlatformPromoRedemption::where('promo_code_id', $promo->id)->where('tenant_id', $redemption->tenant_id)
+                    ->whereIn('status', ['reserved', 'redeemed'])->count() >= $promo->max_uses_per_tenant) {
+                return false;
+            }
+
+            $promo->increment('times_used');
+        }
+
+        $redemption->update(['status' => 'redeemed', 'redeemed_at' => $now]);
+
+        return true;
+    }
+
+    private function cancelPaidSubscription(object $subscription, Carbon $now): void
+    {
+        DB::table('tenants')->where('id', $subscription->tenant_id)->lockForUpdate()->first();
+        DB::table('tenant_subscriptions')->where('id', $subscription->id)->update([
+            'status' => 'cancelled',
+            'cancelled_at' => $now,
+            'updated_at' => $now,
+        ]);
+        $this->revokePaidEntitlementsForTenant((int) $subscription->tenant_id, $now);
+    }
+
     private function revokePaidEntitlementsForTenant(int $tenantId, Carbon $now): void
     {
         $hasOtherActiveSub = DB::table('tenant_subscriptions')
             ->where('tenant_id', $tenantId)
-            ->where('status', 'active')
             ->where(function ($q) use ($now) {
-                $q->whereNull('expires_at')->orWhere('expires_at', '>', $now);
+                $q->where('status', 'past_due')->orWhere(function ($active) use ($now) {
+                    $active->where('status', 'active')
+                        ->where(fn ($expiry) => $expiry->whereNull('expires_at')->orWhere('expires_at', '>', $now));
+                });
             })
             ->exists();
 
@@ -715,6 +901,7 @@ class PlatformSubscriptionPaymentService
 
     private function activateSubscriptionAndEntitlements(object $sub, Carbon $now): void
     {
+        $tenant = DB::table('tenants')->where('id', $sub->tenant_id)->lockForUpdate()->first();
         $endsAt = ($sub->billing_cycle === 'annual' || $sub->billing_cycle === 'yearly')
             ? $now->copy()->addYear()
             : $now->copy()->addMonth();
@@ -742,6 +929,7 @@ class PlatformSubscriptionPaymentService
         $entitlements = is_string($sub->entitlements_json ?? null)
             ? (json_decode($sub->entitlements_json, true) ?: [])
             : [];
+        $entitlements = array_values(array_unique(array_map('strtolower', $entitlements)));
 
         $planRow = ! empty($sub->plan_id)
             ? DB::table('subscription_plans')->where('id', $sub->plan_id)->first()
@@ -752,49 +940,32 @@ class PlatformSubscriptionPaymentService
         $resolvedTier = (string) ($planFeatures['tier_code'] ?? $planRow->slug ?? $sub->plan_name ?? '');
 
         $tenantUpdates = [
-            'status' => 'active',
             'max_outlets' => (int) ($sub->max_outlets ?? 5),
             'max_registers' => (int) ($sub->max_registers ?? 10),
             'max_users' => (int) ($sub->max_users ?? 25),
+            'enabled_modules' => json_encode($entitlements),
             'updated_at' => $now,
         ];
+        if (in_array($tenant?->status, ['trial', 'expired'], true)) {
+            $tenantUpdates['status'] = 'active';
+            $tenantUpdates['status_version'] = (int) $tenant->status_version + 1;
+            DB::afterCommit(fn () => SharedSecurityStateService::publishTenantStatus((int) $tenant->id, 'active', $tenantUpdates['status_version']));
+        }
         if ($resolvedTier !== '') {
             $tenantUpdates['client_tier'] = $resolvedTier;
         }
-        if (! empty($entitlements)) {
-            $tenantUpdates['enabled_modules'] = json_encode(array_values(array_unique($entitlements)));
-        }
-
         DB::table('tenants')->where('id', $sub->tenant_id)->update($tenantUpdates);
 
-        if (! empty($entitlements)) {
-            $normalizedEntitlements = array_values(array_unique(array_map(
-                fn ($m) => strtolower((string) $m),
-                $entitlements
-            )));
+        $coreModules = DB::table('platform_modules')->where('is_core', true)->pluck('id')->all();
+        DB::table('tenant_modules')->where('tenant_id', $sub->tenant_id)
+            ->whereNotIn('module_id', array_merge($entitlements, $coreModules))
+            ->update(['is_active' => false, 'updated_at' => $now]);
 
-            try {
-                $coreModules = DB::table('platform_modules')
-                    ->where('is_core', true)
-                    ->pluck('id')
-                    ->map(fn ($id) => strtolower((string) $id))
-                    ->all();
-                $keepModules = array_values(array_unique(array_merge($normalizedEntitlements, $coreModules)));
-
-                DB::table('tenant_modules')
-                    ->where('tenant_id', $sub->tenant_id)
-                    ->whereNotIn('module_id', $keepModules)
-                    ->update(['is_active' => false, 'updated_at' => $now]);
-            } catch (\Throwable) {
-                // platform_modules may be absent in minimal schemas
-            }
-
-            foreach ($normalizedEntitlements as $moduleId) {
-                DB::table('tenant_modules')->updateOrInsert(
-                    ['tenant_id' => $sub->tenant_id, 'module_id' => $moduleId],
-                    ['is_active' => true, 'activated_at' => $now, 'updated_at' => $now, 'created_at' => $now]
-                );
-            }
+        foreach ($entitlements as $moduleId) {
+            DB::table('tenant_modules')->updateOrInsert(
+                ['tenant_id' => $sub->tenant_id, 'module_id' => $moduleId],
+                ['is_active' => true, 'activated_at' => $now, 'updated_at' => $now, 'created_at' => $now]
+            );
         }
     }
 }

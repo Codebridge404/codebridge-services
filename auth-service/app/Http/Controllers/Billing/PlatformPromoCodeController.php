@@ -6,9 +6,11 @@ use App\Http\Controllers\Controller;
 use App\Http\Controllers\Security\AuditLogController;
 use App\Models\Billing\PlatformPromoCode;
 use App\Services\UserAuthorizationService;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class PlatformPromoCodeController extends Controller
 {
@@ -51,8 +53,12 @@ class PlatformPromoCodeController extends Controller
             return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
         }
 
+        if (is_string($request->input('code'))) {
+            $request->merge(['code' => strtoupper(trim($request->input('code')))]);
+        }
+
         $validated = $request->validate([
-            'code' => ['required', 'string', 'min:3', 'max:50', 'regex:/^[A-Za-z0-9_-]+$/', 'unique:platform_promo_codes,code'],
+            'code' => ['required', 'string', 'min:3', 'max:50', 'regex:/^[A-Za-z0-9_-]+$/', Rule::unique('platform_promo_codes', 'code')],
             'name' => ['required', 'string', 'max:150'],
             'description' => ['nullable', 'string', 'max:500'],
             'discount_type' => ['required', 'in:percentage,fixed'],
@@ -61,12 +67,15 @@ class PlatformPromoCodeController extends Controller
             'eligible_plan_ids' => ['nullable', 'array'],
             'eligible_plan_ids.*' => ['integer'],
             'starts_at' => ['nullable', 'date'],
-            'expires_at' => ['nullable', 'date', 'after:starts_at'],
+            'expires_at' => ['nullable', 'date'],
             'max_total_uses' => ['nullable', 'integer', 'min:1'],
             'max_uses_per_tenant' => ['nullable', 'integer', 'min:1'],
             'applies_to_renewals' => ['nullable', 'boolean'],
             'is_active' => ['nullable', 'boolean'],
         ]);
+
+        $this->validateDates($validated['starts_at'] ?? null, $validated['expires_at'] ?? null);
+        $this->validateCodeUniqueness($validated['code']);
 
         if ($validated['discount_type'] === 'percentage' && (float) $validated['discount_value'] > 100) {
             return response()->json(['success' => false, 'message' => 'Percentage discount cannot exceed 100%.'], 422);
@@ -120,6 +129,10 @@ class PlatformPromoCodeController extends Controller
             return response()->json(['success' => false, 'message' => 'Promo code not found.'], 404);
         }
 
+        if (is_string($request->input('code'))) {
+            $request->merge(['code' => strtoupper(trim($request->input('code')))]);
+        }
+
         $validated = $request->validate([
             'code' => ['sometimes', 'required', 'string', 'min:3', 'max:50', 'regex:/^[A-Za-z0-9_-]+$/', Rule::unique('platform_promo_codes', 'code')->ignore($promo->id)],
             'name' => ['sometimes', 'required', 'string', 'max:150'],
@@ -145,9 +158,16 @@ class PlatformPromoCodeController extends Controller
 
         if (isset($validated['code'])) {
             $validated['code'] = strtoupper(trim($validated['code']));
+            $this->validateCodeUniqueness($validated['code'], (int) $promo->id);
         }
         if (isset($validated['currency'])) {
             $validated['currency'] = strtoupper($validated['currency']);
+        }
+
+        $effectiveDates = array_replace($promo->only(['starts_at', 'expires_at']), $validated);
+        $this->validateDates($effectiveDates['starts_at'], $effectiveDates['expires_at']);
+        if (isset($validated['discount_value'])) {
+            $validated['discount_value'] = round((float) $validated['discount_value'], 2);
         }
 
         $promo->update($validated);
@@ -195,6 +215,21 @@ class PlatformPromoCodeController extends Controller
                 $request->ip(),
                 $details
             );
+        }
+    }
+
+    private function validateCodeUniqueness(string $code, ?int $except = null): void
+    {
+        if (PlatformPromoCode::query()->whereRaw('UPPER(code) = ?', [$code])
+            ->when($except !== null, fn ($query) => $query->where('id', '!=', $except))->exists()) {
+            throw ValidationException::withMessages(['code' => 'This promo code is already in use.']);
+        }
+    }
+
+    private function validateDates(mixed $start, mixed $end): void
+    {
+        if ($start !== null && $end !== null && Carbon::parse($end)->lte(Carbon::parse($start))) {
+            throw ValidationException::withMessages(['expires_at' => 'The expiration date must follow the start date.']);
         }
     }
 }

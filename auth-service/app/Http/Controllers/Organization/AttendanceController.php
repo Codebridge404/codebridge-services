@@ -130,6 +130,7 @@ class AttendanceController extends Controller
 
         // Check if there is already an active clock-in without clock-out
         $activeQuery = DB::table('attendances')
+            ->where('tenant_id', $tenantId)
             ->whereNull('clock_out');
 
         if ($userId) {

@@ -165,7 +165,8 @@ class TenantModuleController extends Controller
 
         $query = DB::table('tenants');
 
-        if (UserAuthorizationService::hasPlatformSuperAdminRole($authUser)) {
+        $platformAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($authUser);
+        if ($platformAdmin) {
             if ($tenantId) {
                 $query->where('id', $tenantId);
             } elseif ($orgName) {
@@ -237,39 +238,16 @@ class TenantModuleController extends Controller
         }
         $modules = array_values(array_unique($modules));
 
-        if (! UserAuthorizationService::isSuperAdmin($authUser, (int) $tenant->id)) {
-            $isTrial = ($tenant->status === 'trial') || ($tenant->trial_ends_at && Carbon::parse($tenant->trial_ends_at)->isFuture());
+        DB::transaction(function () use ($tenant, $modules, $platformAdmin, $authUser, $request) {
+            $tenant = DB::table('tenants')->where('id', $tenant->id)->lockForUpdate()->first();
+            abort_unless($tenant, 404, 'Tenant not found to update module entitlements.');
 
-            if ($isTrial) {
-                // Trial workspaces can access all active platform modules
-                $allowed = DB::table('platform_modules')->where('is_active', true)->pluck('id')->all();
-            } else {
-                $subscription = DB::table('tenant_subscriptions')
-                    ->where('tenant_id', $tenant->id)
-                    ->where('status', 'active')
-                    ->where(function ($q) {
-                        $q->whereNull('expires_at')
-                            ->orWhere('expires_at', '>', now());
-                    })
-                    ->orderByDesc('id')
-                    ->first();
-
-                $allowed = $subscription?->plan_id
-                    ? DB::table('subscription_plan_modules')->where('plan_id', $subscription->plan_id)->pluck('module_id')->all()
-                    : [];
-
-                $allowed = array_merge(
-                    $allowed,
-                    DB::table('platform_modules')->where('is_core', true)->where('is_active', true)->pluck('id')->all()
-                );
+            if (! $platformAdmin) {
+                $allowed = $this->assignableModules($tenant);
+                abort_if(array_diff($modules, $allowed), 403, 'The subscription does not include these modules.');
             }
 
-            abort_if(array_diff($modules, $allowed), 403, 'The subscription does not include these modules.');
-        }
-
-        $oldModules = json_decode($tenant->enabled_modules ?? '[]', true) ?: [];
-
-        DB::transaction(function () use ($tenant, $modules, $oldModules, $authUser, $request) {
+            $oldModules = json_decode($tenant->enabled_modules ?? '[]', true) ?: [];
             DB::table('tenants')->where('id', $tenant->id)->update([
                 'enabled_modules' => json_encode($modules),
                 'updated_at' => now(),
@@ -310,7 +288,7 @@ class TenantModuleController extends Controller
                     $tenant->id
                 );
             }
-        });
+        }, 3);
 
         app(ModuleEntitlementService::class)->invalidateTenantCache((int) $tenant->id);
 
@@ -344,5 +322,24 @@ class TenantModuleController extends Controller
             'tenant_name' => $tenant->name,
             'modules' => array_values(array_unique($expanded)),
         ]);
+    }
+
+    private function assignableModules(object $tenant): array
+    {
+        $activeModules = DB::table('platform_modules')->where('is_active', true);
+        if ($tenant->status === 'trial' && $tenant->trial_ends_at && Carbon::parse($tenant->trial_ends_at)->isFuture()) {
+            return $activeModules->pluck('id')->all();
+        }
+
+        $subscription = DB::table('tenant_subscriptions')->where('tenant_id', $tenant->id)
+            ->whereIn('status', ['active', 'past_due'])->orderByDesc('id')->first();
+        $planModules = [];
+        if ($subscription?->entitlements_json !== null) {
+            $planModules = json_decode($subscription->entitlements_json, true) ?: [];
+        } elseif ($subscription?->plan_id) {
+            $planModules = DB::table('subscription_plan_modules')->where('plan_id', $subscription->plan_id)->pluck('module_id')->all();
+        }
+
+        return array_merge($planModules, $activeModules->where('is_core', true)->pluck('id')->all());
     }
 }

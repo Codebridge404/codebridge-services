@@ -658,11 +658,14 @@ class PosBffService
 
         $khqrPayload = null;
         if ($tenderType === 'khqr' && $generateKhqr) {
-            $khqrPayload = $this->attachOrReuseKhqrAttempt(
-                $sale,
-                $saleTenantId,
-                $validated
-            );
+            $khqrPayload = DB::transaction(function () use ($sale, $saleTenantId, $validated) {
+                $locked = DB::table('sales')->where('id', $sale->id)->lockForUpdate()->first();
+                if (! DB::table('payments')->where('sale_id', $sale->id)->whereIn('tender_type', ['khqr', 'qr'])->exists()) {
+                    throw new \Exception('The idempotency key belongs to a sale with a different tender.');
+                }
+
+                return $this->attachOrReuseKhqrAttempt($locked, $saleTenantId, $validated);
+            }, 3);
         }
 
         $shiftSummary = $this->resolveShiftSummary(
@@ -687,10 +690,10 @@ class PosBffService
      * @param array<string, mixed> $validated
      * @return array<string, mixed>
      */
-    protected function attachOrReuseKhqrAttempt(object $sale, ?string $saleTenantId, array $validated): array
+    public function attachOrReuseKhqrAttempt(object $sale, ?string $saleTenantId, array $validated): array
     {
         $payment = DB::table('payments')
-            ->where('sale_id', $sale->id)
+            ->where('sale_id', $sale->id)->whereIn('tender_type', ['khqr', 'qr'])
             ->orderByDesc('id')
             ->first();
 
@@ -743,7 +746,7 @@ class PosBffService
                 if (!$bankAccount) {
                     throw new \Exception('Unauthorized: Bank account not found.');
                 }
-                if ($saleTenantId !== null && $bankAccount->tenant_id !== null && (string) $bankAccount->tenant_id !== (string) $saleTenantId) {
+                if ($saleTenantId === null || (string) $bankAccount->tenant_id !== (string) $saleTenantId || $bankAccount->status === 'inactive') {
                     throw new \Exception('Unauthorized: Bank account belongs to another organization.');
                 }
             } else {
@@ -768,7 +771,7 @@ class PosBffService
             }
         }
 
-        $billNumber = (string) ($sale->receipt_number ?: ('BILL-' . date('Ymd') . '-' . $sale->id));
+        $billNumber = 'SALE-'.$sale->id.'-'.$sale->receipt_number;
         $generated = $this->bakongService->generateKhqrPayload(
             $amount,
             $currency,

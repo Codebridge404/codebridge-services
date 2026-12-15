@@ -17,9 +17,12 @@ use Illuminate\Support\Facades\Route;
 |--------------------------------------------------------------------------
 */
 Route::get('/outlets', [OutletController::class, 'index']);
-Route::get('/departments', [DepartmentController::class, 'index']);
-Route::get('/suppliers', [SupplierController::class, 'index']);
-Route::get('/customers', [CustomerController::class, 'index']);
+Route::get('/departments', [DepartmentController::class, 'index'])
+    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,outlet_manager,supervisor,employee,meeting_organizer');
+Route::get('/suppliers', [SupplierController::class, 'index'])
+    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,outlet_manager,inventory_clerk,accountant');
+Route::get('/customers', [CustomerController::class, 'index'])
+    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,outlet_manager,accountant,cashier');
 
 /*
 |--------------------------------------------------------------------------
@@ -27,7 +30,6 @@ Route::get('/customers', [CustomerController::class, 'index']);
 |--------------------------------------------------------------------------
 */
 Route::middleware('role:organization,admin,super_admin,outlet_manager')->group(function () {
-    Route::get('/audit-logs', [AuditLogController::class, 'index']);
     Route::get('/gift-cards', [GiftCardController::class, 'index']);
     Route::post('/gift-cards', [GiftCardController::class, 'store'])->middleware('throttle:30,1');
 
@@ -81,3 +83,6 @@ Route::middleware('role:organization,admin,super_admin,outlet_manager')->group(f
     Route::put('/employees/{id}', [EmployeeController::class, 'update']);
     Route::delete('/employees/{id}', [EmployeeController::class, 'destroy']);
 });
+
+Route::get('/audit-logs', [AuditLogController::class, 'index'])
+    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin');

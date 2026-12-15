@@ -42,7 +42,11 @@ class CheckoutController extends Controller
 
         $query = DB::table('sales as s')
             ->leftJoin('users as u', 's.user_id', '=', 'u.id')
-            ->leftJoin('payments as p', 's.id', '=', 'p.sale_id')
+            ->leftJoin('payments as p', function ($join) {
+                $payment = DB::table('payments as tender')->select('tender.id')->whereColumn('tender.sale_id', 's.id')
+                    ->whereIn('tender.status', ['paid', 'pending'])->orderByDesc('tender.id')->limit(1);
+                $join->whereRaw('p.id = ('.$payment->toSql().')', $payment->getBindings());
+            })
             ->select(
                 's.id',
                 's.tenant_id',
@@ -116,6 +120,11 @@ class CheckoutController extends Controller
                 'data' => $result,
             ], $result['is_duplicate'] ? 200 : 201);
         } catch (Exception $e) {
+            if ($e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface
+                || $e instanceof \Illuminate\Validation\ValidationException
+                || $e instanceof \Illuminate\Database\QueryException) {
+                throw $e;
+            }
             $status = str_starts_with($e->getMessage(), 'Unauthorized:') ? 403 : 422;
             return response()->json([
                 'status' => 'error',
@@ -145,6 +154,11 @@ class CheckoutController extends Controller
                 'data' => $result,
             ], 200);
         } catch (Exception $e) {
+            if ($e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface
+                || $e instanceof \Illuminate\Validation\ValidationException
+                || $e instanceof \Illuminate\Database\QueryException) {
+                throw $e;
+            }
             $status = str_starts_with($e->getMessage(), 'Unauthorized:') ? 403 : 400;
             return response()->json([
                 'status' => 'error',

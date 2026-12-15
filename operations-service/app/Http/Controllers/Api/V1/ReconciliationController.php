@@ -30,6 +30,11 @@ class ReconciliationController extends Controller
      */
     public function run(Request $request)
     {
+        return DB::transaction(fn () => $this->runBatch($request), 3);
+    }
+
+    private function runBatch(Request $request)
+    {
         $tenantId = $this->getTenantId($request, true);
         $batchCode = 'REC-BATCH-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4));
 
@@ -127,6 +132,11 @@ class ReconciliationController extends Controller
      * POST /api/v1/reconciliation/classify
      */
     public function classify(Request $request)
+    {
+        return DB::transaction(fn () => $this->classifyBatch($request), 3);
+    }
+
+    private function classifyBatch(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
         $dbTenantId = ($tenantId !== null && $tenantId !== 'all') ? $tenantId : null;
@@ -301,6 +311,7 @@ class ReconciliationController extends Controller
                     ? (float) $item['expected_fee']
                     : round($internalAmount * $defaultFeeRate, 2);
                 $feeDiff = abs($expectedFee - $externalFee);
+                $feePercent = round($defaultFeeRate * 100, 4);
 
                 if ($feeDiff > 0.01) {
                     $feeMismatchCount++;
@@ -315,7 +326,7 @@ class ReconciliationController extends Controller
                         'discrepancy_amount' => $feeDiff,
                         'exception_type' => 'fee_mismatch',
                         'status' => 'pending',
-                        'notes' => "Gateway fee discrepancy: Expected agreed fee \${$expectedFee} ({$defaultFeeRate}%), provider deducted \${$externalFee}.",
+                        'notes' => "Gateway fee discrepancy: Expected agreed fee \${$expectedFee} ({$feePercent}%), provider deducted \${$externalFee}.",
                         'created_at' => now(),
                         'updated_at' => now(),
                     ];
@@ -424,7 +435,7 @@ class ReconciliationController extends Controller
                 'r.batch_code'
             )
             ->orderBy('re.created_at', 'desc')
-            ->get();
+            ->paginate(min(100, max(1, (int) $request->query('per_page', 50))));
 
         $batchesQuery = DB::table('reconciliations');
         if ($tenantId !== 'all') {
@@ -448,7 +459,8 @@ class ReconciliationController extends Controller
         return response()->json([
             'status' => 'success',
             'data' => [
-                'exceptions' => $exceptions,
+                'exceptions' => $exceptions->items(),
+                'pagination' => ['current_page' => $exceptions->currentPage(), 'last_page' => $exceptions->lastPage(), 'total' => $exceptions->total()],
                 'batches' => $batches,
                 'summary' => [
                     'pending_count' => $pendingCount,

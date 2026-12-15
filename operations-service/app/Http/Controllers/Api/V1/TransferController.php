@@ -244,7 +244,7 @@ class TransferController extends Controller
                 if ($sourceBalance) {
                     DB::table('inventory_balances')
                         ->where('id', $sourceBalance->id)
-                        ->decrement('on_hand', $qty);
+                        ->decrementEach(['on_hand' => $qty, 'available' => $qty]);
                 } else {
                     DB::table('inventory_balances')->insert([
                         'tenant_id' => $writeTenantId,
@@ -310,6 +310,9 @@ class TransferController extends Controller
         $lines = DB::table('stock_transfer_lines')->where('transfer_id', $id)->get();
 
         DB::transaction(function () use ($transfer, $lines, $userId, $writeTenantId) {
+            $locked = DB::table('stock_transfers')->where('id', $transfer->id)->lockForUpdate()->first();
+            abort_unless($locked && $locked->status === 'dispatched', 409, 'Only a dispatched transfer can be received.');
+            DB::table('outlets')->where('id', $transfer->to_outlet_id)->lockForUpdate()->first();
             // Update transfer status
             DB::table('stock_transfers')
                 ->where('id', $transfer->id)
@@ -328,12 +331,12 @@ class TransferController extends Controller
                     ->where('outlet_id', $transfer->to_outlet_id)
                     ->where('product_id', $productId)
                     ->when($writeTenantId !== null, fn ($q) => $q->where('tenant_id', $writeTenantId))
-                    ->first();
+                    ->lockForUpdate()->first();
 
                 if ($destBalance) {
                     DB::table('inventory_balances')
                         ->where('id', $destBalance->id)
-                        ->increment('on_hand', $qty);
+                        ->update(['on_hand' => $destBalance->on_hand + $qty, 'available' => $destBalance->on_hand + $qty - $destBalance->reserved, 'updated_at' => now()]);
                 } else {
                     DB::table('inventory_balances')->insert([
                         'tenant_id' => $writeTenantId,
@@ -389,7 +392,7 @@ class TransferController extends Controller
         $validated = $request->validate([
             'dispute_notes' => 'required|string|max:1000',
             'items' => 'required|array|min:1',
-            'items.*.product_id' => 'required|integer',
+            'items.*.product_id' => 'required|integer|distinct',
             'items.*.disputed_quantity' => 'required|integer|min:1',
             'items.*.dispute_reason' => 'required|string|in:damaged_in_transit,short_shipped,expired_in_transit,wrong_item,crushed_box',
         ]);
@@ -400,6 +403,17 @@ class TransferController extends Controller
         $userId = $request->user()?->id ?? 1;
 
         DB::transaction(function () use ($transfer, $validated, $userId, $writeTenantId) {
+            $locked = DB::table('stock_transfers')
+                ->where('id', $transfer->id)
+                ->lockForUpdate()
+                ->first();
+
+            abort_unless(
+                $locked && $locked->status === 'dispatched' && $locked->received_at === null,
+                409,
+                'Only a dispatched transfer awaiting receipt can be disputed.'
+            );
+
             DB::table('stock_transfers')
                 ->where('id', $transfer->id)
                 ->update([
@@ -414,36 +428,41 @@ class TransferController extends Controller
                 $line = DB::table('stock_transfer_lines')
                     ->where('transfer_id', $transfer->id)
                     ->where('product_id', $disputeItem['product_id'])
+                    ->lockForUpdate()
                     ->first();
 
-                if ($line) {
-                    $disputedQty = min($disputeItem['disputed_quantity'], $line->quantity);
-                    $receivedQty = max(0, $line->quantity - $disputedQty);
+                abort_unless($line, 422, 'Every disputed product must belong to the transfer.');
+                abort_unless(
+                    $disputeItem['disputed_quantity'] <= $line->quantity,
+                    422,
+                    'Disputed quantity cannot exceed the transferred quantity.'
+                );
 
-                    DB::table('stock_transfer_lines')
-                        ->where('id', $line->id)
-                        ->update([
-                            'disputed_quantity' => $disputedQty,
-                            'received_quantity' => $receivedQty,
-                            'dispute_reason' => $disputeItem['dispute_reason'],
-                            'updated_at' => now(),
-                        ]);
+                $disputedQty = $disputeItem['disputed_quantity'];
+                $receivedQty = max(0, $line->quantity - $disputedQty);
 
-                    // Log transit loss / discrepancy movement
-                    DB::table('inventory_movements')->insert([
-                        'tenant_id' => $writeTenantId,
-                        'outlet_id' => $transfer->to_outlet_id,
-                        'product_id' => $disputeItem['product_id'],
-                        'user_id' => $userId,
-                        'movement_type' => 'adjustment',
-                        'quantity' => 0,
-                        'reference_type' => 'stock_transfer_dispute',
-                        'reference_id' => $transfer->transfer_number,
-                        'notes' => "In-transit dispute: {$disputedQty} units flagged as {$disputeItem['dispute_reason']}",
-                        'created_at' => now(),
+                DB::table('stock_transfer_lines')
+                    ->where('id', $line->id)
+                    ->update([
+                        'disputed_quantity' => $disputedQty,
+                        'received_quantity' => $receivedQty,
+                        'dispute_reason' => $disputeItem['dispute_reason'],
                         'updated_at' => now(),
                     ]);
-                }
+
+                DB::table('inventory_movements')->insert([
+                    'tenant_id' => $writeTenantId,
+                    'outlet_id' => $transfer->to_outlet_id,
+                    'product_id' => $disputeItem['product_id'],
+                    'user_id' => $userId,
+                    'movement_type' => 'adjustment',
+                    'quantity' => 0,
+                    'reference_type' => 'stock_transfer_dispute',
+                    'reference_id' => $transfer->transfer_number,
+                    'notes' => "In-transit dispute: {$disputedQty} units flagged as {$disputeItem['dispute_reason']}",
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
             }
         });
 
@@ -488,6 +507,10 @@ class TransferController extends Controller
             : '[Resolution]: ' . $validated['resolution_notes'];
 
         DB::transaction(function () use ($transfer, $updatedNotes, $writeTenantId) {
+            $locked = DB::table('stock_transfers')->where('id', $transfer->id)->lockForUpdate()->first();
+            abort_unless($locked && $locked->status === 'disputed' && $locked->received_at === null, 409, 'This transfer is no longer eligible for this action.');
+            DB::table('outlets')->where('id', $locked->to_outlet_id)->lockForUpdate()->first();
+
             DB::table('stock_transfers')
                 ->where('id', $transfer->id)
                 ->update([
@@ -509,7 +532,7 @@ class TransferController extends Controller
                         ->first();
 
                     if ($balance) {
-                        DB::table('inventory_balances')->where('id', $balance->id)->increment('on_hand', $receivedQty);
+                        DB::table('inventory_balances')->where('id', $balance->id)->incrementEach(['on_hand' => $receivedQty, 'available' => $receivedQty]);
                     } else {
                         DB::table('inventory_balances')->insert([
                             'tenant_id' => $writeTenantId,

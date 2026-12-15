@@ -110,6 +110,8 @@ class User extends Authenticatable implements MustVerifyEmail
 
     public ?int $pendingTenantId = null;
 
+    public ?int $requestTenantId = null;
+
     public ?string $pendingOutletUuid = null;
 
     public ?string $pendingPinCode = null;
@@ -177,9 +179,9 @@ class User extends Authenticatable implements MustVerifyEmail
                         $q->where(function ($sysQ) {
                             $sysQ->whereNull('tenant_id')->whereNull('company_id');
                         });
-                        if ($user->tenant_id) {
-                            $q->orWhere('tenant_id', $user->tenant_id)
-                                ->orWhere('company_id', $user->tenant_id);
+                        if ($user->membershipTenantId()) {
+                            $q->orWhere('tenant_id', $user->membershipTenantId())
+                                ->orWhere('company_id', $user->membershipTenantId());
                         }
                     })
                     ->first();
@@ -208,7 +210,7 @@ class User extends Authenticatable implements MustVerifyEmail
                     && $roleRecord->company_id === null;
                 $effectiveRoleTenantId = $isPlatformSuperAdminRole
                     ? null
-                    : ($user->pendingTenantId ?? $user->tenant_id);
+                    : ($user->pendingTenantId ?? $user->membershipTenantId());
                 $deactivateQuery = DB::table('user_roles')->where('user_id', $user->id);
                 if ($effectiveRoleTenantId === null) {
                     $deactivateQuery->whereNull('tenant_id');
@@ -244,7 +246,7 @@ class User extends Authenticatable implements MustVerifyEmail
             }
 
             // Dual-sync to new ERD tables (tenant_users, tenant_user_outlets, user_pos_pins)
-            $effectiveTenantId = $user->tenant_id ?? $user->pendingTenantId;
+            $effectiveTenantId = $user->membershipTenantId() ?? $user->pendingTenantId;
             if ($effectiveTenantId) {
                 $tenantUser = TenantUser::firstOrCreate(
                     ['tenant_id' => $effectiveTenantId, 'user_id' => $user->id],
@@ -294,6 +296,11 @@ class User extends Authenticatable implements MustVerifyEmail
      * Dynamically get tenant_id from tenant_users relation or pending state.
      */
     public function getTenantIdAttribute(): ?int
+    {
+        return $this->requestTenantId ?? $this->membershipTenantId();
+    }
+
+    private function membershipTenantId(): ?int
     {
         if (! empty($this->pendingTenantId)) {
             return (int) $this->pendingTenantId;

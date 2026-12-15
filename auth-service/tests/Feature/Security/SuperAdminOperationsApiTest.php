@@ -251,6 +251,11 @@ class SuperAdminOperationsApiTest extends TestCase
         $this->assertSame('pending', $unpaidPayment->fresh()->status);
         $this->assertNotNull($subOverdue->fresh()->grace_period_ends_at);
         $this->assertTrue(AuditLog::where('action', 'billing.grace_period_extended')->exists());
+
+        $this->travel(5)->days();
+        $this->artisan('billing:reconcile-subscriptions')->assertSuccessful();
+        $this->assertSame('past_due', $subOverdue->fresh()->status);
+        $this->assertSame('pending', $unpaidPayment->fresh()->status);
     }
 
     public function test_promo_codes_crud_checkout_discount_usage_limits_and_pending_safety(): void
@@ -340,6 +345,20 @@ class SuperAdminOperationsApiTest extends TestCase
             'promo_code' => 'WELCOME10',
         ])->assertStatus(422);
 
+        $firstPaymentId = $checkoutRes->json('data.payment.id');
+        DB::table('subscription_payments')->where('id', $firstPaymentId)->update(['expires_at' => now()->subMinute()]);
+        $this->artisan('billing:reconcile-subscriptions')->assertSuccessful();
+        $this->artisan('billing:reconcile-subscriptions')->assertSuccessful();
+        $this->assertDatabaseHas('platform_promo_redemptions', ['subscription_payment_id' => $firstPaymentId, 'status' => 'released']);
+        $this->assertDatabaseHas('platform_promo_codes', ['uuid' => $promoUuid, 'times_used' => 0]);
+
+        Sanctum::actingAs($admin1);
+        $checkoutRes = $this->postJson('/api/v1/billing/checkout', [
+            'plan_id' => $planId,
+            'provider_account_id' => $provider->id,
+            'promo_code' => 'WELCOME10',
+        ])->assertCreated();
+
         // Verified webhook marks payment paid and promo redemption redeemed
         $merchantRef = $checkoutRes->json('data.payment.merchant_reference');
         $webhookArr = [
@@ -358,7 +377,7 @@ class SuperAdminOperationsApiTest extends TestCase
             ->postJson("/api/v1/billing/webhooks/{$provider->uuid}", $webhookArr)
             ->assertOk();
 
-        $redemption = PlatformPromoRedemption::where('tenant_id', $tenant1->id)->first();
+        $redemption = PlatformPromoRedemption::where('subscription_payment_id', $checkoutRes->json('data.payment.id'))->first();
         $this->assertNotNull($redemption);
         $this->assertSame('redeemed', $redemption->status);
     }
@@ -451,14 +470,47 @@ class SuperAdminOperationsApiTest extends TestCase
             ->assertJsonPath('data.replay_result.status', 'duplicate')
             ->assertJsonPath('data.replay_result.applied', false);
 
-        // Replaying an unknown outbound delivery warns about duplicate risk
+        // An unverified outbound delivery must remain unchanged.
         $this->postJson("/api/v1/super-admin/deliveries/{$outboundLog->uuid}/replay")
-            ->assertOk()
-            ->assertJsonPath('data.duplicate_risk_warning', true)
-            ->assertJsonPath('data.delivery.attempts', 2)
-            ->assertJsonPath('data.delivery.status', 'replayed');
+            ->assertUnprocessable()
+            ->assertJsonPath('code', 'REPLAY_REQUIRES_MANUAL_INVESTIGATION');
+        $this->assertSame('unknown', $outboundLog->fresh()->status);
+        $this->assertSame(1, $outboundLog->fresh()->attempts);
 
-        $this->assertTrue(AuditLog::where('action', 'system.delivery_replayed')->count() >= 2);
+        $this->assertSame(1, AuditLog::where('action', 'system.delivery_replayed')->count());
+    }
+
+    public function test_billing_reminders_deliver_once_and_failed_current_reminders_can_be_retried(): void
+    {
+        $this->freezeSecond();
+        $admin = $this->createPlatformSuperAdmin();
+        $tenant = $this->createTenant('Renewal Cafe');
+        $expiresAt = now()->addDays(3)->toDateTimeString();
+        $subscriptionId = DB::table('tenant_subscriptions')->insertGetId([
+            'tenant_id' => $tenant->id, 'status' => 'active', 'expires_at' => $expiresAt,
+        ]);
+
+        $this->artisan('billing:reconcile-subscriptions')->assertSuccessful();
+        $this->artisan('billing:reconcile-subscriptions')->assertSuccessful();
+        $this->assertSame(1, DB::table('user_notifications')->where('tenant_id', $tenant->id)->where('category', 'billing')->count());
+
+        $failed = PlatformDeliveryLog::create([
+            'tenant_id' => $tenant->id,
+            'direction' => 'outbound',
+            'provider' => 'in_app',
+            'event_type' => 'billing.subscription_renewal',
+            'status' => 'failed',
+            'attempts' => 1,
+            'source_table' => 'tenant_subscriptions',
+            'source_id' => $subscriptionId,
+            'sanitized_payload' => ['expires_at' => $expiresAt],
+        ]);
+
+        Sanctum::actingAs($admin);
+        $this->postJson("/api/v1/super-admin/deliveries/{$failed->uuid}/replay")
+            ->assertOk()->assertJsonPath('data.delivery.status', 'replayed')->assertJsonPath('data.delivery.attempts', 2);
+        $this->postJson("/api/v1/super-admin/deliveries/{$failed->uuid}/replay")->assertUnprocessable();
+        $this->assertSame(2, DB::table('user_notifications')->where('tenant_id', $tenant->id)->where('category', 'billing')->count());
     }
 
     public function test_omni_search_and_deliveries_aggregate_operations_service_via_internal_http(): void

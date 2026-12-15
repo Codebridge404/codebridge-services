@@ -90,7 +90,7 @@ class AdminController extends Controller
     {
         $totalTenants = DB::table('tenants')->count();
         $activeTenants = DB::table('tenants')->where('status', 'active')->count();
-        $trialTenants = DB::table('tenants')->where('status', 'trial')->orWhereNotNull('trial_ends_at')->count();
+        $trialTenants = DB::table('tenants')->where('status', 'trial')->where('trial_ends_at', '>', now())->count();
 
         $totalUsers = DB::table('users')->count();
         $activeUsers = DB::table('users')->where('is_active', true)->count();
@@ -311,10 +311,9 @@ class AdminController extends Controller
         } elseif (in_array($callerRole, ['outlet_manager', 'supervisor', 'store_manager'], true)) {
             // Store Manager strictly limited to their own outlet
             $query->where('tu.tenant_id', $callerTenantId);
-            $callerOutletUuid = $context['outlet_uuid'] ?? $currentUser?->outlet_uuid;
-            if (!empty($callerOutletUuid)) {
-                $query->where('tuo.outlet_uuid', $callerOutletUuid);
-            }
+            $callerOutletUuid = $context['outlet_uuid'] ?? null;
+            abort_unless($callerOutletUuid, 403, 'An assigned outlet is required.');
+            $query->where('tuo.outlet_uuid', $callerOutletUuid)->where('tuo.is_active', true);
         } else {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized.'], 403);
         }

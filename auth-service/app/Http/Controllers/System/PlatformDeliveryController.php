@@ -6,16 +6,17 @@ use App\Http\Controllers\Controller;
 use App\Http\Controllers\Security\AuditLogController;
 use App\Models\Billing\SubscriptionPaymentWebhookEvent;
 use App\Models\System\PlatformDeliveryLog;
-use App\Services\Billing\PlatformSubscriptionPaymentService;
+use App\Services\Billing\PlatformBillingReminderService;
 use App\Services\InternalOperationsService;
 use App\Services\UserAuthorizationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class PlatformDeliveryController extends Controller
 {
     public function __construct(
-        protected PlatformSubscriptionPaymentService $billingService,
+        protected PlatformBillingReminderService $reminders,
         protected InternalOperationsService $operationsClient
     ) {}
 
@@ -94,6 +95,18 @@ class PlatformDeliveryController extends Controller
             ], 403);
         }
 
+        if (preg_match('/^ops-(\d+)$/D', $id, $match)) {
+            $response = $this->operationsClient->get('internal/deliveries/'.$match[1]);
+            if (! $response || $response->serverError()) {
+                return response()->json(['success' => false, 'message' => 'Operations delivery details are unavailable.'], 503);
+            }
+
+            return response()->json([
+                'success' => $response->successful(),
+                'data' => $response->json('data'),
+            ], $response->status());
+        }
+
         $delivery = $this->findDelivery($id);
         if (! $delivery) {
             return response()->json(['success' => false, 'message' => 'Delivery log not found.'], 404);
@@ -103,8 +116,7 @@ class PlatformDeliveryController extends Controller
     }
 
     /**
-     * Safely replay an inbound payment webhook (through normal verification & idempotency)
-     * or queue a retry for an outbound notification.
+     * Confirm a previously processed inbound event or retry a failed platform reminder.
      * POST /api/v1/super-admin/deliveries/{id}/replay
      */
     public function replay(Request $request, string $id): JsonResponse
@@ -135,76 +147,71 @@ class PlatformDeliveryController extends Controller
             return response()->json(['success' => false, 'message' => 'Delivery log not found.'], 404);
         }
 
-        $startedAt = microtime(true);
-
         if ($delivery->direction === 'inbound') {
-            $webhookEvent = ($delivery->source_table === 'subscription_payment_webhook_events' && $delivery->source_id)
-                ? SubscriptionPaymentWebhookEvent::with('providerAccount')->find($delivery->source_id)
-                : null;
-
-            if (! $webhookEvent || ! $webhookEvent->providerAccount || empty($webhookEvent->payload)) {
+            $delivery = $this->markProcessedWebhookDuplicate($delivery, (int) $actor->id);
+            if (! $delivery) {
                 return response()->json([
                     'success' => false,
                     'code' => 'REPLAY_REQUIRES_MANUAL_INVESTIGATION',
-                    'message' => 'Inbound event cannot be verified safely; manual investigation is required.',
+                    'message' => 'Request a signed redelivery from the provider or investigate the recorded event.',
                 ], 422);
             }
 
-            $result = $this->billingService->processWebhookEvent(
-                providerAccount: $webhookEvent->providerAccount,
-                eventId: $webhookEvent->event_id,
-                eventType: $webhookEvent->event_type,
-                payload: $webhookEvent->payload,
-                signature: $webhookEvent->signature
-            );
-
-            $latencyMs = (int) max(1, round((microtime(true) - $startedAt) * 1000));
-            $delivery->update([
-                'attempts' => $delivery->attempts + 1,
-                'latency_ms' => $latencyMs,
-                'status' => ($result['status'] ?? '') === 'rejected' ? 'failed' : 'replayed',
-                'last_error' => $result['reason'] ?? null,
-                'replayed_by' => $actor?->id,
-                'replayed_at' => now(),
-            ]);
-
+            $result = ['status' => 'duplicate', 'applied' => false, 'reason' => 'Webhook event already processed.'];
             $this->auditReplay($request, $actor, $delivery, $result);
 
             return response()->json([
                 'success' => true,
-                'message' => 'Inbound webhook replayed safely through idempotent verification.',
+                'message' => 'Inbound webhook was already processed.',
                 'data' => [
-                    'delivery' => $delivery->fresh(),
+                    'delivery' => $delivery,
                     'replay_result' => $result,
                 ],
             ]);
         }
 
-        // Outbound notification replay
-        $wasUnknown = $delivery->status === 'unknown';
-        $latencyMs = (int) max(1, round((microtime(true) - $startedAt) * 1000));
+        $delivery = $this->reminders->retry($delivery->id, (int) $actor->id);
+        if (! $delivery) {
+            return response()->json([
+                'success' => false,
+                'code' => 'REPLAY_REQUIRES_MANUAL_INVESTIGATION',
+                'message' => 'Only a failed, current platform billing reminder can be retried.',
+            ], 422);
+        }
 
-        $delivery->update([
-            'attempts' => $delivery->attempts + 1,
-            'latency_ms' => $latencyMs,
-            'status' => 'replayed',
-            'last_error' => null,
-            'replayed_by' => $actor?->id,
-            'replayed_at' => now(),
-        ]);
-
-        $this->auditReplay($request, $actor, $delivery, ['was_unknown' => $wasUnknown]);
+        $this->auditReplay($request, $actor, $delivery, ['status' => $delivery->status]);
+        $sent = $delivery->status === 'replayed';
 
         return response()->json([
-            'success' => true,
-            'message' => $wasUnknown
-                ? 'Outbound delivery replayed. Note: prior attempt had unknown status, so a duplicate message may occur.'
-                : 'Outbound delivery replayed successfully.',
+            'success' => $sent,
+            'message' => $sent ? 'Billing reminder delivered to the notification inbox.' : 'Billing reminder delivery failed.',
             'data' => [
-                'delivery' => $delivery->fresh(),
-                'duplicate_risk_warning' => $wasUnknown,
+                'delivery' => $delivery,
+                'duplicate_risk_warning' => false,
             ],
-        ]);
+        ], $sent ? 200 : 503);
+    }
+
+    private function markProcessedWebhookDuplicate(PlatformDeliveryLog $delivery, int $actorId): ?PlatformDeliveryLog
+    {
+        return DB::transaction(function () use ($delivery, $actorId) {
+            $locked = PlatformDeliveryLog::query()->where('direction', 'inbound')
+                ->where('source_table', 'subscription_payment_webhook_events')->lockForUpdate()->find($delivery->id);
+            $exists = $locked?->source_id && SubscriptionPaymentWebhookEvent::query()->whereKey($locked->source_id)
+                ->whereNotNull('signature')->whereIn('status', ['processed', 'ignored_duplicate'])->exists();
+            if (! $exists) {
+                return null;
+            }
+
+            $locked->update([
+                'status' => 'replayed',
+                'last_error' => null,
+                'replayed_by' => $actorId,
+                'replayed_at' => now(),
+            ]);
+
+            return $locked;
+        }, 3);
     }
 
     private function findDelivery(string $id): ?PlatformDeliveryLog

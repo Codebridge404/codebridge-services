@@ -74,6 +74,11 @@ class CouponController extends Controller
             ], 404);
         }
 
+        if (($coupon->starts_at && now()->lt($coupon->starts_at))
+            || ($coupon->usage_limit !== null && $coupon->used_count >= $coupon->usage_limit)) {
+            return response()->json(['status' => 'error', 'message' => 'This promo code is not currently available.'], 422);
+        }
+
         if (!empty($coupon->expires_at) && now()->gt($coupon->expires_at)) {
             return response()->json([
                 'status' => 'error',

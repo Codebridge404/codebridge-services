@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Payment\GenerateKhqrRequest;
 use App\Services\BakongService;
+use App\Services\PosBffService;
+use Illuminate\Http\JsonResponse;
 use App\Traits\ResolvesTenantContext;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -39,110 +41,26 @@ class PaymentController extends Controller
     /**
      * Generate KHQR for Dynamic Cashier Display or Customer-facing Tablet
      */
-    public function generateKhqr(GenerateKhqrRequest $request)
+    public function generateKhqr(GenerateKhqrRequest $request, PosBffService $pos)
     {
-        $tenantId = $this->getTenantId($request, true);
+        $this->getTenantId($request, true);
         $validated = $request->validated();
 
-        $amount = (float) $validated['amount'];
-        $currency = strtoupper($validated['currency'] ?? 'USD');
-        $billNumber = $validated['bill_number'] ?? ('BILL-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4)));
-
-        $customMerchantId = $validated['merchant_id'] ?? null;
-        $customMerchantName = $validated['merchant_name'] ?? null;
-        $customMerchantCity = $validated['merchant_city'] ?? null;
-        $customBankName = $validated['bank_name'] ?? null;
-
-        if (!$customMerchantId) {
-            $bankAccount = DB::table('bank_accounts')
-                ->when($tenantId !== 'all', fn ($q) => $q->where('tenant_id', $tenantId))
-                ->orderByDesc('id')
-                ->first();
-
-            if ($bankAccount && !empty($bankAccount->account_number)) {
-                $customMerchantId = $bankAccount->account_number;
-                if (!$customMerchantName && !empty($bankAccount->account_name)) {
-                    $customMerchantName = $bankAccount->account_name;
-                }
-                if (!$customBankName && !empty($bankAccount->bank_name)) {
-                    $customBankName = $bankAccount->bank_name;
-                }
-            }
-        }
-
-        $saleId = $validated['sale_id'] ?? null;
-        $effectiveTenantId = $tenantId === 'all' ? null : $tenantId;
-
-        if ($saleId !== null) {
-            $sale = DB::table('sales')->where('id', $saleId)->first();
-            if (!$sale) {
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'Referenced sale record not found.',
-                ], 404);
-            }
+        return DB::transaction(function () use ($request, $validated, $pos) {
+            $sale = DB::table('sales')->where('id', $validated['sale_id'])->lockForUpdate()->first();
+            abort_unless($sale, 404, 'Referenced sale record not found.');
             $this->authorizeTenantResource($sale->tenant_id, $request, 'Sale');
-            $effectiveTenantId = $effectiveTenantId ?? ($sale->tenant_id !== null ? (string) $sale->tenant_id : null);
-        } else {
-            $latestSale = DB::table('sales')
-                ->when($tenantId !== 'all', fn ($q) => $q->where('tenant_id', $tenantId))
-                ->orderByDesc('id')
-                ->first();
-            $saleId = $latestSale ? $latestSale->id : 0;
-        }
+            abort_unless($sale->tenant_id && $sale->grand_total > 0
+                && ! in_array($sale->status, ['voided', 'refunded', 'cancelled'], true)
+                && $sale->split_status !== 'split_parent', 422, 'This sale cannot be paid by KHQR.');
+            abort_if(DB::table('payments')->where('sale_id', $sale->id)->where('status', 'paid')->exists(), 422, 'This sale already has a settled payment.');
 
-        $payload = $this->bakongService->generateKhqrPayload(
-            $amount,
-            $currency,
-            $billNumber,
-            $customMerchantId,
-            $customMerchantName,
-            $customMerchantCity,
-            $customBankName
-        );
+            $data = $pos->attachOrReuseKhqrAttempt($sale, (string) $sale->tenant_id, [
+                'khqr_currency' => $sale->currency,
+            ]);
 
-        // Record Header Payment
-        $paymentId = DB::table('payments')->insertGetId([
-            'tenant_id' => $effectiveTenantId,
-            'sale_id' => $saleId,
-            'tender_type' => 'khqr',
-            'amount' => $amount,
-            'currency' => $currency,
-            'status' => 'pending',
-            'reference_number' => $billNumber,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
-
-        // Record Payment Attempt
-        $attemptId = DB::table('payment_attempts')->insertGetId([
-            'tenant_id' => $effectiveTenantId,
-            'payment_id' => $paymentId,
-            'merchant_reference' => $billNumber,
-            'provider_transaction_id' => $payload['md5'],
-            'amount' => $amount,
-            'currency' => $currency,
-            'status' => 'pending',
-            'raw_payload' => json_encode($payload),
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
-
-        return response()->json([
-            'status' => 'success',
-            'data' => [
-                'payment_id' => $paymentId,
-                'attempt_id' => $attemptId,
-                'merchant_reference' => $billNumber,
-                'md5' => $payload['md5'],
-                'khqr_string' => $payload['khqr_string'],
-                'amount' => $amount,
-                'currency' => $currency,
-                'khr_equivalent' => $payload['khr_equivalent'],
-                'merchant_name' => $payload['merchant_name'],
-                'merchant_city' => $payload['merchant_city'],
-            ],
-        ], 201);
+            return response()->json(['status' => 'success', 'data' => $data], 201);
+        }, 3);
     }
 
     /**
@@ -173,54 +91,7 @@ class PaymentController extends Controller
             ]);
         }
 
-        $hash = $request->input('hash')
-            ?? $request->query('hash')
-            ?? $request->input('short_hash')
-            ?? $request->query('short_hash')
-            ?? $request->input('transaction_hash')
-            ?? $request->query('transaction_hash');
-
-        $token = $request->header('X-Bakong-Token')
-            ?? $request->input('token')
-            ?? $request->query('token');
-
-        // Always verify against authoritative DB attempt amount & currency, never client input
-        $amount = (float) $attempt->amount;
-        $currency = strtoupper((string) ($attempt->currency ?? 'USD'));
-
-        if (!empty($hash)) {
-            $bakongRes = $this->bakongService->checkTransactionByHash((string) $hash, $token, $amount, $currency);
-        } else {
-            $md5Hash = (string) $attempt->provider_transaction_id;
-            $bakongRes = $this->bakongService->checkTransactionByMd5($md5Hash, $token);
-        }
-
-        $verified = $this->bakongResponseMatchesAttempt($bakongRes, $attempt);
-
-        if ($verified) {
-            DB::transaction(function () use ($attempt, $hash) {
-                $updated = DB::table('payment_attempts')
-                    ->where('id', $attempt->id)
-                    ->where('status', '!=', 'paid')
-                    ->update(array_filter([
-                        'status' => 'paid',
-                        'provider_transaction_id' => !empty($hash) ? (string) $hash : null,
-                        'updated_at' => now(),
-                    ], fn ($v) => $v !== null));
-
-                if ($updated) {
-                    DB::table('payments')->where('id', $attempt->payment_id)->update([
-                        'status' => 'paid',
-                        'updated_at' => now(),
-                    ]);
-                }
-            });
-
-            $attempt->status = 'paid';
-            if (!empty($hash)) {
-                $attempt->provider_transaction_id = (string) $hash;
-            }
-        }
+        [$attempt, $bakongRes] = $this->checkBoundAttempt($attempt);
 
         return response()->json([
             'status' => 'success',
@@ -258,34 +129,8 @@ class PaymentController extends Controller
             ], 422);
         }
 
-        $token = $request->header('X-Bakong-Token') ?? $request->input('token') ?? $request->query('token');
-        // Always enforce DB amount & currency; never accept client-forged confirmation flags or amounts
-        $amount = (float) $attempt->amount;
-        $currency = strtoupper((string) ($attempt->currency ?? 'USD'));
-
-        $bakongRes = $this->bakongService->checkTransactionByHash($hash, $token, $amount, $currency);
-        $isPaid = $this->bakongResponseMatchesAttempt($bakongRes, $attempt);
-
-        if ($isPaid) {
-            DB::transaction(function () use ($attempt, $hash) {
-                DB::table('payment_attempts')
-                    ->where('id', $attempt->id)
-                    ->where('status', '!=', 'paid')
-                    ->update([
-                        'status' => 'paid',
-                        'provider_transaction_id' => $hash,
-                        'updated_at' => now(),
-                    ]);
-
-                DB::table('payments')->where('id', $attempt->payment_id)->update([
-                    'status' => 'paid',
-                    'updated_at' => now(),
-                ]);
-            });
-
-            $attempt->status = 'paid';
-            $attempt->provider_transaction_id = $hash;
-        }
+        [$attempt, $bakongRes] = $this->checkBoundAttempt($attempt);
+        $isPaid = $attempt->status === 'paid';
 
         return response()->json([
             'status' => $isPaid ? 'success' : 'error',
@@ -294,6 +139,46 @@ class PaymentController extends Controller
             'bakong_verification' => $bakongRes,
             'attempt' => $attempt,
         ], $isPaid ? 200 : 422);
+    }
+
+    private function checkBoundAttempt(object $attempt): array
+    {
+        $response = ['paid' => $attempt->status === 'paid'];
+        $md5 = $this->attemptQrHash($attempt);
+        if ($attempt->status !== 'pending' || $md5 === null) {
+            return [$attempt, $response];
+        }
+
+        $response = $this->bakongService->checkTransactionByMd5($md5);
+        if (! $this->bakongResponseMatchesAttempt($response, $attempt)) {
+            return [$attempt, $response];
+        }
+
+        return DB::transaction(function () use ($attempt, $response, $md5) {
+            $locked = DB::table('payment_attempts')->where('id', $attempt->id)->lockForUpdate()->first();
+            if ($locked && $locked->status === 'pending' && $this->attemptQrHash($locked) === $md5
+                && (float) $locked->amount === (float) $attempt->amount && $locked->currency === $attempt->currency) {
+                $updated = DB::table('payments')->where('id', $locked->payment_id)->where('tenant_id', $locked->tenant_id)
+                    ->where('status', 'pending')->update(['status' => 'paid', 'updated_at' => now()]);
+                if ($updated) {
+                    DB::table('payment_attempts')->where('id', $locked->id)->update(['status' => 'paid', 'updated_at' => now()]);
+                    $locked->status = 'paid';
+                    $saleId = DB::table('payments')->where('id', $locked->payment_id)->value('sale_id');
+                    DB::table('sales')->where('id', $saleId)->where('tenant_id', $locked->tenant_id)
+                        ->whereIn('status', ['pending', 'bill_requested'])->update(['status' => 'completed', 'updated_at' => now()]);
+                }
+            }
+
+            return [$locked ?? $attempt, $response];
+        }, 3);
+    }
+
+    private function attemptQrHash(object $attempt): ?string
+    {
+        $qr = json_decode((string) $attempt->raw_payload, true);
+        $md5 = $qr['md5'] ?? $attempt->provider_transaction_id;
+
+        return is_string($md5) && preg_match('/^[a-f0-9]{32}$/iD', $md5) ? $md5 : null;
     }
 
     /**
@@ -344,213 +229,146 @@ class PaymentController extends Controller
     /**
      * ABA PayWay callback receiver (verifies HMAC when configured and redacts logs)
      */
-    public function abaCallback(Request $request)
+    public function abaCallback(Request $request): JsonResponse
     {
-        $secret = (string) (config('services.payments.aba_webhook_secret') ?? '');
-        $signatureHeader = $request->header('X-ABA-Signature')
-            ?? $request->header('X-PayWay-Signature')
-            ?? $request->header('X-Webhook-Signature');
-
-        if ($secret !== '' || $signatureHeader !== null) {
-            $expected = $secret !== '' ? hash_hmac('sha256', (string) $request->getContent(), $secret) : '';
-            if ($secret === '' || !is_string($signatureHeader) || !hash_equals($expected, trim($signatureHeader))) {
-                Log::warning('ABA PayWay webhook signature verification failed.', [
-                    'ip' => $request->ip(),
-                    'tran_id' => $request->input('tran_id'),
-                ]);
-
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'Invalid webhook signature.',
-                ], 401);
-            }
-        }
-
-        $safePayload = $request->except(['token', 'api_key', 'secret', 'password']);
-        Log::info('ABA PayWay callback received', [
-            'tran_id' => $safePayload['tran_id'] ?? null,
-            'status' => $safePayload['status'] ?? null,
-        ]);
+        $this->requireWebhookSignature($request, 'services.payments.aba_webhook_secret',
+            ['X-ABA-Signature', 'X-PayWay-Signature', 'X-Webhook-Signature']);
 
         return response()->json([
-            'status' => 'success',
-            'message' => 'Payment callback received',
-            'data' => $safePayload,
-        ]);
+            'status' => 'error',
+            'code' => 'ABA_SETTLEMENT_UNAVAILABLE',
+            'message' => 'ABA settlement is unavailable until provider verification is configured.',
+        ], 503);
     }
 
-    /**
-     * NBC Bakong KHQR Production Webhook Receiver
-     *
-     * Verifies HMAC webhook signature (when configured) and Bakong Open API status
-     * against authoritative DB payment attempt amount & currency before settling.
-     */
-    public function khqrWebhook(Request $request)
+    public function khqrWebhook(Request $request): JsonResponse
     {
-        $webhookSecret = (string) (config('services.bakong.webhook_secret') ?? '');
-        $signatureHeader = $request->header('X-Bakong-Signature')
-            ?? $request->header('X-Webhook-Signature');
-
-        if ($webhookSecret !== '' || $signatureHeader !== null) {
-            $expectedSig = $webhookSecret !== '' ? hash_hmac('sha256', (string) $request->getContent(), $webhookSecret) : '';
-            if ($webhookSecret === '' || !is_string($signatureHeader) || !hash_equals($expectedSig, trim($signatureHeader))) {
-                Log::warning('NBC Bakong KHQR webhook signature rejected.', [
-                    'ip' => $request->ip(),
-                ]);
-
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'Invalid webhook signature.',
-                ], 401);
-            }
-        }
-
-        $safePayload = $request->except(['token', 'api_key', 'secret', 'password']);
-
-        // Normalize fields across different Bakong webhook versions
-        $hash = trim((string) (
-            $request->input('hash')
-            ?? $request->input('transaction_hash')
-            ?? $request->input('data.hash')
-            ?? $request->input('external_transaction_id')
-            ?? ''
-        ));
-
-        $reference = trim((string) (
-            $request->input('merchant_reference')
-            ?? $request->input('bill_number')
-            ?? $request->input('reference')
-            ?? $request->input('data.merchantReference')
-            ?? $request->input('data.merchant_reference')
-            ?? $request->input('data.bill_number')
-            ?? $request->input('external_reference')
-            ?? ''
-        ));
-
-        Log::info('NBC Bakong KHQR Webhook received', [
-            'merchant_reference' => $reference ?: null,
-            'has_hash' => $hash !== '',
-            'ip' => $request->ip(),
+        $this->requireWebhookSignature($request, 'services.bakong.webhook_secret', ['X-Bakong-Signature', 'X-Webhook-Signature']);
+        $payload = $request->validate([
+            'hash' => ['nullable', 'string', 'max:100'],
+            'transaction_hash' => ['nullable', 'string', 'max:100'],
+            'external_transaction_id' => ['nullable', 'string', 'max:100'],
+            'merchant_reference' => ['nullable', 'string', 'max:100'],
+            'bill_number' => ['nullable', 'string', 'max:100'],
+            'reference' => ['nullable', 'string', 'max:100'],
+            'data.hash' => ['nullable', 'string', 'max:100'],
+            'data.merchantReference' => ['nullable', 'string', 'max:100'],
+            'data.bill_number' => ['nullable', 'string', 'max:100'],
         ]);
-
-        // Deduplication & Idempotency Key
-        $dedupKey = !empty($hash)
-            ? 'bakong_' . $hash
-            : (!empty($reference) ? 'bakong_ref_' . $reference : 'bakong_evt_' . md5(json_encode($safePayload)));
-
-        $existingEvent = DB::table('payment_webhook_events')
-            ->where('dedup_key', $dedupKey)
-            ->where('status', 'completed')
-            ->first();
-
-        if ($existingEvent) {
+        $hash = $payload['hash'] ?? $payload['transaction_hash'] ?? data_get($payload, 'data.hash') ?? $payload['external_transaction_id'] ?? null;
+        $reference = $payload['merchant_reference'] ?? $payload['bill_number'] ?? $payload['reference']
+            ?? data_get($payload, 'data.merchantReference') ?? data_get($payload, 'data.bill_number');
+        $dedupKey = 'bakong_'.hash('sha256', ($hash ?? '').'|'.($reference ?? ''));
+        $attempts = DB::table('payment_attempts')
+            ->when($reference !== null, fn ($query) => $query->where('merchant_reference', $reference),
+                fn ($query) => $query->where('provider_transaction_id', $hash ?: ''))
+            ->limit(2)->get();
+        if ($attempts->count() !== 1) {
             return response()->json([
-                'status' => 'success',
-                'message' => 'NBC Bakong KHQR webhook already processed (idempotent).',
-                'data' => [
-                    'dedup_key' => $dedupKey,
-                    'settled' => true,
-                    'processed_at' => $existingEvent->processed_at,
-                ],
-            ], 200);
+                'status' => 'error', 'message' => 'No unique payment attempt matches this delivery.',
+                'data' => ['settled' => false],
+            ], 422);
         }
 
-        // Locate internal payment attempt & payment record
-        $attempt = null;
-        if (!empty($reference)) {
-            $attempt = DB::table('payment_attempts')->where('merchant_reference', $reference)->first();
-        }
-        if (!$attempt && !empty($hash)) {
-            $attempt = DB::table('payment_attempts')->where('provider_transaction_id', $hash)->first();
-        }
-        if (!$attempt && is_numeric($reference)) {
-            $attempt = DB::table('payment_attempts')->where('id', $reference)->orWhere('payment_id', $reference)->first();
-        }
+        $attempt = $attempts->first();
+        $eventId = DB::transaction(function () use ($attempt, $dedupKey, $hash, $reference) {
+            DB::table('payment_attempts')->where('id', $attempt->id)->lockForUpdate()->first();
+            $existing = DB::table('payment_webhook_events')->where('payment_attempt_id', $attempt->id)
+                ->where('dedup_key', $dedupKey)->value('id');
 
-        $payment = null;
-        if ($attempt) {
-            $payment = DB::table('payments')->where('id', $attempt->payment_id)->first();
-        } elseif (!empty($reference)) {
-            $payment = DB::table('payments')->where('reference_number', $reference)->first();
-            if ($payment) {
-                $attempt = DB::table('payment_attempts')->where('payment_id', $payment->id)->first();
-            }
-        }
-
-        // Never allow client-forged flags (force_settle/force_confirm) or raw status strings to settle a payment.
-        // Require a matching internal attempt/payment and server-side verification with NBC Bakong Open API.
-        $bakongRes = null;
-        $isPaid = false;
-
-        if ($attempt) {
-            $verifyAmount = (float) $attempt->amount;
-            $verifyCurr = strtoupper((string) ($attempt->currency ?? $payment->currency ?? 'USD'));
-
-            if ($hash !== '') {
-                $bakongRes = $this->bakongService->checkTransactionByHash($hash, null, $verifyAmount, $verifyCurr);
-            } elseif (!empty($attempt->provider_transaction_id)) {
-                $bakongRes = $this->bakongService->checkTransactionByMd5((string) $attempt->provider_transaction_id, null);
-            }
-
-            if ($bakongRes !== null) {
-                $isPaid = $this->bakongResponseMatchesAttempt($bakongRes, $attempt);
-            }
-        }
-
-        DB::transaction(function () use ($isPaid, $attempt, $payment, $hash, $dedupKey, $safePayload, $bakongRes) {
-            if ($isPaid && $attempt) {
-                DB::table('payment_attempts')->where('id', $attempt->id)->update([
-                    'status' => 'paid',
-                    'provider_transaction_id' => $hash !== '' ? $hash : $attempt->provider_transaction_id,
-                    'updated_at' => now(),
-                ]);
-
-                if ($payment) {
-                    DB::table('payments')->where('id', $payment->id)->update([
-                        'status' => 'paid',
-                        'updated_at' => now(),
-                    ]);
-
-                    if (!empty($payment->sale_id)) {
-                        DB::table('sales')->where('id', $payment->sale_id)->update([
-                            'status' => 'completed',
-                            'updated_at' => now(),
-                        ]);
-                    }
-                }
-            }
-
-            $tId = $attempt->tenant_id ?? $payment->tenant_id ?? null;
-            DB::table('payment_webhook_events')->insert([
-                'tenant_id' => (!empty($tId) && is_numeric($tId)) ? (int) $tId : null,
-                'payment_attempt_id' => $attempt?->id,
+            return $existing ?? DB::table('payment_webhook_events')->insertGetId([
+                'tenant_id' => $attempt->tenant_id,
+                'payment_attempt_id' => $attempt->id,
                 'dedup_key' => $dedupKey,
                 'event_type' => 'bakong_khqr_webhook',
-                'status' => $isPaid ? 'completed' : 'failed',
-                'verified_payload' => json_encode($safePayload),
+                'status' => 'received',
+                'verified_payload' => json_encode(['hash' => $hash, 'merchant_reference' => $reference]),
                 'received_at' => now(),
-                'processed_at' => $isPaid ? now() : null,
-                'attempts' => 1,
-                'last_error' => $isPaid ? null : ($bakongRes['response_message'] ?? 'Payment transaction unverified'),
                 'created_at' => now(),
                 'updated_at' => now(),
             ]);
-        });
+        }, 3);
+        $result = $this->verifyBakongDelivery((int) $eventId);
 
         return response()->json([
             'status' => 'success',
-            'message' => $isPaid
-                ? 'NBC Bakong KHQR transaction verified and sale auto-settled successfully.'
-                : 'NBC Bakong KHQR webhook received; transaction pending verification.',
-            'data' => [
-                'settled' => $isPaid,
-                'transaction_hash' => $hash ?: null,
-                'merchant_reference' => $reference ?: null,
-                'payment_id' => $payment?->id,
-                'sale_id' => $payment?->sale_id,
-                'bakong_verification' => $bakongRes,
-            ],
-        ], $isPaid ? 200 : 202);
+            'message' => $result['settled'] ? 'NBC Bakong KHQR transaction verified.' : 'NBC Bakong KHQR transaction pending verification.',
+            'data' => array_merge($result, [
+                'transaction_hash' => $hash,
+                'merchant_reference' => $reference,
+                'payment_id' => $attempt->payment_id,
+            ]),
+        ], $result['settled'] ? 200 : 202);
+    }
+
+    public function verifyBakongDelivery(int $eventId): array
+    {
+        $event = DB::table('payment_webhook_events')->where('id', $eventId)->first();
+        if (! $event || $event->event_type !== 'bakong_khqr_webhook' || ! $event->payment_attempt_id) {
+            return ['settled' => false, 'applied' => false];
+        }
+        $attempt = DB::table('payment_attempts')->where('id', $event->payment_attempt_id)
+            ->where('tenant_id', $event->tenant_id)->first();
+        if (! $attempt) {
+            return ['settled' => false, 'applied' => false];
+        }
+        if ($event->status === 'completed' || ($event->status === 'processed' && $attempt->status === 'paid')) {
+            return ['settled' => true, 'applied' => false];
+        }
+
+        // Verify the server-created QR against the provider, independent of the submitted transaction identifier.
+        $md5 = $this->attemptQrHash($attempt);
+        $verified = $md5 !== null && $this->bakongResponseMatchesAttempt($this->bakongService->checkTransactionByMd5($md5), $attempt);
+
+        return DB::transaction(function () use ($event, $attempt, $verified, $md5) {
+            $locked = DB::table('payment_attempts')->where('id', $attempt->id)->lockForUpdate()->first();
+            $delivery = DB::table('payment_webhook_events')->where('id', $event->id)->lockForUpdate()->first();
+            $payment = $locked ? DB::table('payments')->where('id', $locked->payment_id)
+                ->where('tenant_id', $event->tenant_id)->lockForUpdate()->first() : null;
+            if (! $delivery || ! $payment) {
+                return ['settled' => false, 'applied' => false];
+            }
+            if ($locked->status === 'paid' && $payment->status === 'paid') {
+                DB::table('payment_webhook_events')->where('id', $event->id)->update([
+                    'status' => 'completed', 'processed_at' => now(), 'updated_at' => now(),
+                ]);
+
+                return ['settled' => true, 'applied' => false];
+            }
+            $applied = $verified && $this->attemptQrHash($locked) === $md5
+                && (float) $locked->amount === (float) $attempt->amount && $locked->currency === $attempt->currency
+                && $locked->status === 'pending' && $payment->status === 'pending';
+            if ($applied) {
+                DB::table('payment_attempts')->where('id', $locked->id)->update(['status' => 'paid', 'updated_at' => now()]);
+                DB::table('payments')->where('id', $payment->id)->update(['status' => 'paid', 'updated_at' => now()]);
+                DB::table('sales')->where('id', $payment->sale_id)->where('tenant_id', $event->tenant_id)
+                    ->whereIn('status', ['pending', 'bill_requested'])->update(['status' => 'completed', 'updated_at' => now()]);
+            }
+
+            DB::table('payment_webhook_events')->where('id', $event->id)->update([
+                'status' => $applied ? 'completed' : 'failed',
+                'processed_at' => $applied ? now() : null,
+                'attempts' => $delivery->attempts + 1,
+                'last_error' => $applied ? null : 'Payment transaction not verified.',
+                'updated_at' => now(),
+            ]);
+
+            return ['settled' => $applied, 'applied' => $applied];
+        }, 3);
+    }
+
+    private function requireWebhookSignature(Request $request, string $configKey, array $headers): void
+    {
+        $secret = (string) config($configKey, '');
+        abort_if(trim($secret) === '', 503, 'Payment callback verification is unavailable.');
+        $signature = null;
+        foreach ($headers as $header) {
+            $signature ??= $request->header($header);
+        }
+        abort_unless(is_string($signature) && hash_equals(
+            hash_hmac('sha256', $request->getContent(), $secret),
+            strtolower(trim($signature)),
+        ), 401, 'Invalid webhook signature.');
     }
 
     /**
@@ -563,7 +381,12 @@ class PaymentController extends Controller
         }
 
         $data = is_array($bakongRes['data'] ?? null) ? $bakongRes['data'] : [];
-        if (isset($data['amount']) && is_numeric($data['amount'])) {
+        if (! isset($data['amount'], $data['currency']) || ! is_numeric($data['amount'])
+            || ! is_string($data['currency']) || $data['currency'] === '') {
+            return false;
+        }
+
+        if (is_numeric($data['amount'])) {
             if (abs((float) $data['amount'] - (float) $attempt->amount) >= 0.01) {
                 Log::warning('Bakong verification amount mismatch rejected.', [
                     'attempt_id' => $attempt->id,

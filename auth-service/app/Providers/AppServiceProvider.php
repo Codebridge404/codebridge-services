@@ -93,6 +93,15 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(SecurityEvent::class, SecurityEventPolicy::class);
         Gate::policy(SaasSubscription::class, SaasSubscriptionPolicy::class);
 
+        Gate::define('crm.leads.manage', static function (User $user): bool {
+            $context = request()->attributes->get('auth_context', []);
+            $permissions = $context['permissions'] ?? [];
+
+            return ($context['authorized'] ?? false) === true
+                && ($context['user_id'] ?? null) === (int) $user->getAuthIdentifier()
+                && (in_array('*', $permissions, true) || in_array('crm.leads.manage', $permissions, true));
+        });
+
         if (! $this->app->bound('_telemetry_db_listener_registered')) {
             $this->app->instance('_telemetry_db_listener_registered', true);
 

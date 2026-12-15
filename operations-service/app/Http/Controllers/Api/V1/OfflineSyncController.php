@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Services\PosPricing;
 use App\Models\OfflineSyncConflict;
 use App\Services\TenantAuthorizationService;
 use App\Support\TenantCatalogCache;
@@ -105,7 +106,8 @@ class OfflineSyncController extends Controller
 
         foreach ($productIds as $pid) {
             $product = $productsById->get($pid);
-            if ($product && $tenantId !== null && $product->tenant_id !== null && (string) $product->tenant_id !== (string) $tenantId) {
+            abort_unless($product && $product->is_active, 422, 'An offline product is missing or inactive.');
+            if ($tenantId !== null && (string) $product->tenant_id !== (string) $tenantId) {
                 abort(403, "Unauthorized: Product #{$pid} belongs to another organization.");
             }
         }
@@ -155,6 +157,7 @@ class OfflineSyncController extends Controller
                 $tenantId,
                 $txOutletId,
                 $txRegisterId,
+                $productsById,
                 $offlineId,
                 &$syncedCount,
                 &$conflictCount,
@@ -167,12 +170,14 @@ class OfflineSyncController extends Controller
                 $subtotal = 0;
                 foreach ($tx['items'] as $item) {
                     $qty = (float) $item['quantity'];
-                    $unitPrice = (float) $item['price'];
-                    $subtotal += ($qty * $unitPrice);
+                    $unitPrice = (float) $productsById->get($item['id'])->selling_price;
+                    $subtotal += round($qty * $unitPrice, 2);
                 }
 
-                $taxAmount = round($subtotal * 0.10, 2);
-                $grandTotal = $subtotal + $taxAmount;
+                $settings = DB::table('outlets')->where('id', $outletId)->first()?->terminal_settings;
+                [$taxAmount, $grandTotal] = PosPricing::totals($subtotal, 0, $settings);
+                $tenderTotal = collect($tx['tenders'])->sum(fn ($tender) => (float) ($tender['amount'] ?? (count($tx['tenders']) === 1 ? $grandTotal : 0)));
+                abort_unless(round($tenderTotal, 2) === $grandTotal, 422, 'Offline tenders do not match the server-calculated sale total.');
 
                 // Insert Sale Record (always tenant-scoped)
                 $saleId = DB::table('sales')->insertGetId([
@@ -186,7 +191,8 @@ class OfflineSyncController extends Controller
                     'subtotal' => $subtotal,
                     'tax_total' => $taxAmount,
                     'grand_total' => $grandTotal,
-                    'status' => 'completed',
+                    'status' => collect($tx['tenders'])->contains(fn ($tender) => strtolower((string) ($tender['tender_type'] ?? 'cash')) !== 'cash')
+                        ? 'pending' : 'completed',
                     'created_at' => $offlineCreatedAt,
                     'updated_at' => now(),
                 ]);
@@ -195,10 +201,11 @@ class OfflineSyncController extends Controller
 
                 foreach ($tx['items'] as $item) {
                     $productId = $item['id'];
-                    $productName = $item['name'];
+                    $product = $productsById->get($productId);
+                    $productName = $product->name;
                     $qty = (float) $item['quantity'];
-                    $unitPrice = (float) $item['price'];
-                    $lineSubtotal = $qty * $unitPrice;
+                    $unitPrice = (float) $product->selling_price;
+                    $lineSubtotal = round($qty * $unitPrice, 2);
                     $variantId = $item['variant_id'] ?? null;
 
                     // Insert Sale Line (tenant-scoped)
@@ -219,6 +226,7 @@ class OfflineSyncController extends Controller
                     $balance = DB::table('inventory_balances')
                         ->where('outlet_id', $outletId)
                         ->where('product_id', $productId)
+                        ->where('variant_id', $variantId)
                         ->when($tenantId !== null, fn ($q) => $q->where('tenant_id', $tenantId))
                         ->lockForUpdate()
                         ->first();
@@ -274,7 +282,11 @@ class OfflineSyncController extends Controller
                     if ($balance) {
                         DB::table('inventory_balances')
                             ->where('id', $balance->id)
-                            ->decrement('on_hand', $qty);
+                            ->update([
+                                'on_hand' => $currentOnHand - $qty,
+                                'available' => $currentOnHand - $qty - (float) $balance->reserved,
+                                'updated_at' => now(),
+                            ]);
                     } else {
                         DB::table('inventory_balances')->insert([
                             'tenant_id' => $tenantId,
@@ -307,13 +319,14 @@ class OfflineSyncController extends Controller
 
                 // Insert Payment Tenders (tenant-scoped)
                 foreach ($tx['tenders'] as $t) {
+                    $tenderType = strtolower((string) ($t['tender_type'] ?? 'cash'));
                     DB::table('payments')->insert([
                         'tenant_id' => $tenantId,
                         'sale_id' => $saleId,
-                        'tender_type' => $t['tender_type'] ?? 'cash',
-                        'amount' => (float) ($t['amount'] ?? $grandTotal),
+                        'tender_type' => $tenderType,
+                        'amount' => (float) ($t['amount'] ?? (count($tx['tenders']) === 1 ? $grandTotal : 0)),
                         'currency' => 'USD',
-                        'status' => 'paid',
+                        'status' => $tenderType === 'cash' ? 'paid' : 'pending',
                         'reference_number' => 'SYNC-' . strtoupper(substr(uniqid(), -6)),
                         'created_at' => $offlineCreatedAt,
                         'updated_at' => now(),

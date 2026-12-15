@@ -39,7 +39,7 @@ class RoleController extends Controller
         $currentUser = $request->user();
         $query = DB::table('roles');
 
-        if ($currentUser && !UserAuthorizationService::isSuperAdmin($currentUser) && !empty($currentUser->tenant_id)) {
+        if ($currentUser && !UserAuthorizationService::hasPlatformSuperAdminRole($currentUser) && !empty($currentUser->tenant_id)) {
             $query->where(function ($q) use ($currentUser) {
                 $q->whereNull('company_id')->orWhere('company_id', $currentUser->tenant_id);
             });
@@ -72,7 +72,7 @@ class RoleController extends Controller
         $this->authorize('create', Role::class);
 
         $currentUser = $request->user();
-        $isSuperAdmin = UserAuthorizationService::isSuperAdmin($currentUser);
+        $isSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($currentUser);
         $slug = \Illuminate\Support\Str::slug($request->name, '_');
 
         if ($slug === 'super_admin' && !$isSuperAdmin) {
@@ -109,16 +109,13 @@ class RoleController extends Controller
             $insertData['parent_role'] = $parentRole;
         }
 
-        $id = DB::table('roles')->insertGetId($insertData);
+        $permissionIds = $this->assignablePermissions($request);
+        $id = DB::transaction(function () use ($insertData, $permissionIds) {
+            $role = Role::create($insertData);
+            $role->permissions()->sync($permissionIds);
 
-        if ($request->has('permission_ids') && is_array($request->permission_ids)) {
-            foreach ($request->permission_ids as $permId) {
-                DB::table('role_permissions')->insert([
-                    'role_id' => $id,
-                    'permission_id' => $permId,
-                ]);
-            }
-        }
+            return $role->id;
+        });
 
         return response()->json([
             'success' => true,
@@ -177,7 +174,7 @@ class RoleController extends Controller
         $this->authorize('update', $roleModel);
 
         $currentUser = $request->user();
-        if ($currentUser && !UserAuthorizationService::isSuperAdmin($currentUser) && !empty($currentUser->tenant_id)) {
+        if ($currentUser && !UserAuthorizationService::hasPlatformSuperAdminRole($currentUser) && !empty($currentUser->tenant_id)) {
             if ($role->company_id && $role->company_id != $currentUser->tenant_id) {
                 return response()->json(['success' => false, 'message' => 'Unauthorized to modify role for another organization.'], 403);
             }
@@ -191,20 +188,13 @@ class RoleController extends Controller
             $updateData['description'] = $request->description;
         }
 
-        DB::table('roles')->where('id', $id)->update($updateData);
-
-        if ($request->has('permission_ids')) {
-            DB::table('role_permissions')->where('role_id', $id)->delete();
-
-            if (is_array($request->permission_ids)) {
-                foreach ($request->permission_ids as $permId) {
-                    DB::table('role_permissions')->insert([
-                        'role_id' => $id,
-                        'permission_id' => $permId,
-                    ]);
-                }
+        $permissionIds = $request->has('permission_ids') ? $this->assignablePermissions($request) : null;
+        DB::transaction(function () use ($roleModel, $updateData, $permissionIds) {
+            DB::table('roles')->where('id', $roleModel->id)->update($updateData);
+            if ($permissionIds !== null) {
+                $roleModel->permissions()->sync($permissionIds);
             }
-        }
+        });
 
         return response()->json([
             'success' => true,
@@ -231,7 +221,7 @@ class RoleController extends Controller
         $this->authorize('delete', $roleModel);
 
         $currentUser = $request->user();
-        if ($currentUser && !UserAuthorizationService::isSuperAdmin($currentUser) && !empty($currentUser->tenant_id)) {
+        if ($currentUser && !UserAuthorizationService::hasPlatformSuperAdminRole($currentUser) && !empty($currentUser->tenant_id)) {
             if ($role->company_id && $role->company_id != $currentUser->tenant_id) {
                 return response()->json(['success' => false, 'message' => 'Unauthorized to delete role for another organization.'], 403);
             }
@@ -244,5 +234,17 @@ class RoleController extends Controller
             'success' => true,
             'message' => 'Custom role deleted successfully.',
         ]);
+    }
+    private function assignablePermissions(Request $request): array
+    {
+        $permissionIds = array_values(array_unique($request->input('permission_ids') ?? []));
+        if (! UserAuthorizationService::hasPlatformSuperAdminRole($request->user())) {
+            $reserved = DB::table('permissions')->whereIn('id', $permissionIds)
+                ->where(fn ($query) => $query->whereRaw("LOWER(slug) LIKE 'platform.%'")
+                    ->orWhereRaw("LOWER(name) LIKE 'platform.%'"))->exists();
+            abort_if($reserved, 403, 'Only platform administrators may assign platform permissions.');
+        }
+
+        return $permissionIds;
     }
 }

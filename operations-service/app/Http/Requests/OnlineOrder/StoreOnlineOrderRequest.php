@@ -14,6 +14,7 @@ class StoreOnlineOrderRequest extends FormRequest
     public function rules(): array
     {
         return [
+            'idempotency_key' => ['nullable', 'string', 'max:128'],
             'customer_name' => ['required', 'string', 'max:255'],
             'customer_phone' => ['required', 'string', 'max:50'],
             'delivery_type' => ['required', 'string', 'in:pickup,delivery'],

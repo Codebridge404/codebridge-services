@@ -44,7 +44,7 @@ class SharedSecurityStateReader
 
     public static function sharedStore(): ?Repository
     {
-        if (! config('cache.stores.revocation.enabled', false) && config('cache.default') !== 'redis') {
+        if (! self::requiresSharedStore()) {
             return null;
         }
 
@@ -53,6 +53,11 @@ class SharedSecurityStateReader
         } catch (\Throwable) {
             return null;
         }
+    }
+
+    private static function requiresSharedStore(): bool
+    {
+        return (bool) config('cache.stores.revocation.enabled', false) || config('cache.default') === 'redis';
     }
 
     /**
@@ -70,11 +75,8 @@ class SharedSecurityStateReader
             default => null,
         };
 
-        $storeFailed = false;
         $shared = self::sharedStore();
-        if (! $shared && (bool) config('cache.stores.revocation.enabled', false)) {
-            $storeFailed = true;
-        }
+        $sharedFailed = $shared === null && self::requiresSharedStore();
 
         if ($shared && $key) {
             try {
@@ -83,64 +85,49 @@ class SharedSecurityStateReader
                     return ['found' => true, 'unavailable' => false, 'data' => $val];
                 }
             } catch (\Throwable) {
-                $storeFailed = true;
+                $sharedFailed = true;
             }
         }
 
-        if ($key) {
+        // Once shared verification fails, only Auth can confirm the current state.
+        $cacheFailed = false;
+        if (! $sharedFailed && $key) {
             try {
                 $local = Cache::get($key);
                 if (is_array($local)) {
                     return ['found' => true, 'unavailable' => false, 'data' => $local];
                 }
             } catch (\Throwable) {
-                $storeFailed = true;
+                $cacheFailed = true;
             }
         }
 
-        if ($legacyKey !== null) {
-            $legacy = self::readRawKey($legacyKey);
-            if ($legacy !== null) {
-                return ['found' => true, 'unavailable' => false, 'data' => is_array($legacy) ? $legacy : ['legacy' => $legacy]];
+        if (! $sharedFailed && $legacyKey !== null) {
+            try {
+                $legacy = $shared?->get($legacyKey) ?? Cache::get($legacyKey);
+                if ($legacy !== null) {
+                    return ['found' => true, 'unavailable' => false, 'data' => is_array($legacy) ? $legacy : ['legacy' => $legacy]];
+                }
+            } catch (\Throwable) {
+                $cacheFailed = true;
             }
         }
 
-        // Attempt authenticated recovery from auth-service when configured
+        $storeFailed = $sharedFailed || $cacheFailed;
         if ($storeFailed || config('services.auth.verify_via_http', false)) {
             $recovered = self::fetchFromAuthority($entityType, $entityId);
             if (is_array($recovered)) {
                 if ($key) {
-                    self::cacheRecovered($key, $recovered);
+                    self::cacheRecovered($key, $recovered, $storeFailed ? null : $shared);
                 }
 
                 return ['found' => true, 'unavailable' => false, 'data' => $recovered];
             }
         }
 
-        // Fail closed when shared revocation store was explicitly enabled but is unreachable and authority failed
-        $requiresFailClosed = $storeFailed && (bool) config('cache.stores.revocation.enabled', false);
+        $requiresFailClosed = $storeFailed && self::requiresSharedStore();
 
         return ['found' => false, 'unavailable' => $requiresFailClosed, 'data' => null];
-    }
-
-    public static function readRawKey(string $key): mixed
-    {
-        $shared = self::sharedStore();
-        if ($shared) {
-            try {
-                $val = $shared->get($key);
-                if ($val !== null) {
-                    return $val;
-                }
-            } catch (\Throwable) {
-            }
-        }
-
-        try {
-            return Cache::get($key);
-        } catch (\Throwable) {
-            return null;
-        }
     }
 
     /**
@@ -173,14 +160,13 @@ class SharedSecurityStateReader
     /**
      * @param  array<string, mixed>  $data
      */
-    protected static function cacheRecovered(string $key, array $data): void
+    protected static function cacheRecovered(string $key, array $data, ?Repository $shared): void
     {
         try {
             Cache::put($key, $data, self::TTL_SECONDS);
         } catch (\Throwable) {
         }
 
-        $shared = self::sharedStore();
         if ($shared) {
             try {
                 $shared->put($key, $data, self::TTL_SECONDS);

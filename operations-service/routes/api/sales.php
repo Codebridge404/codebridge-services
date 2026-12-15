@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Route;
 | Public E-Commerce Online Order Creation
 |--------------------------------------------------------------------------
 */
-Route::post('/online-orders', [OnlineOrderController::class, 'store']);
+Route::post('/online-orders', [OnlineOrderController::class, 'store'])->middleware('throttle:20,1');
 
 /*
 |--------------------------------------------------------------------------
@@ -25,12 +25,12 @@ Route::post('/online-orders', [OnlineOrderController::class, 'store']);
 Route::middleware(['auth:sanctum', 'module:pos'])->group(function () {
     Route::middleware('role:organization,organization_owner,owner,cashier,supervisor,outlet_manager,admin,super_admin,accountant,inventory_clerk,employee')->group(function () {
         Route::get('/sales', [CheckoutController::class, 'index']);
-        Route::post('/sales', [CheckoutController::class, 'store']);
-        Route::post('/sales/sync', [OfflineSyncController::class, 'sync']);
-        Route::post('/offline-sync', [OfflineSyncController::class, 'sync']);
+        Route::post('/sales', [CheckoutController::class, 'store'])->middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,cashier');
+        Route::post('/sales/sync', [OfflineSyncController::class, 'sync'])->middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,cashier');
+        Route::post('/offline-sync', [OfflineSyncController::class, 'sync'])->middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,cashier');
         Route::get('/offline-sync/conflicts', [OfflineSyncController::class, 'conflicts']);
         Route::get('/offline-sync/conflicts/{id}', [OfflineSyncController::class, 'showConflict']);
-        Route::patch('/offline-sync/conflicts/{id}/resolve', [OfflineSyncController::class, 'resolveConflict']);
+        Route::patch('/offline-sync/conflicts/{id}/resolve', [OfflineSyncController::class, 'resolveConflict'])->middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor');
         Route::get('/sales/{id}/receipt', [ReceiptController::class, 'show']);
         Route::get('/sales/{id}/receipt/html', [ReceiptController::class, 'html']);
         Route::post('/sales/{id}/send-receipt', [ReceiptController::class, 'sendDigitalReceipt']);
@@ -50,8 +50,8 @@ Route::middleware(['auth:sanctum', 'module:pos'])->group(function () {
         Route::get('/tables', [TableController::class, 'index']);
         Route::post('/tables', [TableController::class, 'store']);
         Route::patch('/tables/{id}/status', [TableController::class, 'updateStatus']);
-        Route::post('/sales/split-bill', [CheckoutController::class, 'splitBill']);
-        Route::post('/tables/{id}/split-bill', [CheckoutController::class, 'splitBill']);
+        Route::post('/sales/split-bill', [CheckoutController::class, 'splitBill'])->middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,cashier');
+        Route::post('/tables/{id}/split-bill', [CheckoutController::class, 'splitBill'])->middleware('role:organization,organization_owner,owner,admin,super_admin,outlet_manager,supervisor,cashier');
 
         Route::get('/online-orders', [OnlineOrderController::class, 'index']);
         Route::patch('/online-orders/{id}/status', [OnlineOrderController::class, 'updateStatus']);

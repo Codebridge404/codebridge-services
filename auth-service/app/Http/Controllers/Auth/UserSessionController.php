@@ -76,12 +76,12 @@ class UserSessionController extends Controller
 
         // Search device, IP, or location
         if ($request->filled('search')) {
-            $search = '%' . trim($request->input('search')) . '%';
+            $search = \App\Support\SchemaGuard::containsLikePattern($request->input('search'));
             $query->where(function ($q) use ($search) {
-                $q->where('device_name', 'like', $search)
-                    ->orWhere('ip_address', 'like', $search)
-                    ->orWhere('location', 'like', $search)
-                    ->orWhere('user_agent', 'like', $search);
+                $q->whereRaw("LOWER(device_name) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(ip_address) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(location) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(user_agent) LIKE ? ESCAPE '!'", [$search]);
             });
         }
 
