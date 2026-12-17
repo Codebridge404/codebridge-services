@@ -9,11 +9,11 @@
 namespace App\Http\Controllers\Internal;
 
 use App\Http\Controllers\Controller;
+use App\Services\Finance\FinanceLedgerService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
-use Illuminate\Support\Str;
 
 class InternalHrmSyncController extends Controller
 {
@@ -54,36 +54,76 @@ class InternalHrmSyncController extends Controller
         ]);
 
         $voucherRef = 'PAY-'.strtoupper(substr(str_replace('-', '', $validated['payroll_run_uuid']), 0, 10));
+        $tenantId = (string) $validated['tenant_id'];
+        $payDate = $validated['pay_date'] ?: now()->toDateString();
+        $gross = round((float) $validated['total_gross'], 2);
+        $net = round((float) $validated['total_net'], 2);
+        $nssfEmp = round((float) ($validated['total_nssf_employer'] ?? 0), 2);
+        $totalEmployerCost = round($gross + $nssfEmp, 2);
 
         if (Schema::hasTable('expenses')) {
-            $totalEmployerCost = round((float) $validated['total_gross'] + (float) ($validated['total_nssf_employer'] ?? 0), 2);
-            $payload = [
-                'tenant_id' => (string) $validated['tenant_id'],
-                'title' => 'Payroll: '.$validated['label'],
-                'category' => 'payroll',
-                'amount' => $totalEmployerCost,
-                'currency' => $validated['currency'],
-                'expense_date' => $validated['pay_date'] ?: now()->toDateString(),
-                'notes' => "Voucher {$voucherRef} | Net: {$validated['total_net']} | Gross: {$validated['total_gross']}",
-                'created_at' => now(),
-                'updated_at' => now(),
-            ];
-            if (Schema::hasColumn('expenses', 'uuid')) {
-                $payload['uuid'] = (string) Str::uuid();
+            $exists = DB::table('expenses')
+                ->where('tenant_id', $tenantId)
+                ->where('expense_ref', $voucherRef)
+                ->exists();
+            if (! $exists) {
+                DB::table('expenses')->insert([
+                    'tenant_id' => $tenantId,
+                    'expense_ref' => $voucherRef,
+                    'category' => 'payroll',
+                    'description' => "Payroll: {$validated['label']} | Net: {$net} | Gross: {$gross}",
+                    'amount' => $totalEmployerCost,
+                    'date_paid' => $payDate,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
             }
-            if (Schema::hasColumn('expenses', 'reference_number')) {
-                $payload['reference_number'] = $voucherRef;
+        }
+
+        $journalId = null;
+        if (Schema::hasTable('finance_journals') && Schema::hasTable('finance_accounts') && $totalEmployerCost > 0) {
+            try {
+                $salExp = FinanceLedgerService::getAccountIdByCode($tenantId, '6010');
+                $nssfExp = FinanceLedgerService::getAccountIdByCode($tenantId, '6020');
+                $salPay = FinanceLedgerService::getAccountIdByCode($tenantId, '2200');
+                $taxPay = FinanceLedgerService::getAccountIdByCode($tenantId, '2110');
+                $nssfPay = FinanceLedgerService::getAccountIdByCode($tenantId, '2120');
+
+                $lines = [['account_id' => $salExp, 'debit' => $gross, 'credit' => 0, 'description' => "Gross Payroll: {$validated['label']}"]];
+                if ($nssfEmp > 0) {
+                    $lines[] = ['account_id' => $nssfExp, 'debit' => $nssfEmp, 'credit' => 0, 'description' => 'NSSF Employer'];
+                }
+                if ($net > 0) {
+                    $lines[] = ['account_id' => $salPay, 'debit' => 0, 'credit' => $net, 'description' => 'Net Salaries Payable'];
+                }
+                $withheld = round($gross - $net, 2);
+                if ($withheld > 0) {
+                    $lines[] = ['account_id' => $taxPay, 'debit' => 0, 'credit' => $withheld, 'description' => 'Tax & Deductions Payable'];
+                }
+                if ($nssfEmp > 0) {
+                    $lines[] = ['account_id' => $nssfPay, 'debit' => 0, 'credit' => $nssfEmp, 'description' => 'NSSF Payable'];
+                }
+
+                $journal = FinanceLedgerService::createJournal($tenantId, [
+                    'entry_date' => $payDate,
+                    'reference' => $voucherRef,
+                    'description' => "HRM Payroll Sync: {$validated['label']}",
+                    'currency' => $validated['currency'] ?: 'USD',
+                    'source_type' => 'hrm_payroll',
+                    'source_id' => $validated['payroll_run_uuid'],
+                    'idempotency_key' => "t{$tenantId}:payroll:{$voucherRef}",
+                ], $lines, true);
+                $journalId = $journal->id;
+            } catch (\Throwable) {
+                // Keep expense sync resilient if period is locked
             }
-            // Filter strictly to existing columns for schema safety
-            $columns = array_flip(Schema::getColumnListing('expenses'));
-            $filtered = array_intersect_key($payload, $columns);
-            DB::table('expenses')->insert($filtered);
         }
 
         return response()->json([
             'status' => 'success',
             'data' => [
                 'voucher_ref' => $voucherRef,
+                'journal_id' => $journalId,
                 'recorded_at' => now()->toIso8601String(),
             ],
         ], 201);
