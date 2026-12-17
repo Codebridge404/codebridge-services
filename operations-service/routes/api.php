@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\HealthController;
 use App\Http\Controllers\Internal\InternalDiagnosticsController;
+use App\Http\Controllers\Internal\InternalHrmSyncController;
 use App\Http\Controllers\Internal\InternalOperationsSyncController;
 use App\Http\Middleware\InternalServiceAuthMiddleware;
 use Illuminate\Support\Facades\Route;
@@ -21,6 +22,9 @@ Route::prefix('v1')->group(function () {
             Route::get('/deliveries', [InternalOperationsSyncController::class, 'deliveries']);
             Route::get('/deliveries/{id}', [InternalOperationsSyncController::class, 'deliveries'])->whereNumber('id');
             Route::post('/deliveries/{id}/replay', [InternalOperationsSyncController::class, 'replayDelivery']);
+            Route::get('/hrm/pos-commissions', [InternalHrmSyncController::class, 'posCommissions']);
+            Route::post('/hrm/payroll-expense', [InternalHrmSyncController::class, 'recordPayrollExpense']);
+            Route::get('/hrm/employees/{userId}/inventory-actions', [InternalHrmSyncController::class, 'inventoryActions'])->whereNumber('userId');
         });
 
     /*

@@ -148,7 +148,48 @@ class AttendanceController extends Controller
             ], 422);
         }
 
-        $id = DB::table('attendances')->insertGetId([
+        // Optional QR Kiosk Token & GPS Geofence verification (#18)
+        $attendanceMethod = 'manual';
+        $verifiedLat = null;
+        $verifiedLng = null;
+        $qrToken = $request->input('qr_token');
+        if (is_string($qrToken) && trim($qrToken) !== '' && $tenantId) {
+            $verifiedOutlet = \App\Http\Controllers\Hrm\HrmScheduleDocumentQrController::verifyQrToken(
+                trim($qrToken),
+                (int) $tenantId,
+                $outletId ? (int) $outletId : null
+            );
+            if ($verifiedOutlet === null) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Invalid or expired branch QR attendance token.',
+                ], 422);
+            }
+            $outletId = $verifiedOutlet;
+            $attendanceMethod = 'qr_kiosk';
+        } elseif ($request->filled('latitude') && $request->filled('longitude') && $outletId && $tenantId) {
+            $lat = (float) $request->input('latitude');
+            $lng = (float) $request->input('longitude');
+            $outlet = DB::table('outlets')->where('id', $outletId)->where('tenant_id', $tenantId)->first();
+            if ($outlet && ! empty($outlet->latitude) && ! empty($outlet->longitude) && ! empty($outlet->geofence_radius_m)) {
+                $earth = 6371000.0;
+                $dLat = deg2rad($lat - (float) $outlet->latitude);
+                $dLng = deg2rad($lng - (float) $outlet->longitude);
+                $a = sin($dLat / 2) ** 2 + cos(deg2rad((float) $outlet->latitude)) * cos(deg2rad($lat)) * sin($dLng / 2) ** 2;
+                $distance = $earth * 2 * atan2(sqrt($a), sqrt(max(0.0, 1 - $a)));
+                if ($distance > (float) $outlet->geofence_radius_m) {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => 'Outside outlet geofence radius ('.round($distance).'m away, max '.$outlet->geofence_radius_m.'m).',
+                    ], 422);
+                }
+            }
+            $verifiedLat = $lat;
+            $verifiedLng = $lng;
+            $attendanceMethod = 'gps';
+        }
+
+        $insertData = [
             'tenant_id' => $tenantId,
             'user_id' => $userId,
             'employee_id' => $employeeId,
@@ -159,7 +200,14 @@ class AttendanceController extends Controller
             'notes' => $validated['notes'] ?? 'Shift Started',
             'created_at' => now(),
             'updated_at' => now(),
-        ]);
+        ];
+        if (\Illuminate\Support\Facades\Schema::hasColumn('attendances', 'attendance_method')) {
+            $insertData['attendance_method'] = $attendanceMethod;
+            $insertData['verified_lat'] = $verifiedLat;
+            $insertData['verified_lng'] = $verifiedLng;
+        }
+
+        $id = DB::table('attendances')->insertGetId($insertData);
 
         $record = DB::table('attendances')->where('id', $id)->first();
 
