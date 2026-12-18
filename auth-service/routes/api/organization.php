@@ -43,6 +43,8 @@ Route::middleware('role:organization,admin,super_admin,outlet_manager')->group(f
     Route::get('/outlets/{id}/business-profile', [OutletController::class, 'getBusinessProfile']);
     Route::patch('/outlets/{id}/business-profile', [OutletController::class, 'updateBusinessProfile']);
     Route::post('/outlets/{id}/receipt-branding', [OutletController::class, 'updateReceiptBranding']);
+    Route::post('/outlets/{id}/transfer-staff', [\App\Http\Controllers\Organization\OrganizationSuiteController::class, 'transferStaff'])->whereNumber('id');
+    Route::get('/outlets/staff-transfers', [\App\Http\Controllers\Organization\OrganizationSuiteController::class, 'listStaffTransfers']);
 
     // Departments CRUD
     Route::post('/departments', [DepartmentController::class, 'store']);

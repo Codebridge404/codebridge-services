@@ -124,6 +124,20 @@ class OutletController extends Controller
         $validated = $request->validated();
 
         $tenantId = $user ? $user->tenant_id : null;
+        if ($tenantId && ! \App\Services\UserAuthorizationService::isSuperAdmin($user)) {
+            $existingCount = DB::table('outlets')->where('tenant_id', (int) $tenantId)->count();
+            if ($existingCount >= 1) {
+                $missing = OrganizationSuiteController::missingMultiStoreModules((int) $tenantId);
+                if (! empty($missing)) {
+                    return response()->json([
+                        'status' => 'error',
+                        'code' => 'MULTI_OUTLET_PREREQUISITES_REQUIRED',
+                        'message' => 'Adding a 2nd or subsequent store requires active Inventory and HRM modules.',
+                        'missing_modules' => $missing,
+                    ], 403);
+                }
+            }
+        }
         $businessType = $validated['business_type'] ?? 'retail_mart';
         $profile = PosBusinessProfileService::getProfile($businessType);
 
