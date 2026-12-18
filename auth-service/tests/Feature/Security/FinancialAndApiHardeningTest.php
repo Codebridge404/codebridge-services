@@ -2,11 +2,11 @@
 
 namespace Tests\Feature\Security;
 
+use App\Models\Auth\User;
 use App\Models\Crm\Customer;
 use App\Models\Organization\Outlet;
-use App\Models\System\Role;
 use App\Models\Organization\Tenant;
-use App\Models\Auth\User;
+use App\Models\System\Role;
 use App\Services\StoreCreditService;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -25,7 +25,7 @@ class FinancialAndApiHardeningTest extends TestCase
     {
         return Tenant::create([
             'name' => $name,
-            'slug' => Str::slug($name) . '-' . Str::lower(Str::random(5)),
+            'slug' => Str::slug($name).'-'.Str::lower(Str::random(5)),
             'status' => 'active',
             'client_tier' => 'enterprise_org',
             'max_users' => 100,
@@ -98,6 +98,23 @@ class FinancialAndApiHardeningTest extends TestCase
         $cashier = $this->createWorkspaceUser($tenant, 'cashier', $outlet);
         $employee = $this->createWorkspaceUser($tenant, 'employee', $outlet);
 
+        // Enable both prerequisites so each outlet request tests role permissions.
+        foreach (['inventory', 'hrm'] as $module) {
+            DB::table('platform_modules')->insertOrIgnore([
+                'id' => $module,
+                'name' => strtoupper($module),
+                'category' => 'operations',
+                'description' => strtoupper($module).' module',
+                'icon' => 'box',
+                'href' => '/'.$module,
+            ]);
+            DB::table('tenant_modules')->insert([
+                'tenant_id' => $tenant->id,
+                'module_id' => $module,
+                'is_active' => true,
+            ]);
+        }
+
         // Ensure roles exist in DB for store user checks
         foreach (['cashier', 'admin'] as $slug) {
             Role::firstOrCreate(
@@ -114,6 +131,7 @@ class FinancialAndApiHardeningTest extends TestCase
             'code' => 'MTX-02',
             'business_type' => 'cafe_qsr',
         ])->assertStatus(201);
+        $this->assertDatabaseHas('outlets', ['tenant_id' => $tenant->id, 'code' => 'MTX-02']);
 
         // 2. Outlet Manager: cannot create custom roles or outlets or admin staff; can view users & create cashier in own outlet
         Sanctum::actingAs($manager, ['*']);

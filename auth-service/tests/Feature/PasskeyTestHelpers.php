@@ -2,14 +2,21 @@
 
 namespace Tests\Feature;
 
+use App\Services\PasskeyChallengeStore;
 use CBOR\ByteStringObject;
 use CBOR\MapObject;
 use CBOR\NegativeIntegerObject;
 use CBOR\TextStringObject;
 use CBOR\UnsignedIntegerObject;
+use Illuminate\Support\Facades\Cache;
 
 trait PasskeyTestHelpers
 {
+    protected function setUpPasskeyTestHelpers(): void
+    {
+        $this->app->instance(PasskeyChallengeStore::class, new PasskeyChallengeStore(Cache::store('array')));
+    }
+
     /**
      * Helper to generate an EC P-256 key pair and return the private key PEM,
      * raw public key coordinates (x, y), and CBOR-encoded COSE public key bytes.
@@ -70,9 +77,9 @@ trait PasskeyTestHelpers
     /**
      * Helper to craft a WebAuthn assertion authenticatorData.
      */
-    protected function craftAssertionAuthData(int $counter = 1, bool $userVerified = true): string
+    protected function craftAssertionAuthData(int $counter = 1, bool $userVerified = true, string $rpId = 'localhost'): string
     {
-        $rpIdHash = hash('sha256', 'localhost', true);
+        $rpIdHash = hash('sha256', $rpId, true);
         $flags = 0x01; // UP
         if ($userVerified) {
             $flags |= 0x04; // UV

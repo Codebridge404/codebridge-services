@@ -7,6 +7,8 @@ use App\Models\Auth\User;
 use App\Models\Auth\UserSession;
 use App\Models\Security\ApiClient;
 use App\Services\JwtService;
+use App\Services\PasskeyChallengeStore;
+use Illuminate\Cache\Repository;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -75,14 +77,20 @@ class PasskeySecurityRemediationTest extends TestCase
         return [$key, $credential];
     }
 
-    private function assertion(array $options, array $key, PasskeyCredential $credential): array
-    {
+    private function assertion(
+        array $options,
+        array $key,
+        PasskeyCredential $credential,
+        string $origin = 'http://localhost',
+        bool $verified = true,
+        string $rpId = 'localhost',
+    ): array {
         $client = json_encode([
             'type' => 'webauthn.get',
             'challenge' => $options['options']['challenge'],
-            'origin' => 'http://localhost',
+            'origin' => $origin,
         ]);
-        $auth = $this->craftAssertionAuthData();
+        $auth = $this->craftAssertionAuthData(userVerified: $verified, rpId: $rpId);
         openssl_sign($auth.hash('sha256', $client, true), $signature, $key['private_key'], OPENSSL_ALGO_SHA256);
 
         return [
@@ -97,6 +105,123 @@ class PasskeySecurityRemediationTest extends TestCase
                 ],
             ],
         ];
+    }
+
+    public function test_completed_login_challenge_cannot_create_another_session_or_revoke_the_credential(): void
+    {
+        [$key, $credential] = $this->credential($this->user());
+        $options = $this->postJson('/api/v1/auth/passkeys/authentication/options')->assertOk()->json('data');
+        $payload = $this->assertion($options, $key, $credential);
+
+        $this->postJson('/api/v1/auth/passkeys/authentication/verify', $payload)->assertOk();
+        $this->assertChallengeSpent($payload);
+        $this->assertDatabaseCount('user_sessions', 1);
+        $this->assertDatabaseCount('refresh_tokens', 1);
+        $this->assertNull($credential->fresh()->revoked_at);
+    }
+
+    public function test_challenge_storage_failure_does_not_return_usable_options(): void
+    {
+        $cache = $this->createMock(Repository::class);
+        $cache->expects($this->once())->method('add')->willThrowException(new \RuntimeException('Redis unavailable'));
+        $this->app->instance(PasskeyChallengeStore::class, new PasskeyChallengeStore($cache));
+
+        $this->postJson('/api/v1/auth/passkeys/authentication/options')
+            ->assertServiceUnavailable()->assertJsonMissingPath('data.challenge_id')
+            ->assertJsonPath('message', 'Passkey verification is temporarily unavailable.');
+    }
+
+    public function test_completed_reauthentication_challenge_cannot_issue_a_second_grant(): void
+    {
+        $user = $this->user();
+        [$key, $credential] = $this->credential($user);
+        $this->useToken($this->sessionToken($user, 'Passkey step-up'));
+        $options = $this->postJson('/api/v1/auth/reauthenticate/options')->assertOk()->json('data');
+        $payload = $this->assertion([
+            'challenge_id' => $options['challenge_id'], 'options' => $options['passkey_options'],
+        ], $key, $credential);
+
+        $this->postJson('/api/v1/auth/reauthenticate/verify', $payload)
+            ->assertOk()->assertJsonStructure(['data' => ['grant_token']]);
+        $this->postJson('/api/v1/auth/reauthenticate/verify', $payload)
+            ->assertUnauthorized()->assertJsonPath('code', 'REAUTHENTICATION_FAILED')
+            ->assertJsonMissingPath('data.grant_token');
+    }
+
+    public function test_configured_android_origin_works_without_a_browser_origin_header(): void
+    {
+        config(['webauthn.android_key_hashes' => ['trusted']]);
+        [$key, $credential] = $this->credential($this->user());
+        $options = $this->postJson('/api/v1/auth/passkeys/authentication/options')->assertOk()->json('data');
+        $payload = $this->assertion($options, $key, $credential, 'android:apk-key-hash:trusted');
+        $this->postJson('/api/v1/auth/passkeys/authentication/verify', $payload)->assertOk();
+    }
+
+    public static function rejectedAssertions(): array
+    {
+        return [
+            'unlisted origin even with matching header' => ['https://outside.test', true, 'localhost', 'origin'],
+            'unlisted Android key' => ['android:apk-key-hash:unknown', true, 'localhost', 'origin'],
+            'invalid origin suffix' => ['http://localhost///', true, 'localhost', 'origin'],
+            'wrong RP hash' => ['http://localhost', true, 'wrong.test', 'RP ID'],
+            'super admin without UV' => ['http://localhost', false, 'localhost', 'User verification'],
+        ];
+    }
+
+    #[DataProvider('rejectedAssertions')]
+    public function test_invalid_signed_assertion_consumes_challenge(string $origin, bool $verified, string $rpId, string $reason): void
+    {
+        $user = User::factory()->create(['role' => 'super_admin', 'is_active' => true]);
+        [$key, $credential] = $this->credential($user);
+        $options = $this->postJson('/api/v1/auth/passkeys/authentication/options', ['email' => $user->email])
+            ->assertOk()->assertJsonPath('data.options.userVerification', 'required')->json('data');
+
+        $payload = $this->assertion($options, $key, $credential, $origin, $verified, $rpId);
+        $result = $this->postJson('/api/v1/auth/passkeys/authentication/verify', $payload, ['Origin' => $origin])
+            ->assertUnauthorized()->assertJsonPath('code', 'AUTHENTICATION_FAILED')->assertJsonMissingPath('access_token');
+        $this->assertStringContainsString($reason, $result->json('message'));
+        $this->assertChallengeSpent($this->assertion($options, $key, $credential));
+        $this->assertDatabaseCount('user_sessions', 0);
+        $this->assertDatabaseCount('refresh_tokens', 0);
+        $this->assertSame(0, $credential->fresh()->sign_count);
+    }
+
+    public function test_verification_cannot_switch_between_allowed_origins_on_the_same_rp(): void
+    {
+        config(['webauthn.allowed_origins' => ['http://localhost', 'http://localhost:3000']]);
+        [$key, $credential] = $this->credential($this->user());
+        $options = $this->postJson('/api/v1/auth/passkeys/authentication/options', [], ['Origin' => 'http://localhost'])
+            ->assertOk()->json('data');
+        $payload = $this->assertion($options, $key, $credential, 'http://localhost:3000');
+        $this->postJson('/api/v1/auth/passkeys/authentication/verify', $payload, ['Origin' => 'http://localhost:3000'])
+            ->assertUnauthorized()->assertJsonPath('code', 'AUTHENTICATION_FAILED');
+        $this->assertChallengeSpent($this->assertion($options, $key, $credential));
+    }
+
+    public function test_validation_failure_spends_login_challenge(): void
+    {
+        [$key, $credential] = $this->credential($this->user());
+        $options = $this->postJson('/api/v1/auth/passkeys/authentication/options')->assertOk()->json('data');
+        $this->postJson('/api/v1/auth/passkeys/authentication/verify', [
+            'challenge_id' => $options['challenge_id'], 'credential' => 'invalid',
+        ])->assertUnprocessable();
+        $this->assertChallengeSpent($this->assertion($options, $key, $credential));
+    }
+
+    public function test_login_challenge_expires_after_five_minutes(): void
+    {
+        [$key, $credential] = $this->credential($this->user());
+        $options = $this->postJson('/api/v1/auth/passkeys/authentication/options')->assertOk()->json('data');
+        $this->travel(301)->seconds();
+        $this->assertChallengeSpent($this->assertion($options, $key, $credential));
+    }
+
+    private function assertChallengeSpent(array $payload): void
+    {
+        $this->postJson('/api/v1/auth/passkeys/authentication/verify', $payload)
+            ->assertUnauthorized()->assertJsonPath('code', 'AUTHENTICATION_FAILED')
+            ->assertJsonPath('message', 'Authentication challenge is invalid or has expired.')
+            ->assertJsonMissingPath('access_token')->assertJsonMissingPath('refresh_token');
     }
 
     public function test_identified_login_rejects_another_accounts_valid_credential(): void
@@ -190,7 +315,7 @@ class PasskeySecurityRemediationTest extends TestCase
     {
         $cases = [];
         foreach (['sanctum', 'jwt'] as $type) {
-            foreach (['same', 'different', 'other_user', 'expired', 'missing_binding'] as $scenario) {
+            foreach (['same', 'different', 'other_user', 'expired', 'missing_binding', 'malformed'] as $scenario) {
                 $cases[$type.' '.$scenario] = [$type, $scenario];
             }
         }
@@ -223,7 +348,11 @@ class PasskeySecurityRemediationTest extends TestCase
                 'attestationObject' => $this->b64($this->craftAttestationObject($id, $key['cose_bytes'])),
             ]],
         ];
-        if ($scenario === 'expired') {
+        if ($scenario === 'malformed') {
+            $this->postJson('/api/v1/auth/passkeys/registration/verify', [
+                'challenge_id' => $options['challenge_id'], 'response' => 'invalid',
+            ])->assertUnprocessable();
+        } elseif ($scenario === 'expired') {
             $this->travel(6)->minutes();
         } elseif ($scenario === 'missing_binding') {
             unset($saved['session_id']);
