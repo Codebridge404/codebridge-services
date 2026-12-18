@@ -10,6 +10,7 @@ use CBOR\Decoder;
 use CBOR\Normalizable;
 use CBOR\StringStream;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -40,7 +41,7 @@ class PasskeyService
 
     protected AuthenticatorAssertionResponseValidator $assertionValidator;
 
-    public function __construct()
+    public function __construct(private readonly PasskeyChallengeStore $challenges)
     {
         $asm = AttestationStatementSupportManager::create();
         $asm->add(NoneAttestationStatementSupport::create());
@@ -60,11 +61,10 @@ class PasskeyService
     /**
      * Resolve the effective RP ID for the current request's verified allowed Origin.
      */
-    public function resolveRpId(): string
+    public function resolveRpId(?string $origin = null): string
     {
         $configuredRpId = (string) config('webauthn.rp.id', 'localhost');
-        $request = app()->bound('request') ? request() : null;
-        $origin = $request?->header('Origin');
+        $origin ??= app()->bound('request') ? request()->header('Origin') : null;
 
         if (is_string($origin) && $origin !== '') {
             $allowed = array_map(
@@ -153,16 +153,16 @@ class PasskeyService
             timeout: $timeout
         );
 
-        // Store ceremony options in Redis for 5 minutes bound to user and session
-        $challengeId = Str::random(40);
-        Cache::put("auth:passkey_reg_challenge:{$challengeId}", [
+        $challengeId = $this->challenges->issue(PasskeyChallengeStore::REGISTRATION, [
+            'rp_id' => $rpId,
+            'origin' => request()->header('Origin'),
             'user_id' => $user->id,
             'session_id' => $sessionId,
             'challenge' => $encodedChallenge,
             'user_handle' => $userHandle,
             'reauth_authorized' => true,
             'created_at' => now()->timestamp,
-        ], now()->addMinutes(5));
+        ]);
 
         return [
             'challenge_id' => $challengeId,
@@ -205,7 +205,7 @@ class PasskeyService
         }
 
         // Atomically consume registration challenge to prevent replay
-        $saved = $this->atomicCachePull("auth:passkey_reg_challenge:{$challengeId}");
+        $saved = $this->challenges->consume(PasskeyChallengeStore::REGISTRATION, $challengeId);
         if (! $saved || (int) $saved['user_id'] !== (int) $user->id) {
             throw new \RuntimeException('Registration challenge is invalid, expired, or bound to another account.');
         }
@@ -241,8 +241,7 @@ class PasskeyService
         }
 
         // Validate origin
-        $clientOrigin = rtrim($clientData['origin'] ?? '', '/');
-        $this->validateAllowedOrigin($clientOrigin, $origin);
+        $this->validateAllowedOrigin($clientData['origin'] ?? '', $origin, $saved);
 
         // Check duplicate credential ID across all accounts
         if (PasskeyCredential::where('credential_id', $credentialId)->active()->exists()) {
@@ -263,8 +262,8 @@ class PasskeyService
             throw new \RuntimeException('Malformed authenticator data payload.');
         }
 
-        // WebAuthn Level 3 Step 14: Verify that rpIdHash in authData strictly matches the resolved RP ID
-        $expectedRpId = $this->resolveRpId();
+        // WebAuthn Level 3 Step 14: Verify that rpIdHash in authData strictly matches the issued RP ID
+        $expectedRpId = $saved['rp_id'];
         $expectedRpIdHash = hash('sha256', $expectedRpId, true);
         $authDataRpIdHash = substr($authDataBytes, 0, 32);
 
@@ -349,14 +348,15 @@ class PasskeyService
             }
         }
 
-        $challengeId = Str::random(40);
-        Cache::put("auth:passkey_auth_challenge:{$challengeId}", [
+        $challengeId = $this->challenges->issue(PasskeyChallengeStore::AUTHENTICATION, [
+            'rp_id' => $rpId,
+            'origin' => request()->header('Origin'),
             'challenge' => $encodedChallenge,
             'user_id' => $userId,
             'identified' => $email !== null,
             'allowed_credential_ids' => array_column($allowCredentials, 'id'),
             'created_at' => now()->timestamp,
-        ], now()->addMinutes(5));
+        ]);
 
         return [
             'challenge_id' => $challengeId,
@@ -381,7 +381,7 @@ class PasskeyService
         }
 
         // Atomically consume authentication challenge to prevent replay
-        $saved = $this->atomicCachePull("auth:passkey_auth_challenge:{$challengeId}");
+        $saved = $this->challenges->consume(PasskeyChallengeStore::AUTHENTICATION, $challengeId);
         if (! $saved) {
             throw new \RuntimeException('Authentication challenge is invalid or has expired.');
         }
@@ -438,11 +438,13 @@ class PasskeyService
         }
 
         // Validate origin
-        $clientOrigin = rtrim($clientData['origin'] ?? '', '/');
-        $this->validateAllowedOrigin($clientOrigin, $origin);
+        $this->validateAllowedOrigin($clientData['origin'] ?? '', $origin, $saved);
 
         // Verify authenticatorData
         $authDataBytes = base64_decode(strtr($response['authenticatorData'], '-_', '+/'));
+        if (strlen($authDataBytes) < 37) {
+            throw new \RuntimeException('Malformed authenticator data payload.');
+        }
         $flags = ord($authDataBytes[32]);
         $up = ($flags & 0x01) !== 0; // User Present
         $uv = ($flags & 0x04) !== 0; // User Verified
@@ -454,8 +456,8 @@ class PasskeyService
             throw new \RuntimeException('User verification (biometric or PIN) is required.');
         }
 
-        // Verify RP ID hash strictly matches resolved RP ID
-        $expectedRpId = $this->resolveRpId();
+        // Verify RP ID hash strictly matches issued RP ID
+        $expectedRpId = $saved['rp_id'];
         $expectedRpIdHash = hash('sha256', $expectedRpId, true);
         $authDataRpIdHash = substr($authDataBytes, 0, 32);
 
@@ -529,7 +531,7 @@ class PasskeyService
         }
 
         // 4. Standard authenticated web session
-        if ($request->hasSession() && $request->session()->isStarted() && \Illuminate\Support\Facades\Auth::guard('web')->check()) {
+        if ($request->hasSession() && $request->session()->isStarted() && Auth::guard('web')->check()) {
             return 'sess:'.$request->session()->getId();
         }
 
@@ -720,33 +722,29 @@ class PasskeyService
     /**
      * Validate client origin against allowlist and platform association conventions.
      */
-    protected function validateAllowedOrigin(string $clientOrigin, string $requestOrigin): void
+    protected function validateAllowedOrigin(string $clientOrigin, string $requestOrigin, array $saved): void
     {
-        $allowed = config('webauthn.allowed_origins', []);
-        $cleanClient = rtrim($clientOrigin, '/');
+        // Native clients may omit the HTTP Origin. The signed origin must always be trusted.
+        if ($clientOrigin === '' || ($saved['rp_id'] ?? null) !== $this->resolveRpId($clientOrigin)
+            || ($requestOrigin !== '' && $clientOrigin !== rtrim($requestOrigin, '/'))
+            || (isset($saved['origin']) && $clientOrigin !== rtrim($saved['origin'], '/'))) {
+            throw new \RuntimeException('WebAuthn origin does not match the challenge.');
+        }
 
-        // Check exact match in configured allowed origins
-        foreach ($allowed as $originPattern) {
-            if (rtrim($originPattern, '/') === $cleanClient) {
+        foreach (config('webauthn.allowed_origins', []) as $allowed) {
+            if ($clientOrigin === rtrim($allowed, '/')) {
                 return;
             }
         }
 
-        // Allow Android native origins: android:apk-key-hash:<sha256>
-        if (str_starts_with($cleanClient, 'android:apk-key-hash:')) {
-            $allowedHashes = config('webauthn.android_key_hashes', []);
-            $apkHash = substr($cleanClient, strlen('android:apk-key-hash:'));
-            if (in_array($apkHash, $allowedHashes, true) || app()->environment('local', 'testing')) {
+        if (str_starts_with($clientOrigin, 'android:apk-key-hash:')) {
+            $apkHash = substr($clientOrigin, strlen('android:apk-key-hash:'));
+            if (in_array($apkHash, config('webauthn.android_key_hashes', []), true)) {
                 return;
             }
         }
 
-        // Allow matching request origin in development/testing
-        if (app()->environment('local', 'testing') && $cleanClient === rtrim($requestOrigin, '/')) {
-            return;
-        }
-
-        throw new \RuntimeException("WebAuthn origin '{$clientOrigin}' is not permitted.");
+        throw new \RuntimeException('WebAuthn origin is not permitted.');
     }
 
     /**

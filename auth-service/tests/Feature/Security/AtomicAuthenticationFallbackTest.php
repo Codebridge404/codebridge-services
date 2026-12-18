@@ -3,6 +3,7 @@
 namespace Tests\Feature\Security;
 
 use App\Models\Auth\User;
+use App\Services\PasskeyChallengeStore;
 use App\Services\PasskeyService;
 use App\Services\TwoFactorService;
 use Illuminate\Cache\RedisStore;
@@ -59,6 +60,9 @@ class AtomicAuthenticationFallbackTest extends TestCase
 
         $repository = new Repository($mockStore);
         Cache::shouldReceive('getStore')->andReturn($mockStore);
+        Cache::shouldReceive('store')->with('redis')->andReturn($repository);
+        $challenges = app(PasskeyChallengeStore::class);
+        $this->assertNull($challenges->consume(PasskeyChallengeStore::AUTHENTICATION, str_repeat('a', 40)));
 
         $passkeyService = app(PasskeyService::class);
         $rawSensitiveToken = 'sensitive_raw_grant_token_xyz_998877';

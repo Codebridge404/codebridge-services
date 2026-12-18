@@ -9,6 +9,7 @@ use App\Models\Auth\User;
 use App\Models\Security\ApiClient;
 use App\Services\DeviceSessionService;
 use App\Services\JwtService;
+use App\Services\PasskeyChallengeStore;
 use App\Services\PasskeyService;
 use Dedoc\Scramble\Attributes\Response as OpenApiResponse;
 use Illuminate\Http\JsonResponse;
@@ -17,6 +18,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class PasskeyController extends Controller
 {
@@ -72,7 +74,7 @@ class PasskeyController extends Controller
         /** @var User $user */
         $user = $request->user();
 
-        $validated = $request->validate([
+        $validated = $this->validatePasskeyResponse($request, PasskeyChallengeStore::REGISTRATION, [
             'challenge_id' => 'required|string',
             'name' => 'nullable|string|max:100',
             'id' => 'nullable|string',
@@ -87,7 +89,7 @@ class PasskeyController extends Controller
         ]);
 
         try {
-            $origin = $request->header('Origin') ?? $request->root();
+            $origin = $request->header('Origin') ?? '';
             $sessionId = $this->passkeyService->resolveSessionId($request, $user);
             $credential = $this->passkeyService->verifyRegistration($user, $validated, $origin, $sessionId);
 
@@ -141,7 +143,7 @@ class PasskeyController extends Controller
      */
     public function authenticationVerify(Request $request): JsonResponse
     {
-        $validated = $request->validate([
+        $validated = $this->validatePasskeyResponse($request, PasskeyChallengeStore::AUTHENTICATION, [
             'challenge_id' => 'required|string',
             'device_name' => 'nullable|string|max:255',
             'id' => 'nullable|string',
@@ -160,7 +162,7 @@ class PasskeyController extends Controller
         ]);
 
         try {
-            $origin = $request->header('Origin') ?? $request->root();
+            $origin = $request->header('Origin') ?? '';
             $user = $this->passkeyService->verifyAuthentication($validated, $origin);
         } catch (\InvalidArgumentException $e) {
             return response()->json([
@@ -245,6 +247,21 @@ class PasskeyController extends Controller
         }
 
         return $response;
+    }
+
+    private function validatePasskeyResponse(Request $request, string $prefix, array $rules): array
+    {
+        try {
+            return $request->validate($rules);
+        } catch (ValidationException $exception) {
+            // A malformed submission with a valid ID is still a verification attempt.
+            $id = $request->input('challenge_id');
+            if (is_string($id)) {
+                app(PasskeyChallengeStore::class)->consume($prefix, $id);
+            }
+
+            throw $exception;
+        }
     }
 
     /**
@@ -489,7 +506,7 @@ class PasskeyController extends Controller
         // 2. Passkey assertion verification path
         if ($request->filled('challenge_id')) {
             try {
-                $origin = $request->header('Origin') ?? $request->root();
+                $origin = $request->header('Origin') ?? '';
                 $authUser = $this->passkeyService->verifyAuthentication($request->all(), $origin);
 
                 if ((int) $authUser->id !== (int) $user->id) {

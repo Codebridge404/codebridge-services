@@ -3,6 +3,8 @@
 namespace Tests\Feature\Integration;
 
 use App\Services\ImageService;
+use App\Services\PasskeyService;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Storage;
@@ -62,6 +64,39 @@ class InfrastructureIntegrationTest extends IntegrationTestCase
             return ! empty($endpoint) && @fsockopen(parse_url($endpoint, PHP_URL_HOST), parse_url($endpoint, PHP_URL_PORT) ?: 9000, $errno, $errstr, 1) !== false;
         } catch (\Throwable) {
             return false;
+        }
+    }
+
+    public function test_passkey_challenge_uses_redis_and_is_consumed_once_even_with_a_different_default_cache(): void
+    {
+        Cache::setDefaultDriver('array');
+        $service = app(PasskeyService::class);
+        $options = $service->generateAuthenticationOptions();
+        $id = $options['challenge_id'];
+        $key = 'auth:passkey_auth_challenge:'.$id;
+        $redis = Cache::store('redis');
+        $store = $redis->getStore();
+
+        try {
+            $this->assertFalse(Cache::has($key));
+            $this->assertSame($options['options']['challenge'], $redis->get($key)['challenge']);
+            $ttl = $store->connection()->ttl($store->getPrefix().$key);
+            $this->assertGreaterThan(0, $ttl);
+            $this->assertLessThanOrEqual(300, $ttl);
+
+            try {
+                $service->verifyAuthentication(['challenge_id' => $id], '');
+                $this->fail('An incomplete assertion must fail.');
+            } catch (\InvalidArgumentException $exception) {
+                $this->assertSame('Malformed passkey authentication response.', $exception->getMessage());
+            }
+            $this->assertFalse($redis->has($key));
+
+            $this->expectException(\RuntimeException::class);
+            $this->expectExceptionMessage('Authentication challenge is invalid or has expired.');
+            $service->verifyAuthentication(['challenge_id' => $id], '');
+        } finally {
+            $redis->forget($key);
         }
     }
 
