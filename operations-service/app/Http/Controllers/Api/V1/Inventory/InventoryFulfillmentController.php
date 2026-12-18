@@ -42,26 +42,17 @@ class InventoryFulfillmentController extends Controller
         $results = [];
         DB::transaction(function () use ($tid, $v, &$results) {
             foreach ($v['events'] as $ev) {
-                $exists = DB::table('inventory_offline_sync_logs')
-                    ->where('tenant_id', $tid)
-                    ->where('idempotency_key', $ev['idempotency_key'])
-                    ->exists();
-                if ($exists) {
-                    $results[] = ['idempotency_key' => $ev['idempotency_key'], 'status' => 'duplicate'];
-
-                    continue;
-                }
-                DB::table('inventory_offline_sync_logs')->insert([
+                $inserted = DB::table('inventory_offline_sync_logs')->insertOrIgnore([
                     'tenant_id' => $tid,
                     'idempotency_key' => $ev['idempotency_key'],
                     'action' => $ev['action'],
                     'payload' => json_encode($ev['payload']),
-                    'status' => 'applied',
+                    'status' => 'queued',
                     'message' => 'Queued and acknowledged',
                     'created_at' => now(),
                     'updated_at' => now(),
                 ]);
-                $results[] = ['idempotency_key' => $ev['idempotency_key'], 'status' => 'applied'];
+                $results[] = ['idempotency_key' => $ev['idempotency_key'], 'status' => $inserted ? 'queued' : 'duplicate'];
             }
         });
 
@@ -98,6 +89,12 @@ class InventoryFulfillmentController extends Controller
             'items.*.target_qty' => ['required', 'numeric', 'gt:0'],
         ]);
         InventorySuiteService::assertOwned('warehouses', (int) $v['warehouse_id'], $tid, 'Warehouse');
+        foreach ($v['items'] as $it) {
+            InventorySuiteService::assertOwned('products', (int) $it['product_id'], $tid, 'Product');
+            if (! empty($it['location_id'])) {
+                InventorySuiteService::assertOwned('inventory_locations', (int) $it['location_id'], $tid, 'Location');
+            }
+        }
 
         $wave = DB::transaction(function () use ($tid, $v, $request) {
             $num = strtoupper($v['wave_type'] === 'pick' ? 'PKW' : 'PAW').'-'.now()->format('Ym').'-'.strtoupper(Str::random(5));
@@ -137,22 +134,26 @@ class InventoryFulfillmentController extends Controller
         $v = $request->validate([
             'status' => ['required', 'in:in_progress,completed,cancelled'],
         ]);
-        $wave = DB::table('inventory_picking_waves')->where('id', $id)->where('tenant_id', $tid)->first();
-        abort_unless($wave, 404, 'Wave not found.');
-        abort_if(in_array($wave->status, ['completed', 'cancelled'], true), 422, 'Completed or cancelled waves cannot be updated.');
+        $updated = DB::transaction(function () use ($tid, $id, $v) {
+            $wave = DB::table('inventory_picking_waves')->where('id', $id)->where('tenant_id', $tid)->lockForUpdate()->first();
+            abort_unless($wave, 404, 'Wave not found.');
+            abort_if(in_array($wave->status, ['completed', 'cancelled'], true), 422, 'Completed or cancelled waves cannot be updated.');
 
-        DB::table('inventory_picking_waves')->where('id', $id)->where('tenant_id', $tid)->update([
-            'status' => $v['status'],
-            'updated_at' => now(),
-        ]);
-        if ($v['status'] === 'completed') {
-            DB::table('inventory_picking_wave_items')->where('wave_id', $id)->where('tenant_id', $tid)->update([
-                'completed_qty' => DB::raw('target_qty'),
+            DB::table('inventory_picking_waves')->where('id', $id)->where('tenant_id', $tid)->update([
+                'status' => $v['status'],
                 'updated_at' => now(),
             ]);
-        }
+            if ($v['status'] === 'completed') {
+                DB::table('inventory_picking_wave_items')->where('wave_id', $id)->where('tenant_id', $tid)->update([
+                    'completed_qty' => DB::raw('target_qty'),
+                    'updated_at' => now(),
+                ]);
+            }
 
-        return response()->json(['status' => 'success', 'data' => DB::table('inventory_picking_waves')->where('id', $id)->where('tenant_id', $tid)->first()]);
+            return DB::table('inventory_picking_waves')->where('id', $id)->where('tenant_id', $tid)->first();
+        });
+
+        return response()->json(['status' => 'success', 'data' => $updated]);
     }
 
     // #38 QC Inspection & Quarantine Hold Gate
@@ -177,6 +178,12 @@ class InventoryFulfillmentController extends Controller
             'notes' => ['nullable', 'string', 'max:400'],
         ]);
         InventorySuiteService::assertOwned('products', (int) $v['product_id'], $tid, 'Product');
+        if (! empty($v['warehouse_id'])) {
+            InventorySuiteService::assertOwned('warehouses', (int) $v['warehouse_id'], $tid, 'Warehouse');
+        }
+        if (! empty($v['batch_id'])) {
+            InventorySuiteService::assertOwned('inventory_batches', (int) $v['batch_id'], $tid, 'Batch');
+        }
 
         $id = DB::table('inventory_qc_inspections')->insertGetId([
             'tenant_id' => $tid,
@@ -188,6 +195,7 @@ class InventoryFulfillmentController extends Controller
             'defect_count' => (int) ($v['defect_count'] ?? 0),
             'status' => 'pending_qc',
             'notes' => $v['notes'] ?? null,
+            'created_by' => $request->user()?->id,
             'created_at' => now(),
             'updated_at' => now(),
         ]);
@@ -208,6 +216,7 @@ class InventoryFulfillmentController extends Controller
             $qc = DB::table('inventory_qc_inspections')->where('id', $id)->where('tenant_id', $tid)->lockForUpdate()->first();
             abort_unless($qc, 404, 'QC inspection not found.');
             abort_if($qc->status !== 'pending_qc', 422, 'QC inspection already finalized.');
+            abort_if(! empty($qc->created_by) && $request->user()?->id && (int) $qc->created_by === (int) $request->user()->id, 403, 'Maker-checker violation: you cannot decide your own QC inspection.');
 
             DB::table('inventory_qc_inspections')->where('id', $id)->where('tenant_id', $tid)->update([
                 'status' => $v['status'],
@@ -252,10 +261,20 @@ class InventoryFulfillmentController extends Controller
         InventorySuiteService::assertOwned('outlets', (int) $v['outlet_id'], $tid, 'Outlet');
         InventorySuiteService::assertOwned('products', (int) $v['product_id'], $tid, 'Product');
 
-        DB::table('inventory_par_levels')->updateOrInsert(
-            ['tenant_id' => $tid, 'outlet_id' => $v['outlet_id'], 'product_id' => $v['product_id']],
-            ['min_qty' => round((float) $v['min_qty'], 4), 'max_qty' => round((float) $v['max_qty'], 4), 'updated_at' => now()]
-        );
+        DB::table('inventory_par_levels')->insertOrIgnore([
+            'tenant_id' => $tid,
+            'outlet_id' => $v['outlet_id'],
+            'product_id' => $v['product_id'],
+            'min_qty' => round((float) $v['min_qty'], 4),
+            'max_qty' => round((float) $v['max_qty'], 4),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        DB::table('inventory_par_levels')
+            ->where('tenant_id', $tid)
+            ->where('outlet_id', $v['outlet_id'])
+            ->where('product_id', $v['product_id'])
+            ->update(['min_qty' => round((float) $v['min_qty'], 4), 'max_qty' => round((float) $v['max_qty'], 4), 'updated_at' => now()]);
 
         return response()->json(['status' => 'success', 'data' => DB::table('inventory_par_levels')->where('tenant_id', $tid)->where('outlet_id', $v['outlet_id'])->where('product_id', $v['product_id'])->first()], 201);
     }
@@ -267,7 +286,7 @@ class InventoryFulfillmentController extends Controller
         $suggestions = [];
 
         foreach ($pars as $par) {
-            $avail = (float) (DB::table('inventory_balances')->where('outlet_id', $par->outlet_id)->where('product_id', $par->product_id)->value('available') ?? 0);
+            $avail = (float) (DB::table('inventory_balances')->where('tenant_id', $tid)->where('outlet_id', $par->outlet_id)->where('product_id', $par->product_id)->value('available') ?? 0);
             if ($avail >= (float) $par->min_qty) {
                 continue;
             }

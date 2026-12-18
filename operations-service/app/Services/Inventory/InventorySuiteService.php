@@ -10,6 +10,7 @@ namespace App\Services\Inventory;
 
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
@@ -19,15 +20,23 @@ class InventorySuiteService
     public static function assertPeriodOpen(int $tenantId, ?string $date = null): void
     {
         $d = $date ? Carbon::parse($date) : now();
-        $closed = DB::table('inventory_periods')
+        $now = now();
+        DB::table('inventory_periods')->insertOrIgnore([
+            'tenant_id' => $tenantId,
+            'year' => $d->year,
+            'month' => $d->month,
+            'status' => 'open',
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+        $row = DB::table('inventory_periods')
             ->where('tenant_id', $tenantId)
             ->where('year', $d->year)
             ->where('month', $d->month)
-            ->where('status', 'closed')
             ->lockForUpdate()
-            ->exists();
+            ->first(['status']);
 
-        if ($closed) {
+        if ($row && $row->status === 'closed') {
             throw ValidationException::withMessages([
                 'period' => "Inventory period {$d->format('Y-m')} is closed and locked.",
             ]);
@@ -39,11 +48,9 @@ class InventorySuiteService
         if (! Schema::hasTable($table)) {
             abort(422, "{$label} table not available.");
         }
-        $query = DB::table($table)->where('id', $id);
-        if (Schema::hasColumn($table, 'tenant_id')) {
-            $query->where('tenant_id', $tenantId);
-        }
-        abort_unless($query->exists(), 422, "{$label} does not belong to this organization.");
+        abort_unless(Schema::hasColumn($table, 'tenant_id'), 422, "{$label} is not tenant-scoped.");
+        $exists = DB::table($table)->where('id', $id)->where('tenant_id', $tenantId)->exists();
+        abort_unless($exists, 422, "{$label} does not belong to this organization.");
     }
 
     public static function recordMasterAudit(
@@ -91,7 +98,13 @@ class InventorySuiteService
             if (! in_array($event, $events, true) && ! in_array('*', $events, true)) {
                 continue;
             }
-            $sig = hash_hmac('sha256', $json, (string) $h->signing_secret);
+            $rawSecret = (string) $h->signing_secret;
+            try {
+                $rawSecret = Crypt::decryptString($rawSecret);
+            } catch (\Throwable) {
+                // Legacy plaintext fallback for existing test rows
+            }
+            $sig = hash_hmac('sha256', $json, $rawSecret);
             DB::table('inventory_webhook_deliveries')->insert([
                 'tenant_id' => $tenantId,
                 'webhook_id' => $h->id,

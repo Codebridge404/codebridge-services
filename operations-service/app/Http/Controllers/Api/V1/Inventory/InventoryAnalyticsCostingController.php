@@ -39,9 +39,10 @@ class InventoryAnalyticsCostingController extends Controller
         $sales = Schema::hasTable('sale_lines') && Schema::hasTable('sales')
             ? DB::table('sale_lines as sl')
                 ->join('sales as s', fn ($j) => $j->on('sl.sale_id', '=', 's.id')->where('s.tenant_id', $tid)->where('s.status', 'completed'))
+                ->where('sl.tenant_id', $tid)
                 ->where('s.created_at', '>=', $since)
                 ->groupBy('sl.product_id')
-                ->selectRaw('sl.product_id, SUM(sl.quantity) as units_sold, SUM(sl.line_total) as revenue, MAX(s.created_at) as last_sold_at')
+                ->selectRaw('sl.product_id, SUM(sl.quantity) as units_sold, SUM(sl.subtotal) as revenue, MAX(s.created_at) as last_sold_at')
                 ->get()
                 ->keyBy('product_id')
             : collect();
@@ -110,6 +111,14 @@ class InventoryAnalyticsCostingController extends Controller
         }
 
         $bom = DB::transaction(function () use ($tid, $v) {
+            abort_if(
+                DB::table('inventory_boms')
+                    ->where('tenant_id', $tid)
+                    ->where('product_id', (int) $v['product_id'])
+                    ->exists(),
+                422,
+                'A BOM already exists for this product.'
+            );
             $now = now();
             $id = DB::table('inventory_boms')->insertGetId([
                 'tenant_id' => $tid,
@@ -166,13 +175,15 @@ class InventoryAnalyticsCostingController extends Controller
             foreach ($items as $it) {
                 $need = round((float) $it->quantity_required * $qty, 4);
                 $bal = DB::table('inventory_balances')
+                    ->where('tenant_id', $tid)
                     ->where('outlet_id', $v['outlet_id'])
                     ->where('product_id', $it->component_product_id)
+                    ->whereNull('variant_id')
                     ->lockForUpdate()
                     ->first();
                 abort_if(! $bal || (float) $bal->available < $need, 422, "Insufficient stock for component #{$it->component_product_id}.");
 
-                DB::table('inventory_balances')->where('id', $bal->id)->update([
+                DB::table('inventory_balances')->where('id', $bal->id)->where('tenant_id', $tid)->update([
                     'on_hand' => round((float) $bal->on_hand - $need, 4),
                     'available' => round((float) $bal->available - $need, 4),
                     'updated_at' => now(),
@@ -192,15 +203,16 @@ class InventoryAnalyticsCostingController extends Controller
                 ]);
             }
 
-            $kitBal = DB::table('inventory_balances')->where('outlet_id', $v['outlet_id'])->where('product_id', $bom->product_id)->lockForUpdate()->first();
+            $kitBal = DB::table('inventory_balances')->where('tenant_id', $tid)->where('outlet_id', $v['outlet_id'])->where('product_id', $bom->product_id)->whereNull('variant_id')->lockForUpdate()->first();
             if ($kitBal) {
-                DB::table('inventory_balances')->where('id', $kitBal->id)->update([
+                DB::table('inventory_balances')->where('id', $kitBal->id)->where('tenant_id', $tid)->update([
                     'on_hand' => round((float) $kitBal->on_hand + $qty, 4),
                     'available' => round((float) $kitBal->available + $qty, 4),
                     'updated_at' => now(),
                 ]);
             } else {
                 DB::table('inventory_balances')->insert([
+                    'tenant_id' => $tid,
                     'outlet_id' => $v['outlet_id'],
                     'product_id' => $bom->product_id,
                     'on_hand' => $qty,
@@ -266,23 +278,37 @@ class InventoryAnalyticsCostingController extends Controller
             'other_amount' => $o,
             'total_landed_cost' => $total,
             'allocation_method' => $v['allocation_method'] ?? 'value',
+            'status' => 'recorded',
             'notes' => $v['notes'] ?? null,
             'created_at' => now(),
             'updated_at' => now(),
         ]);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('inventory_landed_costs')->where('id', $id)->where('tenant_id', $tid)->first()], 201);
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Landed cost allocation recorded. Existing inventory balance and batch unit costs are not automatically recalculated.',
+            'data' => DB::table('inventory_landed_costs')->where('id', $id)->where('tenant_id', $tid)->first(),
+        ], 201);
     }
 
     // #30 Multi-Currency PO Quote (USD / KHR)
     public function fxQuote(Request $request): JsonResponse
     {
         $tid = $this->tenantInt($request);
+        $rawCurrency = $request->query('currency');
+        $v = validator([
+            'amount' => $request->query('amount') ?? 0,
+            'currency' => is_string($rawCurrency) ? strtoupper($rawCurrency) : ($rawCurrency ?? 'USD'),
+        ], [
+            'amount' => ['required', 'numeric', 'min:0'],
+            'currency' => ['required', 'string', 'in:USD,KHR'],
+        ])->validate();
+
         $rate = Schema::hasTable('finance_settings')
             ? (float) (DB::table('finance_settings')->where('tenant_id', $tid)->value('exchange_rate_khr') ?? 4100)
             : 4100.0;
-        $amount = (float) ($request->query('amount') ?? 0);
-        $currency = strtoupper((string) ($request->query('currency') ?? 'USD'));
+        $amount = (float) $v['amount'];
+        $currency = $v['currency'];
         $usd = $currency === 'KHR' ? round($amount / max(1, $rate), 2) : round($amount, 2);
         $khr = $currency === 'KHR' ? round($amount, 0) : round($amount * $rate, 0);
 
@@ -299,6 +325,7 @@ class InventoryAnalyticsCostingController extends Controller
         $sales = Schema::hasTable('sale_lines') && Schema::hasTable('sales')
             ? DB::table('sale_lines as sl')
                 ->join('sales as s', fn ($j) => $j->on('sl.sale_id', '=', 's.id')->where('s.tenant_id', $tid)->where('s.status', 'completed'))
+                ->where('sl.tenant_id', $tid)
                 ->where('s.created_at', '>=', $since)
                 ->groupBy('sl.product_id')
                 ->selectRaw('sl.product_id, SUM(sl.quantity) as qty_30d')
@@ -307,6 +334,7 @@ class InventoryAnalyticsCostingController extends Controller
 
         $stock = DB::table('inventory_balances as b')
             ->join('outlets as o', fn ($j) => $j->on('b.outlet_id', '=', 'o.id')->where('o.tenant_id', $tid))
+            ->where('b.tenant_id', $tid)
             ->groupBy('b.product_id')
             ->selectRaw('b.product_id, SUM(b.available) as avail')
             ->pluck('avail', 'product_id');

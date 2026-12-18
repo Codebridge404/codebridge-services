@@ -163,7 +163,39 @@ class HrmScheduleDocumentQrController extends Controller
             return response()->json(['status' => 'error', 'message' => 'Outlet not found in this organization.'], 422);
         }
 
-        DB::table('hrm_shift_schedules')->where('id', $id)->update(array_merge($validated, ['updated_at' => now()]));
+        $isRest = array_key_exists('is_rest_day', $validated) ? (bool) $validated['is_rest_day'] : (bool) $existing->is_rest_day;
+        $start = $isRest ? null : (array_key_exists('start_time', $validated) ? $validated['start_time'] : $existing->start_time);
+        $end = $isRest ? null : (array_key_exists('end_time', $validated) ? $validated['end_time'] : $existing->end_time);
+
+        if (! $isRest && $start && $end && $end <= $start) {
+            return response()->json(['status' => 'error', 'message' => 'Shift end_time must be after start_time.'], 422);
+        }
+
+        $conflict = DB::table('hrm_shift_schedules')
+            ->where('tenant_id', $tenantId)
+            ->where('employee_id', $existing->employee_id)
+            ->where('shift_date', $existing->shift_date)
+            ->where('id', '!=', $id)
+            ->when(! $isRest && $start && $end, function ($q) use ($start, $end) {
+                $q->where(function ($sub) use ($start, $end) {
+                    $sub->where('is_rest_day', true)
+                        ->orWhere(fn ($ov) => $ov->where('start_time', '<', $end)->where('end_time', '>', $start));
+                });
+            })
+            ->exists();
+
+        if ($conflict) {
+            return response()->json(['status' => 'error', 'message' => 'Employee already has an overlapping shift or rest day on this date.'], 422);
+        }
+
+        $updateData = array_merge($validated, [
+            'is_rest_day' => $isRest,
+            'start_time' => $start,
+            'end_time' => $end,
+            'updated_at' => now(),
+        ]);
+
+        DB::table('hrm_shift_schedules')->where('id', $id)->where('tenant_id', $tenantId)->update($updateData);
 
         return response()->json(['status' => 'success', 'data' => DB::table('hrm_shift_schedules')->find($id)]);
     }
@@ -334,7 +366,8 @@ class HrmScheduleDocumentQrController extends Controller
         $file = $request->file('file');
         $disk = $this->resolveDisk();
         $uuid = (string) Str::uuid();
-        $ext = strtolower($file->getClientOriginalExtension() ?: 'bin');
+        $guessedExt = strtolower((string) ($file->guessExtension() ?: $file->extension() ?: 'bin'));
+        $ext = preg_replace('/[^a-z0-9]/', '', $guessedExt) ?: 'bin';
         $path = "hrm/tenant-{$tenantId}/emp-{$validated['employee_id']}/{$uuid}.{$ext}";
 
         try {
@@ -354,7 +387,7 @@ class HrmScheduleDocumentQrController extends Controller
             'file_path' => $path,
             'disk' => $disk,
             'original_name' => $file->getClientOriginalName(),
-            'mime_type' => $file->getClientMimeType(),
+            'mime_type' => $file->getMimeType() ?: 'application/octet-stream',
             'file_size' => (int) $file->getSize(),
             'expires_at' => ! empty($validated['expires_at']) ? Carbon::parse($validated['expires_at'])->toDateString() : null,
             'uploaded_by' => $request->user()?->id,

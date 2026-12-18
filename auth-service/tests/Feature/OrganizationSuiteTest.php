@@ -29,9 +29,9 @@ class OrganizationSuiteTest extends TestCase
             'updated_at' => now(),
         ]);
 
-        $this->assertSame(['inventory', 'hrm'], OrganizationSuiteController::missingMultiStoreModules($tenantId));
+        $this->assertSame(['inventory-suite', 'staff-hrm'], OrganizationSuiteController::missingMultiStoreModules($tenantId));
 
-        foreach (['inventory', 'hrm'] as $mod) {
+        foreach (['inventory-suite', 'staff-hrm'] as $mod) {
             DB::table('platform_modules')->insertOrIgnore([
                 'id' => $mod,
                 'name' => strtoupper($mod),

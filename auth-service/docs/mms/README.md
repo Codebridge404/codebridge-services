@@ -2,11 +2,8 @@
 ## Enterprise Architecture & Technical Specification Suite
 
 > **System Domain**: Enterprise Boardroom Scheduling, Digital Door Tablet Displays (Kiosk Mode), AV Logistics Allocation, Post-Meeting Minutes (MoM), Action Items, and Automated Telegram Alerts  
-> **Service Owner**: `codebridge-auth-service` (PHP 8.4-FPM / Laravel 12)  
-> **API Gateway**: `codebridge-api-gateway` (Nginx, Port 8080)  
-> **Database Engine**: MySQL 8.4 (`codebridge-auth-mysql`, Port 3307)  
-> **Frontend Engine**: Next.js 16 (React 19, Port 3000)  
-> **Version**: 1.0.0 (Production Release Edition)  
+> **Service Domain**: Identity & Access Service  
+> **Version**: 1.0.0  
 
 ---
 

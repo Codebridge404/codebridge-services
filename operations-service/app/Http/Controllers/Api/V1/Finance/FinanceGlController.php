@@ -107,7 +107,7 @@ class FinanceGlController extends Controller
             'updated_at' => $now,
         ]);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('finance_accounts')->find($id)], 201);
+        return response()->json(['status' => 'success', 'data' => DB::table('finance_accounts')->where('id', $id)->where('tenant_id', (int) $tenantId)->first()], 201);
     }
 
     public function updateAccount(Request $request, int $id): JsonResponse
@@ -125,9 +125,9 @@ class FinanceGlController extends Controller
             'description' => ['nullable', 'string', 'max:500'],
         ]);
 
-        DB::table('finance_accounts')->where('id', $id)->update(array_merge($validated, ['updated_at' => now()]));
+        DB::table('finance_accounts')->where('id', $id)->where('tenant_id', (int) $tenantId)->update(array_merge($validated, ['updated_at' => now()]));
 
-        return response()->json(['status' => 'success', 'data' => DB::table('finance_accounts')->find($id)]);
+        return response()->json(['status' => 'success', 'data' => DB::table('finance_accounts')->where('id', $id)->where('tenant_id', (int) $tenantId)->first()]);
     }
 
     public function destroyAccount(Request $request, int $id): JsonResponse
@@ -144,7 +144,7 @@ class FinanceGlController extends Controller
             return response()->json(['status' => 'error', 'message' => 'Cannot delete an account with posted journal lines.'], 422);
         }
 
-        DB::table('finance_accounts')->where('id', $id)->delete();
+        DB::table('finance_accounts')->where('id', $id)->where('tenant_id', (int) $tenantId)->delete();
 
         return response()->json(['status' => 'success', 'message' => 'Account deleted.']);
     }
@@ -205,15 +205,51 @@ class FinanceGlController extends Controller
             'lines.*.description' => ['nullable', 'string', 'max:300'],
         ]);
 
+        FinanceLedgerService::assertOwned('outlets', isset($validated['outlet_id']) ? (int) $validated['outlet_id'] : null, $tenantId, 'Outlet');
+
         $actor = $request->user();
-        $journal = FinanceLedgerService::createJournal(
-            $tenantId,
-            $validated,
-            $validated['lines'],
-            (bool) ($validated['post_immediately'] ?? false),
-            $actor?->id,
-            $actor?->name
-        );
+        $settings = FinanceLedgerService::ensureDefaultSettings($tenantId);
+        $sumDebit = round(array_sum(array_map(fn ($l) => (float) ($l['debit'] ?? 0), $validated['lines'])), 2);
+        $threshold = (float) ($settings->approval_threshold ?? 1000);
+        $wantsPost = (bool) ($validated['post_immediately'] ?? false);
+        $postNow = $wantsPost && $sumDebit < $threshold;
+
+        $journal = DB::transaction(function () use ($tenantId, $validated, $postNow, $wantsPost, $sumDebit, $actor) {
+            $journal = FinanceLedgerService::createJournal(
+                $tenantId,
+                $validated,
+                $validated['lines'],
+                $postNow,
+                $actor?->id,
+                $actor?->name
+            );
+
+            if ($wantsPost && ! $postNow && $actor?->id && $journal->status === 'draft') {
+                $existingApproval = DB::table('finance_approvals')
+                    ->where('tenant_id', (int) $tenantId)
+                    ->where('entity_type', 'journal')
+                    ->where('entity_id', (int) $journal->id)
+                    ->whereIn('status', ['pending', 'approved'])
+                    ->exists();
+
+                if (! $existingApproval) {
+                    DB::table('finance_approvals')->insert([
+                        'uuid' => (string) Str::uuid(),
+                        'tenant_id' => (int) $tenantId,
+                        'entity_type' => 'journal',
+                        'entity_id' => $journal->id,
+                        'amount' => $sumDebit,
+                        'reason' => "Journal {$journal->voucher_number} exceeds approval threshold",
+                        'status' => 'pending',
+                        'requested_by' => $actor->id,
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]);
+                }
+            }
+
+            return $journal;
+        });
 
         return response()->json(['status' => 'success', 'data' => $journal], 201);
     }
@@ -228,6 +264,17 @@ class FinanceGlController extends Controller
             abort_unless($j, 404, 'Journal voucher not found.');
             abort_if($j->status !== 'draft', 422, 'Only draft journals can be posted.');
 
+            $settings = FinanceLedgerService::ensureDefaultSettings($tenantId);
+            if ((float) $j->total_debit >= (float) ($settings->approval_threshold ?? 1000)) {
+                $approved = DB::table('finance_approvals')
+                    ->where('tenant_id', (int) $tenantId)
+                    ->where('entity_type', 'journal')
+                    ->where('entity_id', $j->id)
+                    ->where('status', 'approved')
+                    ->exists();
+                abort_unless($approved, 403, 'Journal exceeds approval threshold and requires director approval.');
+            }
+
             FinanceLedgerService::assertPeriodOpen($tenantId, (string) $j->entry_date);
 
             $sums = DB::table('finance_journal_lines')
@@ -236,7 +283,7 @@ class FinanceGlController extends Controller
                 ->first();
             abort_if(round((float) ($sums->d ?? 0), 2) !== round((float) ($sums->c ?? 0), 2), 422, 'Journal is not balanced.');
 
-            DB::table('finance_journals')->where('id', $id)->update([
+            DB::table('finance_journals')->where('id', $id)->where('tenant_id', (int) $tenantId)->update([
                 'status' => 'posted',
                 'posted_by' => $actor?->id,
                 'posted_at' => now(),
@@ -245,7 +292,7 @@ class FinanceGlController extends Controller
 
             FinanceLedgerService::recordAudit($tenantId, 'finance.journal.posted', 'finance_journals', (string) $id, ['voucher_number' => $j->voucher_number], $actor?->id, $actor?->name);
 
-            return DB::table('finance_journals')->find($id);
+            return DB::table('finance_journals')->where('id', $id)->where('tenant_id', (int) $tenantId)->first();
         });
 
         return response()->json(['status' => 'success', 'data' => $journal]);
@@ -330,18 +377,28 @@ class FinanceGlController extends Controller
         $now = now();
         $actor = $request->user();
 
-        DB::table('finance_periods')->updateOrInsert(
-            ['tenant_id' => (int) $tenantId, 'year' => $validated['year'], 'month' => $validated['month']],
-            [
+        DB::table('finance_periods')->insertOrIgnore([
+            'tenant_id' => (int) $tenantId,
+            'year' => $validated['year'],
+            'month' => $validated['month'],
+            'start_date' => $start,
+            'end_date' => $end,
+            'status' => 'open',
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+        DB::table('finance_periods')
+            ->where('tenant_id', (int) $tenantId)
+            ->where('year', $validated['year'])
+            ->where('month', $validated['month'])
+            ->update([
                 'start_date' => $start,
                 'end_date' => $end,
                 'status' => $status,
                 'closed_by' => $status === 'closed' ? $actor?->id : null,
                 'closed_at' => $status === 'closed' ? $now : null,
                 'updated_at' => $now,
-                'created_at' => $now,
-            ]
-        );
+            ]);
 
         FinanceLedgerService::recordAudit($tenantId, "finance.period.{$status}", 'finance_periods', "{$validated['year']}-{$validated['month']}", $validated, $actor?->id, $actor?->name);
 

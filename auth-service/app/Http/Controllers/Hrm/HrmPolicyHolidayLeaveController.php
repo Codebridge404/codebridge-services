@@ -35,7 +35,7 @@ class HrmPolicyHolidayLeaveController extends Controller
         }
 
         $now = now();
-        DB::table('hrm_settings')->insert([
+        DB::table('hrm_settings')->insertOrIgnore([
             'tenant_id' => $tenantId,
             'daily_work_hours' => 8.00,
             'grace_minutes' => 15,
@@ -303,7 +303,7 @@ class HrmPolicyHolidayLeaveController extends Controller
             ['unpaid', 'Unpaid Leave', 30.00, false, false],
         ];
         foreach ($defaults as [$code, $name, $days, $paid, $reqAttach]) {
-            DB::table('hrm_leave_types')->insert([
+            DB::table('hrm_leave_types')->insertOrIgnore([
                 'uuid' => (string) Str::uuid(),
                 'tenant_id' => $tenantId,
                 'code' => $code,
@@ -335,7 +335,7 @@ class HrmPolicyHolidayLeaveController extends Controller
         $allocated = $type ? (float) $type->default_days : 0.0;
         $now = now();
 
-        DB::table('hrm_leave_balances')->insert([
+        DB::table('hrm_leave_balances')->insertOrIgnore([
             'tenant_id' => $tenantId,
             'employee_id' => $employeeId,
             'leave_type_id' => $leaveTypeId,
@@ -473,7 +473,7 @@ class HrmPolicyHolidayLeaveController extends Controller
             $count++;
         }
 
-        return (float) max(1, $count);
+        return (float) $count;
     }
 
     public function storeLeave(Request $request): JsonResponse
@@ -504,44 +504,62 @@ class HrmPolicyHolidayLeaveController extends Controller
         $start = Carbon::parse($validated['start_date'])->startOfDay();
         $end = Carbon::parse($validated['end_date'])->startOfDay();
 
-        $overlap = DB::table('hrm_leave_requests')
-            ->where('tenant_id', $tenantId)
-            ->where('employee_id', $employee->id)
-            ->whereIn('status', ['pending', 'approved'])
-            ->where('start_date', '<=', $end->toDateString())
-            ->where('end_date', '>=', $start->toDateString())
-            ->exists();
-
-        if ($overlap) {
-            return response()->json(['status' => 'error', 'message' => 'This employee already has a pending or approved leave overlapping these dates.'], 422);
-        }
-
         $totalDays = $this->calculateLeaveDays($tenantId, $start, $end);
-        $bal = self::ensureBalance($tenantId, (int) $employee->id, (int) $leaveType->id, $start->year);
-        $remaining = (float) $bal->allocated_days + (float) $bal->carried_over_days - (float) $bal->used_days;
-        if ($leaveType->is_paid && $totalDays > $remaining) {
-            return response()->json([
-                'status' => 'error',
-                'message' => "Insufficient {$leaveType->name} balance ({$remaining} day(s) remaining, requested {$totalDays}).",
-            ], 422);
+        if ($totalDays <= 0) {
+            return response()->json(['status' => 'error', 'message' => 'Selected date range contains no working days.'], 422);
         }
 
-        $now = now();
-        $id = DB::table('hrm_leave_requests')->insertGetId([
-            'uuid' => (string) Str::uuid(),
-            'tenant_id' => $tenantId,
-            'employee_id' => $employee->id,
-            'leave_type_id' => $leaveType->id,
-            'start_date' => $start->toDateString(),
-            'end_date' => $end->toDateString(),
-            'total_days' => $totalDays,
-            'reason' => $validated['reason'] ?? null,
-            'status' => 'pending',
-            'created_at' => $now,
-            'updated_at' => $now,
-        ]);
+        self::ensureBalance($tenantId, (int) $employee->id, (int) $leaveType->id, $start->year);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('hrm_leave_requests')->find($id)], 201);
+        $result = DB::transaction(function () use ($tenantId, $employee, $leaveType, $start, $end, $totalDays, $validated) {
+            $overlap = DB::table('hrm_leave_requests')
+                ->where('tenant_id', $tenantId)
+                ->where('employee_id', $employee->id)
+                ->whereIn('status', ['pending', 'approved'])
+                ->where('start_date', '<=', $end->toDateString())
+                ->where('end_date', '>=', $start->toDateString())
+                ->lockForUpdate()
+                ->exists();
+
+            if ($overlap) {
+                return ['code' => 422, 'body' => ['status' => 'error', 'message' => 'This employee already has a pending or approved leave overlapping these dates.']];
+            }
+
+            $bal = DB::table('hrm_leave_balances')
+                ->where('tenant_id', $tenantId)
+                ->where('employee_id', $employee->id)
+                ->where('leave_type_id', $leaveType->id)
+                ->where('year', $start->year)
+                ->lockForUpdate()
+                ->first();
+
+            $remaining = (float) ($bal->allocated_days ?? 0) + (float) ($bal->carried_over_days ?? 0) - (float) ($bal->used_days ?? 0);
+            if ($leaveType->is_paid && $totalDays > $remaining) {
+                return ['code' => 422, 'body' => [
+                    'status' => 'error',
+                    'message' => "Insufficient {$leaveType->name} balance ({$remaining} day(s) remaining, requested {$totalDays}).",
+                ]];
+            }
+
+            $now = now();
+            $id = DB::table('hrm_leave_requests')->insertGetId([
+                'uuid' => (string) Str::uuid(),
+                'tenant_id' => $tenantId,
+                'employee_id' => $employee->id,
+                'leave_type_id' => $leaveType->id,
+                'start_date' => $start->toDateString(),
+                'end_date' => $end->toDateString(),
+                'total_days' => $totalDays,
+                'reason' => $validated['reason'] ?? null,
+                'status' => 'pending',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+
+            return ['code' => 201, 'body' => ['status' => 'success', 'data' => DB::table('hrm_leave_requests')->find($id)]];
+        });
+
+        return response()->json($result['body'], $result['code']);
     }
 
     public function approveLeave(Request $request, int $id): JsonResponse
@@ -640,24 +658,66 @@ class HrmPolicyHolidayLeaveController extends Controller
 
         $actor = $request->user();
         $isAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($actor)
-            || in_array(strtolower((string) ($actor?->role ?? '')), ['organization', 'organization_owner', 'owner', 'admin', 'tenant_admin', 'outlet_manager'], true);
+            || UserAuthorizationService::isTenantAdmin($actor, $tenantId)
+            || UserAuthorizationService::isOutletManager($actor, $tenantId);
 
-        $req = DB::table('hrm_leave_requests')->where('id', $id)->where('tenant_id', $tenantId)->first();
-        if (! $req) {
-            return response()->json(['status' => 'error', 'message' => 'Leave request not found.'], 404);
-        }
-        if ($req->status !== 'pending') {
-            return response()->json(['status' => 'error', 'message' => 'Only pending leave requests can be cancelled.'], 422);
-        }
-        if (! $isAdmin) {
-            $emp = DB::table('employees')->where('id', $req->employee_id)->where('tenant_id', $tenantId)->first();
-            if (! $emp || (int) $emp->user_id !== (int) $actor?->id) {
-                return response()->json(['status' => 'error', 'message' => 'Forbidden.'], 403);
+        $result = DB::transaction(function () use ($tenantId, $id, $actor, $isAdmin) {
+            $req = DB::table('hrm_leave_requests')
+                ->where('id', $id)
+                ->where('tenant_id', $tenantId)
+                ->lockForUpdate()
+                ->first();
+            if (! $req) {
+                return ['code' => 404, 'body' => ['status' => 'error', 'message' => 'Leave request not found.']];
             }
-        }
+            if (! in_array($req->status, ['pending', 'approved'], true)) {
+                return ['code' => 422, 'body' => ['status' => 'error', 'message' => 'Only pending or approved leave requests can be cancelled.']];
+            }
+            if (! $isAdmin) {
+                $emp = DB::table('employees')->where('id', $req->employee_id)->where('tenant_id', $tenantId)->first();
+                if (! $emp || (int) $emp->user_id !== (int) $actor?->id) {
+                    return ['code' => 403, 'body' => ['status' => 'error', 'message' => 'Forbidden.']];
+                }
+                if ($req->status !== 'pending') {
+                    return ['code' => 403, 'body' => ['status' => 'error', 'message' => 'Only administrators or managers can cancel approved leave requests.']];
+                }
+                if (Carbon::parse($req->start_date)->toDateString() <= now()->toDateString()) {
+                    return ['code' => 422, 'body' => ['status' => 'error', 'message' => 'Cannot cancel leave requests that have already started or passed.']];
+                }
+            }
 
-        DB::table('hrm_leave_requests')->where('id', $id)->update(['status' => 'cancelled', 'updated_at' => now()]);
+            if ($req->status === 'approved' && Carbon::parse($req->start_date)->toDateString() <= now()->toDateString()) {
+                return ['code' => 422, 'body' => ['status' => 'error', 'message' => 'Already-started or past approved leave requests cannot be cancelled.']];
+            }
 
-        return response()->json(['status' => 'success', 'data' => DB::table('hrm_leave_requests')->find($id)]);
+            if ($req->status === 'approved') {
+                $year = Carbon::parse($req->start_date)->year;
+                $bal = DB::table('hrm_leave_balances')
+                    ->where('tenant_id', $tenantId)
+                    ->where('employee_id', $req->employee_id)
+                    ->where('leave_type_id', $req->leave_type_id)
+                    ->where('year', $year)
+                    ->lockForUpdate()
+                    ->first();
+                if ($bal) {
+                    DB::table('hrm_leave_balances')
+                        ->where('id', $bal->id)
+                        ->where('tenant_id', $tenantId)
+                        ->update([
+                            'used_days' => max(0.0, round((float) $bal->used_days - (float) $req->total_days, 2)),
+                            'updated_at' => now(),
+                        ]);
+                }
+            }
+
+            DB::table('hrm_leave_requests')
+                ->where('id', $id)
+                ->where('tenant_id', $tenantId)
+                ->update(['status' => 'cancelled', 'updated_at' => now()]);
+
+            return ['code' => 200, 'body' => ['status' => 'success', 'data' => DB::table('hrm_leave_requests')->find($id)]];
+        });
+
+        return response()->json($result['body'], $result['code']);
     }
 }

@@ -2,8 +2,8 @@
 
 /**
  * Author: Antigravity Team
- * Date: 2026-12-17
- * Task: Financial-Phases-1-5 - Complete Financial & Accounting API Routes with Tiered RBAC
+ * Date: 2026-12-18
+ * Task: Financial-Phases-1-5, BE-89 - Complete Financial & Accounting API Routes with Tiered RBAC
  */
 
 use App\Http\Controllers\Api\V1\Finance\FinanceArApBankController;
@@ -24,11 +24,8 @@ $directorRoles = 'role:organization,organization_owner,owner,admin,tenant_admin,
 */
 Route::middleware(['auth:sanctum', 'module:finance', $readRoles])->group(function () {
     Route::get('/expenses', [FinanceController::class, 'expenses']);
-    Route::post('/expenses', [FinanceController::class, 'storeExpense']);
     Route::get('/income', [FinanceController::class, 'incomes']);
-    Route::post('/income', [FinanceController::class, 'storeIncome']);
     Route::get('/bank-accounts', [FinanceController::class, 'bankAccounts']);
-    Route::post('/bank-accounts', [FinanceController::class, 'storeBankAccount']);
 
     // Read-tier Financial Suite endpoints
     Route::prefix('finance')->group(function () {
@@ -64,6 +61,12 @@ Route::middleware(['auth:sanctum', 'module:finance', $readRoles])->group(functio
 | Accounting Operations Tier (Accountants & Admins)
 |--------------------------------------------------------------------------
 */
+Route::middleware(['auth:sanctum', 'module:finance', $opsRoles])->group(function () {
+    Route::post('/expenses', [FinanceController::class, 'storeExpense']);
+    Route::post('/income', [FinanceController::class, 'storeIncome']);
+    Route::post('/bank-accounts', [FinanceController::class, 'storeBankAccount']);
+});
+
 Route::middleware(['auth:sanctum', 'module:finance', $opsRoles])->prefix('finance')->group(function () {
     Route::post('/accounts', [FinanceGlController::class, 'storeAccount']);
     Route::post('/accounts/import-gdt-preset', [FinanceGlController::class, 'importGdtPreset']);
@@ -85,8 +88,6 @@ Route::middleware(['auth:sanctum', 'module:finance', $opsRoles])->prefix('financ
 
     Route::post('/bank-accounts/{bankAccountId}/import-statement', [FinanceArApBankController::class, 'importBankStatement'])->whereNumber('bankAccountId');
     Route::post('/statements/{lineId}/match', [FinanceArApBankController::class, 'matchBankStatement'])->whereNumber('lineId');
-
-    Route::post('/fx/revalue', [FinanceReportFxTaxController::class, 'revalueFx']);
 
     Route::post('/integrations/pos-shift-post', [FinanceIntegrationGovController::class, 'posShiftPost']);
     Route::post('/integrations/inventory-sync', [FinanceIntegrationGovController::class, 'inventorySync']);
@@ -113,6 +114,7 @@ Route::middleware(['auth:sanctum', 'module:finance', $directorRoles])->prefix('f
     Route::put('/settings', [FinanceGlController::class, 'updateSettings']);
     Route::post('/periods/close', [FinanceGlController::class, 'closePeriod']);
     Route::post('/periods/reopen', [FinanceGlController::class, 'reopenPeriod']);
+    Route::post('/fx/revalue', [FinanceReportFxTaxController::class, 'revalueFx']);
     Route::patch('/approvals/{id}/approve', [FinanceIntegrationGovController::class, 'approveRequest'])->whereNumber('id');
     Route::patch('/approvals/{id}/reject', [FinanceIntegrationGovController::class, 'rejectRequest'])->whereNumber('id');
 });

@@ -19,13 +19,13 @@ Route::get('/tenants/modules', [TenantModuleController::class, 'index']);
 Route::put('/tenants/modules', [TenantModuleController::class, 'update']);
 
 // #9 Multi-Branch Active Outlet Context Switcher (Any authenticated tenant member)
-Route::post('/tenants/switch-outlet', [OrganizationSuiteController::class, 'switchOutlet']);
+Route::post('/tenants/switch-outlet', [OrganizationSuiteController::class, 'switchOutlet'])->middleware('throttle:60,1');
 
 // #13 Multi-Store Enterprise Policy (Read)
-Route::get('/tenants/multi-store-policy', [OrganizationSuiteController::class, 'getMultiStorePolicy']);
+Route::get('/tenants/multi-store-policy', [OrganizationSuiteController::class, 'getMultiStorePolicy'])->middleware('throttle:60,1');
 
 // Organization Admin / Owner Suite Endpoints (#8, #11, #13, #14, #15)
-Route::middleware('role:organization,organization_owner,owner,admin,tenant_admin,super_admin')->group(function () {
+Route::middleware(['role:organization,organization_owner,owner,admin,tenant_admin,super_admin', 'throttle:60,1'])->group(function () {
     Route::get('/tenants/billing/invoices', [OrganizationSuiteController::class, 'listBillingInvoices']);
     Route::post('/tenants/billing/upgrade', [OrganizationSuiteController::class, 'upgradePlan']);
 

@@ -3,12 +3,14 @@
 namespace App\Http\Controllers\Organization;
 
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\Hrm\HrmScheduleDocumentQrController;
 use App\Http\Requests\Attendance\ClockInRequest;
 use App\Http\Requests\Attendance\ClockOutRequest;
 use App\Services\TenantAccess;
 use App\Support\SchemaGuard;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * [BD-0060] Staff Shift Attendance, Clock In/Out & GPS Geofencing Controller
@@ -73,7 +75,7 @@ class AttendanceController extends Controller
         }
 
         $perPage = min(100, max(1, (int) $request->query('per_page', 50)));
-        $paginator = $query->select(
+        $selects = [
             'a.id',
             'a.user_id',
             'a.employee_id',
@@ -85,8 +87,12 @@ class AttendanceController extends Controller
             DB::raw("COALESCE(u.name, CONCAT(e.first_name, ' ', e.last_name), 'Staff') as staff_name"),
             DB::raw('COALESCE(u.email, e.email) as staff_email'),
             'o.name as outlet_name',
-            'a.created_at'
-        )
+            'a.created_at',
+        ];
+        if (Schema::hasColumn('attendances', 'attendance_method')) {
+            $selects[] = 'a.attendance_method';
+        }
+        $paginator = $query->select($selects)
             ->orderBy('a.clock_in', 'desc')
             ->paginate($perPage);
 
@@ -109,7 +115,7 @@ class AttendanceController extends Controller
 
         $userId = $validated['user_id'] ?? $request->user()?->id;
         $employeeId = $validated['employee_id'] ?? null;
-        $outletId = $validated['outlet_id'] ?? $request->user()?->outlet_id;
+        $outletId = $validated['outlet_id'] ?? null;
 
         $actor = $request->user();
         if (! TenantAccess::isAdmin($actor)) {
@@ -123,6 +129,35 @@ class AttendanceController extends Controller
         }
         if ($employeeId) {
             TenantAccess::record('employees', $employeeId, $request);
+        }
+        if (! $outletId && $tenantId) {
+            $empQuery = DB::table('employees')->where('tenant_id', $tenantId);
+            if ($employeeId) {
+                $outletId = (clone $empQuery)->where('id', $employeeId)->value('outlet_id');
+            } elseif ($userId) {
+                $outletId = (clone $empQuery)->where('user_id', $userId)->value('outlet_id');
+            }
+
+            if (! $outletId && $userId && Schema::hasTable('tenant_user_outlets')) {
+                $tenantUserId = DB::table('tenant_users')
+                    ->where('tenant_id', $tenantId)
+                    ->where('user_id', $userId)
+                    ->where('status', 'active')
+                    ->value('id');
+                if ($tenantUserId) {
+                    $assignedOutlets = DB::table('tenant_user_outlets as tuo')
+                        ->join('outlets as o', 'tuo.outlet_uuid', '=', 'o.uuid')
+                        ->where('tuo.tenant_user_id', $tenantUserId)
+                        ->where('tuo.is_active', true)
+                        ->where('o.tenant_id', $tenantId)
+                        ->where('o.is_active', true)
+                        ->limit(2)
+                        ->pluck('o.id');
+                    if ($assignedOutlets->count() === 1) {
+                        $outletId = $assignedOutlets->first();
+                    }
+                }
+            }
         }
         if ($outletId) {
             TenantAccess::record('outlets', $outletId, $request);
@@ -153,8 +188,12 @@ class AttendanceController extends Controller
         $verifiedLat = null;
         $verifiedLng = null;
         $qrToken = $request->input('qr_token');
+        $rawLat = $request->input('lat') !== null && $request->input('lat') !== '' ? $request->input('lat') : $request->input('latitude');
+        $rawLng = $request->input('lng') !== null && $request->input('lng') !== '' ? $request->input('lng') : $request->input('longitude');
+        $hasCoords = $rawLat !== null && $rawLat !== '' && $rawLng !== null && $rawLng !== '';
+
         if (is_string($qrToken) && trim($qrToken) !== '' && $tenantId) {
-            $verifiedOutlet = \App\Http\Controllers\Hrm\HrmScheduleDocumentQrController::verifyQrToken(
+            $verifiedOutlet = HrmScheduleDocumentQrController::verifyQrToken(
                 trim($qrToken),
                 (int) $tenantId,
                 $outletId ? (int) $outletId : null
@@ -167,26 +206,40 @@ class AttendanceController extends Controller
             }
             $outletId = $verifiedOutlet;
             $attendanceMethod = 'qr_kiosk';
-        } elseif ($request->filled('latitude') && $request->filled('longitude') && $outletId && $tenantId) {
-            $lat = (float) $request->input('latitude');
-            $lng = (float) $request->input('longitude');
+        } elseif ($outletId && $tenantId) {
             $outlet = DB::table('outlets')->where('id', $outletId)->where('tenant_id', $tenantId)->first();
-            if ($outlet && ! empty($outlet->latitude) && ! empty($outlet->longitude) && ! empty($outlet->geofence_radius_m)) {
-                $earth = 6371000.0;
-                $dLat = deg2rad($lat - (float) $outlet->latitude);
-                $dLng = deg2rad($lng - (float) $outlet->longitude);
-                $a = sin($dLat / 2) ** 2 + cos(deg2rad((float) $outlet->latitude)) * cos(deg2rad($lat)) * sin($dLng / 2) ** 2;
-                $distance = $earth * 2 * atan2(sqrt($a), sqrt(max(0.0, 1 - $a)));
-                if ($distance > (float) $outlet->geofence_radius_m) {
-                    return response()->json([
-                        'status' => 'error',
-                        'message' => 'Outside outlet geofence radius ('.round($distance).'m away, max '.$outlet->geofence_radius_m.'m).',
-                    ], 422);
-                }
+            $outletLat = $outlet->geofence_lat ?? $outlet->latitude ?? null;
+            $outletLng = $outlet->geofence_lng ?? $outlet->longitude ?? null;
+            $outletRadius = $outlet->geofence_radius_m ?? null;
+            $hasGeofence = $outlet && $outletLat !== null && $outletLng !== null && $outletRadius !== null && (float) $outletRadius > 0;
+
+            if ($hasGeofence && ! $hasCoords) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'GPS coordinates (lat/lng) or a valid branch QR token are required to clock in at this outlet.',
+                ], 422);
             }
-            $verifiedLat = $lat;
-            $verifiedLng = $lng;
-            $attendanceMethod = 'gps';
+
+            if ($hasCoords) {
+                $lat = (float) $rawLat;
+                $lng = (float) $rawLng;
+                if ($hasGeofence) {
+                    $earth = 6371000.0;
+                    $dLat = deg2rad($lat - (float) $outletLat);
+                    $dLng = deg2rad($lng - (float) $outletLng);
+                    $a = sin($dLat / 2) ** 2 + cos(deg2rad((float) $outletLat)) * cos(deg2rad($lat)) * sin($dLng / 2) ** 2;
+                    $distance = $earth * 2 * atan2(sqrt($a), sqrt(max(0.0, 1 - $a)));
+                    if ($distance > (float) $outletRadius) {
+                        return response()->json([
+                            'status' => 'error',
+                            'message' => 'Outside outlet geofence radius ('.round($distance).'m away, max '.$outletRadius.'m).',
+                        ], 422);
+                    }
+                }
+                $verifiedLat = $lat;
+                $verifiedLng = $lng;
+                $attendanceMethod = 'gps';
+            }
         }
 
         $insertData = [
@@ -201,7 +254,7 @@ class AttendanceController extends Controller
             'created_at' => now(),
             'updated_at' => now(),
         ];
-        if (\Illuminate\Support\Facades\Schema::hasColumn('attendances', 'attendance_method')) {
+        if (Schema::hasColumn('attendances', 'attendance_method')) {
             $insertData['attendance_method'] = $attendanceMethod;
             $insertData['verified_lat'] = $verifiedLat;
             $insertData['verified_lng'] = $verifiedLng;

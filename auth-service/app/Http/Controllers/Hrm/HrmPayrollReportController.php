@@ -16,6 +16,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
@@ -242,21 +243,70 @@ class HrmPayrollReportController extends Controller
             'period_start' => ['required', 'date'],
             'period_end' => ['required', 'date', 'after_or_equal:period_start'],
             'pay_date' => ['nullable', 'date'],
-            'currency' => ['sometimes', 'string', 'max:10'],
+            'currency' => ['sometimes', 'string', 'in:USD,KHR'],
+            'include_pos_commissions' => ['sometimes', 'boolean'],
+            'commission_rate' => ['sometimes', 'numeric', 'min:0', 'max:100'],
         ]);
 
         $start = Carbon::parse($validated['period_start'])->toDateString();
         $end = Carbon::parse($validated['period_end'])->toDateString();
         $actor = $request->user();
 
-        $run = DB::transaction(function () use ($tenantId, $validated, $start, $end, $actor) {
+        $posSalesByUser = [];
+        $includeCommissions = (bool) ($validated['include_pos_commissions'] ?? false);
+        if ($includeCommissions) {
+            $baseUrl = rtrim((string) config('services.internal.operations_url', config('services.operations.url', 'http://codebridge-operations-service:8000')), '/');
+            $token = (string) config('services.internal.token', config('services.operations.internal_token', ''));
+            $headers = $token !== '' ? ['X-Internal-Service-Token' => $token, 'Accept' => 'application/json'] : ['Accept' => 'application/json'];
+            try {
+                $resp = Http::timeout(5)->withHeaders($headers)
+                    ->get($baseUrl.'/api/v1/internal/hrm/pos-commissions', [
+                        'tenant_id' => $tenantId,
+                        'from' => $start,
+                        'to' => $end,
+                    ]);
+                if (! $resp->successful()) {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => 'Unable to fetch POS commissions from operations-service.',
+                    ], 503);
+                }
+                foreach ((array) $resp->json('data', []) as $row) {
+                    if (! empty($row['user_id'])) {
+                        $posSalesByUser[(int) $row['user_id']] = (float) ($row['total_sales'] ?? 0);
+                    }
+                }
+            } catch (\Throwable) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Unable to reach operations-service for POS commissions.',
+                ], 503);
+            }
+        }
+
+        $run = DB::transaction(function () use ($tenantId, $validated, $start, $end, $actor, $includeCommissions, $posSalesByUser) {
             $settings = DB::table('hrm_settings')->where('tenant_id', $tenantId)->first();
             $dailyHours = (float) ($settings->daily_work_hours ?? 8.0);
-            $otMult = (float) ($settings->weekday_ot_multiplier ?? 1.5);
+            $weekdayOtMult = (float) ($settings->weekday_ot_multiplier ?? 1.5);
+            $weekendOtMult = (float) ($settings->weekend_ot_multiplier ?? 2.0);
+            $holidayOtMult = (float) ($settings->holiday_ot_multiplier ?? 2.0);
+            $workingDays = isset($settings->working_days)
+                ? (json_decode((string) $settings->working_days, true) ?: ['mon', 'tue', 'wed', 'thu', 'fri'])
+                : ['mon', 'tue', 'wed', 'thu', 'fri'];
             $nssfEmpRate = (float) ($settings->nssf_employee_rate ?? 2.0);
             $nssfErRate = (float) ($settings->nssf_employer_rate ?? 4.6);
             $nssfCap = (float) ($settings->nssf_cap_khr ?? 1200000.0);
             $fx = (float) ($settings->exchange_rate_khr ?? 4100.0);
+            if ($fx <= 0) {
+                $fx = 4100.0;
+            }
+            $currency = strtoupper($validated['currency'] ?? 'USD');
+
+            $holidayRows = DB::table('hrm_holidays')
+                ->where('tenant_id', $tenantId)
+                ->whereBetween('holiday_date', [$start, $end])
+                ->get(['holiday_date', 'outlet_id']);
+            $dayMap = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 
             $now = now();
             $runId = DB::table('hrm_payroll_runs')->insertGetId([
@@ -266,7 +316,7 @@ class HrmPayrollReportController extends Controller
                 'period_start' => $start,
                 'period_end' => $end,
                 'pay_date' => ! empty($validated['pay_date']) ? Carbon::parse($validated['pay_date'])->toDateString() : now()->toDateString(),
-                'currency' => strtoupper($validated['currency'] ?? 'USD'),
+                'currency' => $currency,
                 'status' => 'draft',
                 'created_by' => $actor?->id,
                 'created_at' => $now,
@@ -287,40 +337,63 @@ class HrmPayrollReportController extends Controller
             foreach ($employees as $emp) {
                 $base = round((float) ($emp->salary ?? 0), 2);
 
-                // Compute overtime from completed attendance logs in period
+                // Compute overtime from completed attendance logs in period (include user_id-only clock-ins)
                 $attRows = DB::table('attendances')
                     ->where('tenant_id', $tenantId)
-                    ->where('employee_id', $emp->id)
+                    ->where(function ($q) use ($emp) {
+                        $q->where('employee_id', $emp->id);
+                        if (! empty($emp->user_id)) {
+                            $q->orWhere('user_id', $emp->user_id);
+                        }
+                    })
                     ->whereNotNull('clock_in')
                     ->whereNotNull('clock_out')
                     ->whereBetween('date', [$start, $end])
                     ->get();
 
                 $otHours = 0.0;
+                $weightedOtHours = 0.0;
                 foreach ($attRows as $att) {
                     $worked = max(0, Carbon::parse($att->clock_in)->diffInMinutes(Carbon::parse($att->clock_out)) / 60.0);
                     if ($worked > $dailyHours) {
-                        $otHours += ($worked - $dailyHours);
+                        $extra = $worked - $dailyHours;
+                        $attDate = Carbon::parse($att->date ?? $att->clock_in);
+                        $attDateStr = $attDate->toDateString();
+                        $dow = $dayMap[$attDate->dayOfWeek];
+                        $isHoliday = $holidayRows->contains(fn ($h) => $h->holiday_date === $attDateStr && ($h->outlet_id === null || (int) $h->outlet_id === (int) ($emp->outlet_id ?? 0)));
+                        $isWeekend = ! in_array($dow, $workingDays, true);
+                        $mult = $isHoliday ? $holidayOtMult : ($isWeekend ? $weekendOtMult : $weekdayOtMult);
+                        $otHours += $extra;
+                        $weightedOtHours += $extra * $mult;
                     }
                 }
                 $otHours = round($otHours, 2);
                 $hourlyRate = $dailyHours > 0 ? ($base / (26 * $dailyHours)) : 0;
-                $otPay = round($otHours * $hourlyRate * $otMult, 2);
+                $otPay = round($weightedOtHours * $hourlyRate, 2);
 
-                // Approved unpaid reimbursements
-                $reimbTotal = round((float) DB::table('hrm_reimbursements')
+                // Approved unpaid reimbursements — lock and bind to this draft run to prevent double-counting
+                $reimbRows = DB::table('hrm_reimbursements')
                     ->where('tenant_id', $tenantId)
                     ->where('employee_id', $emp->id)
                     ->where('status', 'approved')
                     ->whereNull('payroll_run_id')
-                    ->sum('amount'), 2);
+                    ->lockForUpdate()
+                    ->get(['id', 'amount']);
+                $reimbTotal = round((float) $reimbRows->sum('amount'), 2);
+                if ($reimbRows->isNotEmpty()) {
+                    DB::table('hrm_reimbursements')
+                        ->where('tenant_id', $tenantId)
+                        ->whereIn('id', $reimbRows->pluck('id')->all())
+                        ->update(['payroll_run_id' => $runId, 'updated_at' => $now]);
+                }
 
-                // Approved active advances installment deduction
+                // Approved active advances installment deduction — lock rows to prevent concurrent draft over-deduction
                 $advances = DB::table('hrm_advances')
                     ->where('tenant_id', $tenantId)
                     ->where('employee_id', $emp->id)
                     ->where('status', 'approved')
                     ->where('remaining_amount', '>', 0)
+                    ->lockForUpdate()
                     ->get();
                 $advDeduction = 0.0;
                 foreach ($advances as $adv) {
@@ -329,9 +402,25 @@ class HrmPayrollReportController extends Controller
                 }
                 $advDeduction = round($advDeduction, 2);
 
-                $taxableGross = round($base + $otPay, 2);
-                $nssf = HrmPayrollCalculator::computeNssf($taxableGross, $nssfEmpRate, $nssfErRate, $nssfCap, $fx);
-                $salaryTax = HrmPayrollCalculator::computeCambodiaSalaryTax(max(0, $taxableGross - $nssf['employee']), $fx);
+                $commRate = (float) ($validated['commission_rate'] ?? ($emp->commission_rate ?? ($settings->pos_commission_rate ?? 0)));
+                $commissions = ($includeCommissions && ! empty($emp->user_id) && $commRate > 0)
+                    ? round(($posSalesByUser[(int) $emp->user_id] ?? 0.0) * ($commRate / 100.0), 2)
+                    : 0.0;
+
+                $taxableGross = round($base + $otPay + $commissions, 2);
+                if ($currency === 'KHR') {
+                    $taxableGrossUsd = $taxableGross / $fx;
+                    $nssfUsd = HrmPayrollCalculator::computeNssf($taxableGrossUsd, $nssfEmpRate, $nssfErRate, $nssfCap, $fx);
+                    $salaryTaxUsd = HrmPayrollCalculator::computeCambodiaSalaryTax(max(0, $taxableGrossUsd - $nssfUsd['employee']), $fx);
+                    $nssf = [
+                        'employee' => round($nssfUsd['employee'] * $fx, 2),
+                        'employer' => round($nssfUsd['employer'] * $fx, 2),
+                    ];
+                    $salaryTax = round($salaryTaxUsd * $fx, 2);
+                } else {
+                    $nssf = HrmPayrollCalculator::computeNssf($taxableGross, $nssfEmpRate, $nssfErRate, $nssfCap, $fx);
+                    $salaryTax = HrmPayrollCalculator::computeCambodiaSalaryTax(max(0, $taxableGross - $nssf['employee']), $fx);
+                }
 
                 $gross = round($taxableGross + $reimbTotal, 2);
                 $totalDed = round($nssf['employee'] + $salaryTax + $advDeduction, 2);
@@ -345,7 +434,7 @@ class HrmPayrollReportController extends Controller
                     'base_salary' => $base,
                     'overtime_hours' => $otHours,
                     'overtime_pay' => $otPay,
-                    'commissions' => 0,
+                    'commissions' => $commissions,
                     'reimbursements' => $reimbTotal,
                     'allowances' => 0,
                     'gross_pay' => $gross,
@@ -415,17 +504,27 @@ class HrmPayrollReportController extends Controller
 
             // Settle reimbursements and decrement active advance balances atomically
             $slips = DB::table('hrm_payroll_slips')->where('payroll_run_id', $id)->where('tenant_id', $tenantId)->get();
+            $slipsModified = false;
             foreach ($slips as $slip) {
                 if ((float) $slip->reimbursements > 0) {
                     DB::table('hrm_reimbursements')
                         ->where('tenant_id', $tenantId)
                         ->where('employee_id', $slip->employee_id)
                         ->where('status', 'approved')
-                        ->whereNull('payroll_run_id')
-                        ->update(['status' => 'paid', 'payroll_run_id' => $id, 'updated_at' => $now]);
+                        ->where('payroll_run_id', $id)
+                        ->update(['status' => 'paid', 'updated_at' => $now]);
                 }
 
-                $toDeduct = (float) $slip->advance_deduction;
+                $collectible = max(0.0, round(
+                    (float) $slip->gross_pay
+                    - (float) $slip->nssf_employee
+                    - (float) $slip->salary_tax
+                    - (float) $slip->other_deductions,
+                    2
+                ));
+                $scheduledAdvance = (float) $slip->advance_deduction;
+                $cappedAdvance = min($scheduledAdvance, $collectible);
+                $toDeduct = $cappedAdvance;
                 if ($toDeduct > 0) {
                     $advances = DB::table('hrm_advances')
                         ->where('tenant_id', $tenantId)
@@ -441,7 +540,7 @@ class HrmPayrollReportController extends Controller
                         }
                         $apply = min((float) $adv->remaining_amount, $toDeduct);
                         $newRem = round((float) $adv->remaining_amount - $apply, 2);
-                        DB::table('hrm_advances')->where('id', $adv->id)->update([
+                        DB::table('hrm_advances')->where('id', $adv->id)->where('tenant_id', $tenantId)->update([
                             'remaining_amount' => $newRem,
                             'status' => $newRem <= 0 ? 'repaid' : 'approved',
                             'updated_at' => $now,
@@ -450,11 +549,30 @@ class HrmPayrollReportController extends Controller
                     }
                 }
 
-                $emp = DB::table('employees')->where('id', $slip->employee_id)->first();
+                $effectiveNetPay = (float) $slip->net_pay;
+                if ($cappedAdvance < $scheduledAdvance) {
+                    $newTotalDed = round(
+                        (float) $slip->nssf_employee
+                        + (float) $slip->salary_tax
+                        + $cappedAdvance
+                        + (float) $slip->other_deductions,
+                        2
+                    );
+                    $effectiveNetPay = round(max(0.0, (float) $slip->gross_pay - $newTotalDed), 2);
+                    DB::table('hrm_payroll_slips')->where('id', $slip->id)->where('tenant_id', $tenantId)->update([
+                        'advance_deduction' => $cappedAdvance,
+                        'total_deductions' => $newTotalDed,
+                        'net_pay' => $effectiveNetPay,
+                        'updated_at' => $now,
+                    ]);
+                    $slipsModified = true;
+                }
+
+                $emp = DB::table('employees')->where('id', $slip->employee_id)->where('tenant_id', $tenantId)->first();
                 if ($emp?->user_id) {
                     NotificationInboxService::dispatch(
                         title: "Payslip ready: {$run->label}",
-                        message: "Your payslip for {$run->label} is approved. Net pay: {$run->currency} ".number_format((float) $slip->net_pay, 2),
+                        message: "Your payslip for {$run->label} is approved. Net pay: {$run->currency} ".number_format($effectiveNetPay, 2),
                         category: 'hrm',
                         severity: 'info',
                         tenantId: $tenantId,
@@ -463,6 +581,19 @@ class HrmPayrollReportController extends Controller
                         metadata: ['payroll_run_id' => $id, 'slip_id' => $slip->id]
                     );
                 }
+            }
+
+            if ($slipsModified) {
+                $totals = DB::table('hrm_payroll_slips')
+                    ->where('payroll_run_id', $id)
+                    ->where('tenant_id', $tenantId)
+                    ->selectRaw('SUM(total_deductions) as d, SUM(net_pay) as n')
+                    ->first();
+                DB::table('hrm_payroll_runs')->where('id', $id)->where('tenant_id', $tenantId)->update([
+                    'total_deductions' => round((float) ($totals->d ?? 0), 2),
+                    'total_net' => round((float) ($totals->n ?? 0), 2),
+                    'updated_at' => $now,
+                ]);
             }
 
             return ['code' => 200, 'body' => ['status' => 'success', 'data' => DB::table('hrm_payroll_runs')->find($id)]];
@@ -523,34 +654,69 @@ class HrmPayrollReportController extends Controller
         $allowances = array_key_exists('allowances', $validated) ? (float) $validated['allowances'] : (float) $slip->allowances;
         $otherDed = array_key_exists('other_deductions', $validated) ? (float) $validated['other_deductions'] : (float) $slip->other_deductions;
 
-        $gross = round((float) $slip->base_salary + (float) $slip->overtime_pay + $commissions + (float) $slip->reimbursements + $allowances, 2);
-        $totalDed = round((float) $slip->nssf_employee + (float) $slip->salary_tax + (float) $slip->advance_deduction + $otherDed, 2);
+        $run = DB::table('hrm_payroll_runs')
+            ->where('id', $slip->payroll_run_id)
+            ->where('tenant_id', $tenantId)
+            ->first();
+        $currency = strtoupper((string) ($run->currency ?? 'USD'));
+
+        $settings = DB::table('hrm_settings')->where('tenant_id', $tenantId)->first();
+        $nssfEmpRate = (float) ($settings->nssf_employee_rate ?? 2.0);
+        $nssfErRate = (float) ($settings->nssf_employer_rate ?? 4.6);
+        $nssfCap = (float) ($settings->nssf_cap_khr ?? 1200000.0);
+        $fx = (float) ($settings->exchange_rate_khr ?? 4100.0);
+        if ($fx <= 0) {
+            $fx = 4100.0;
+        }
+
+        $taxableGross = round((float) $slip->base_salary + (float) $slip->overtime_pay + $commissions + $allowances, 2);
+        if ($currency === 'KHR') {
+            $taxableGrossUsd = $taxableGross / $fx;
+            $nssfUsd = HrmPayrollCalculator::computeNssf($taxableGrossUsd, $nssfEmpRate, $nssfErRate, $nssfCap, $fx);
+            $salaryTaxUsd = HrmPayrollCalculator::computeCambodiaSalaryTax(max(0, $taxableGrossUsd - $nssfUsd['employee']), $fx);
+            $nssf = [
+                'employee' => round($nssfUsd['employee'] * $fx, 2),
+                'employer' => round($nssfUsd['employer'] * $fx, 2),
+            ];
+            $salaryTax = round($salaryTaxUsd * $fx, 2);
+        } else {
+            $nssf = HrmPayrollCalculator::computeNssf($taxableGross, $nssfEmpRate, $nssfErRate, $nssfCap, $fx);
+            $salaryTax = HrmPayrollCalculator::computeCambodiaSalaryTax(max(0, $taxableGross - $nssf['employee']), $fx);
+        }
+
+        $gross = round($taxableGross + (float) $slip->reimbursements, 2);
+        $totalDed = round($nssf['employee'] + $salaryTax + (float) $slip->advance_deduction + $otherDed, 2);
         $net = round(max(0, $gross - $totalDed), 2);
 
-        DB::table('hrm_payroll_slips')->where('id', $id)->update([
+        DB::table('hrm_payroll_slips')->where('id', $id)->where('tenant_id', $tenantId)->update([
             'commissions' => $commissions,
             'allowances' => $allowances,
             'other_deductions' => $otherDed,
             'gross_pay' => $gross,
+            'nssf_employee' => $nssf['employee'],
+            'nssf_employer' => $nssf['employer'],
+            'salary_tax' => $salaryTax,
             'total_deductions' => $totalDed,
             'net_pay' => $net,
-            'adjustment_notes' => $validated['adjustment_notes'] ?? $slip->adjustment_notes,
+            'adjustment_notes' => array_key_exists('adjustment_notes', $validated) ? $validated['adjustment_notes'] : $slip->adjustment_notes,
             'updated_at' => now(),
         ]);
 
-        // Recompute parent run totals
+        // Recompute parent run totals including total_nssf_employer
         $totals = DB::table('hrm_payroll_slips')
             ->where('payroll_run_id', $slip->payroll_run_id)
-            ->selectRaw('SUM(gross_pay) as g, SUM(total_deductions) as d, SUM(net_pay) as n')
+            ->where('tenant_id', $tenantId)
+            ->selectRaw('SUM(gross_pay) as g, SUM(total_deductions) as d, SUM(net_pay) as n, SUM(nssf_employer) as ne')
             ->first();
-        DB::table('hrm_payroll_runs')->where('id', $slip->payroll_run_id)->update([
+        DB::table('hrm_payroll_runs')->where('id', $slip->payroll_run_id)->where('tenant_id', $tenantId)->update([
             'total_gross' => round((float) ($totals->g ?? 0), 2),
             'total_deductions' => round((float) ($totals->d ?? 0), 2),
             'total_net' => round((float) ($totals->n ?? 0), 2),
+            'total_nssf_employer' => round((float) ($totals->ne ?? 0), 2),
             'updated_at' => now(),
         ]);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('hrm_payroll_slips')->find($id)]);
+        return response()->json(['status' => 'success', 'data' => DB::table('hrm_payroll_slips')->where('id', $id)->where('tenant_id', $tenantId)->first()]);
     }
 
     public function showPayrollSlipHtml(Request $request, int $id): Response|JsonResponse
@@ -589,6 +755,7 @@ class HrmPayrollReportController extends Controller
 
         $runsQuery = DB::table('hrm_payroll_runs')
             ->where('tenant_id', $tenantId)
+            ->whereIn('status', ['approved', 'paid'])
             ->whereYear('period_start', $year);
         if ($month) {
             $runsQuery->whereMonth('period_start', $month);
@@ -609,6 +776,7 @@ class HrmPayrollReportController extends Controller
 
         $monthly = DB::table('hrm_payroll_runs')
             ->where('tenant_id', $tenantId)
+            ->whereIn('status', ['approved', 'paid'])
             ->whereYear('period_start', $year)
             ->orderBy('period_start')
             ->get(['id', 'label', 'period_start', 'status', 'employee_count', 'total_gross', 'total_deductions', 'total_net', 'total_nssf_employer']);
@@ -639,11 +807,14 @@ class HrmPayrollReportController extends Controller
         }
 
         $year = (int) ($request->query('year') ?: now()->year);
+        $month = $request->query('month') ? (int) $request->query('month') : null;
         $rows = DB::table('hrm_payroll_slips as s')
             ->join('employees as e', 's.employee_id', '=', 'e.id')
             ->join('hrm_payroll_runs as r', 's.payroll_run_id', '=', 'r.id')
             ->where('s.tenant_id', $tenantId)
+            ->whereIn('r.status', ['approved', 'paid'])
             ->whereYear('r.period_start', $year)
+            ->when($month, fn ($q) => $q->whereMonth('r.period_start', $month))
             ->orderBy('r.period_start')
             ->get(['r.label', 'r.period_start', 'e.employee_code', 'e.first_name', 'e.last_name', 's.gross_pay', 's.nssf_employee', 's.nssf_employer', 's.salary_tax', 's.net_pay']);
 

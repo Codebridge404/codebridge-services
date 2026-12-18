@@ -184,7 +184,7 @@ class MeetingPhasesFeatureTest extends TestCase
         ])->assertStatus(201)->json('data.id');
 
         // HRM Availability (#18)
-        $this->getJson('/api/v1/hrm/availability?date='.now()->toDateString())
+        $this->getJson('/api/v1/meetings/hrm-availability?date='.now()->toDateString())
             ->assertStatus(200)
             ->assertJsonStructure(['status', 'data' => ['date', 'total_checked', 'staff']]);
 

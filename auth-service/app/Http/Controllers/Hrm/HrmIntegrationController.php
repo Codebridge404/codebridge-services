@@ -9,6 +9,7 @@
 namespace App\Http\Controllers\Hrm;
 
 use App\Http\Controllers\Controller;
+use App\Services\UserAuthorizationService;
 use App\Support\SchemaGuard;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -29,7 +30,7 @@ class HrmIntegrationController extends Controller
 
     private function operationsBaseUrl(): string
     {
-        return rtrim((string) config('services.operations.url', 'http://codebridge-operations-service:8000'), '/');
+        return rtrim((string) config('services.internal.operations_url', config('services.operations.url', 'http://codebridge-operations-service:8000')), '/');
     }
 
     private function internalHeaders(): array
@@ -76,11 +77,10 @@ class HrmIntegrationController extends Controller
         $userId = DB::transaction(function () use ($tenantId, $emp, $tempPassword, $role) {
             $now = now();
             $uid = DB::table('users')->insertGetId([
+                'uuid' => (string) Str::uuid(),
                 'name' => trim($emp->first_name.' '.$emp->last_name),
                 'email' => $emp->email,
                 'password' => Hash::make($tempPassword),
-                'tenant_id' => $tenantId,
-                'role' => $role,
                 'is_active' => true,
                 'created_at' => $now,
                 'updated_at' => $now,
@@ -90,10 +90,29 @@ class HrmIntegrationController extends Controller
                 DB::table('tenant_users')->insertOrIgnore([
                     'tenant_id' => $tenantId,
                     'user_id' => $uid,
-                    'role' => $role,
+                    'status' => 'active',
+                    'joined_at' => $now,
                     'created_at' => $now,
                     'updated_at' => $now,
                 ]);
+            }
+
+            if (SchemaGuard::hasTable('roles') && SchemaGuard::hasTable('user_roles')) {
+                $roleId = DB::table('roles')
+                    ->where(fn ($q) => $q->where('tenant_id', $tenantId)->orWhereNull('tenant_id'))
+                    ->where('slug', $role)
+                    ->orderByRaw('CASE WHEN tenant_id IS NULL THEN 1 ELSE 0 END')
+                    ->value('id');
+                if ($roleId) {
+                    DB::table('user_roles')->insertOrIgnore([
+                        'tenant_id' => $tenantId,
+                        'user_id' => $uid,
+                        'role_id' => $roleId,
+                        'is_active' => true,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
+                }
             }
 
             DB::table('employees')->where('id', $emp->id)->update(['user_id' => $uid, 'updated_at' => $now]);
@@ -133,14 +152,31 @@ class HrmIntegrationController extends Controller
         $actor = $request->user();
         $revoke = (bool) ($validated['revoke_access'] ?? true);
 
-        $summary = DB::transaction(function () use ($tenantId, $employeeId, $validated, $revoke) {
+        $summary = DB::transaction(function () use ($tenantId, $employeeId, $validated, $revoke, $actor) {
             $emp = DB::table('employees')->where('id', $employeeId)->where('tenant_id', $tenantId)->lockForUpdate()->first();
             if (! $emp) {
                 return null;
             }
+            if ($emp->user_id && $actor && (int) $emp->user_id === (int) $actor->id) {
+                abort(403, 'You cannot offboard your own account.');
+            }
+            if ($emp->user_id && SchemaGuard::hasTable('user_roles') && SchemaGuard::hasTable('roles')) {
+                $targetSlugs = DB::table('user_roles as ur')
+                    ->join('roles as r', 'ur.role_id', '=', 'r.id')
+                    ->where('ur.user_id', $emp->user_id)
+                    ->where('ur.is_active', true)
+                    ->where(fn ($q) => $q->where('ur.tenant_id', $tenantId)->orWhereNull('ur.tenant_id'))
+                    ->pluck('r.slug')
+                    ->map(fn ($s) => strtolower((string) $s))
+                    ->all();
+                $isActorSuper = UserAuthorizationService::isSuperAdmin($actor);
+                if (! $isActorSuper && ! empty(array_intersect($targetSlugs, ['super_admin', 'owner', 'organization_owner']))) {
+                    abort(403, 'Insufficient privileges to offboard an organization owner or super admin.');
+                }
+            }
 
             $now = now();
-            DB::table('employees')->where('id', $employeeId)->update([
+            DB::table('employees')->where('id', $employeeId)->where('tenant_id', $tenantId)->update([
                 'status' => 'terminated',
                 'is_active' => false,
                 'terminated_at' => $now,
@@ -153,34 +189,55 @@ class HrmIntegrationController extends Controller
             $pinsDisabled = 0;
 
             if ($revoke && $emp->user_id) {
-                DB::table('users')->where('id', $emp->user_id)->update(['is_active' => false, 'updated_at' => $now]);
-
-                if (SchemaGuard::hasTable('personal_access_tokens')) {
-                    $tokensRevoked = DB::table('personal_access_tokens')->where('tokenable_id', $emp->user_id)->delete();
+                // Scope revocation strictly to this tenant first
+                if (SchemaGuard::hasTable('tenant_users')) {
+                    DB::table('tenant_users')
+                        ->where('tenant_id', $tenantId)
+                        ->where('user_id', $emp->user_id)
+                        ->update(['status' => 'left', 'left_at' => $now, 'updated_at' => $now]);
                 }
-                if (SchemaGuard::hasTable('user_sessions')) {
-                    $sessionsRevoked = DB::table('user_sessions')->where('user_id', $emp->user_id)->delete();
+                if (SchemaGuard::hasTable('user_roles')) {
+                    DB::table('user_roles')
+                        ->where('tenant_id', $tenantId)
+                        ->where('user_id', $emp->user_id)
+                        ->update(['is_active' => false, 'updated_at' => $now]);
+                }
+                if (SchemaGuard::hasColumn('users', 'token_version')) {
+                    DB::table('users')->where('id', $emp->user_id)->increment('token_version');
+                }
+                // Only deactivate user globally if they have no other active tenant memberships
+                $otherMemberships = SchemaGuard::hasTable('tenant_users')
+                    ? DB::table('tenant_users')->where('user_id', $emp->user_id)->where('tenant_id', '<>', $tenantId)->where('status', 'active')->exists()
+                    : false;
+                if (! $otherMemberships) {
+                    DB::table('users')->where('id', $emp->user_id)->update(['is_active' => false, 'updated_at' => $now]);
+                    if (SchemaGuard::hasTable('personal_access_tokens')) {
+                        $tokensRevoked = DB::table('personal_access_tokens')->where('tokenable_id', $emp->user_id)->delete();
+                    }
+                    if (SchemaGuard::hasTable('user_sessions')) {
+                        $sessionsRevoked = DB::table('user_sessions')->where('user_id', $emp->user_id)->delete();
+                    }
                 }
                 if (SchemaGuard::hasTable('user_pos_pins')) {
                     $pinsDisabled = DB::table('user_pos_pins')->where('user_id', $emp->user_id)->where('tenant_id', $tenantId)->update(['is_active' => false, 'updated_at' => $now]);
                 }
             }
 
-            // #16: Identify orphaned paid SaaS seats in subscription_members
+            // #16: Identify orphaned paid SaaS seats in saas_subscription_members
             $orphanedSeats = [];
-            if (SchemaGuard::hasTable('subscription_members') && SchemaGuard::hasTable('subscriptions')) {
-                $seats = DB::table('subscription_members as sm')
-                    ->join('subscriptions as s', 'sm.subscription_id', '=', 's.id')
+            if (SchemaGuard::hasTable('saas_subscription_members') && SchemaGuard::hasTable('saas_subscriptions')) {
+                $seats = DB::table('saas_subscription_members as sm')
+                    ->join('saas_subscriptions as s', 'sm.saas_subscription_id', '=', 's.id')
                     ->where('s.tenant_id', $tenantId)
+                    ->where('sm.tenant_id', $tenantId)
+                    ->where('sm.seat_status', 'active')
                     ->where(function ($q) use ($emp) {
-                        if ($emp->user_id) {
-                            $q->where('sm.user_id', $emp->user_id);
-                        }
-                        if ($emp->email) {
-                            $q->orWhere('sm.email', $emp->email);
+                        $q->where('sm.employee_id', $emp->id);
+                        if (filled($emp->email)) {
+                            $q->orWhere('sm.member_email', $emp->email);
                         }
                     })
-                    ->get(['sm.id as member_id', 's.id as subscription_id', 's.name as tool_name', 'sm.email']);
+                    ->get(['sm.id as member_id', 's.id as subscription_id', 's.name as tool_name', 'sm.member_email as email']);
                 $orphanedSeats = $seats->toArray();
             }
 
@@ -306,18 +363,36 @@ class HrmIntegrationController extends Controller
 
         $onLeave = DB::table('hrm_leave_requests as lr')
             ->join('employees as e', 'lr.employee_id', '=', 'e.id')
+            ->leftJoin('users as u', 'e.user_id', '=', 'u.id')
             ->where('lr.tenant_id', $tenantId)
+            ->where('e.tenant_id', $tenantId)
             ->where('lr.status', 'approved')
             ->where('lr.start_date', '<=', $date)
             ->where('lr.end_date', '>=', $date)
-            ->get(['e.id as employee_id', 'e.user_id', 'e.first_name', 'e.last_name', 'lr.start_date', 'lr.end_date']);
+            ->get([
+                'e.id as employee_id',
+                'e.user_id',
+                'e.first_name',
+                'e.last_name',
+                DB::raw('COALESCE(e.email, u.email) as email'),
+                'lr.start_date',
+                'lr.end_date',
+            ]);
 
         $restDays = DB::table('hrm_shift_schedules as s')
             ->join('employees as e', 's.employee_id', '=', 'e.id')
+            ->leftJoin('users as u', 'e.user_id', '=', 'u.id')
             ->where('s.tenant_id', $tenantId)
+            ->where('e.tenant_id', $tenantId)
             ->where('s.shift_date', $date)
             ->where('s.is_rest_day', true)
-            ->get(['e.id as employee_id', 'e.user_id', 'e.first_name', 'e.last_name']);
+            ->get([
+                'e.id as employee_id',
+                'e.user_id',
+                'e.first_name',
+                'e.last_name',
+                DB::raw('COALESCE(e.email, u.email) as email'),
+            ]);
 
         return response()->json([
             'status' => 'success',
@@ -327,6 +402,7 @@ class HrmIntegrationController extends Controller
                     'employee_id' => $r->employee_id,
                     'user_id' => $r->user_id,
                     'name' => trim($r->first_name.' '.$r->last_name),
+                    'email' => $r->email,
                     'start_date' => $r->start_date,
                     'end_date' => $r->end_date,
                 ]),
@@ -334,6 +410,7 @@ class HrmIntegrationController extends Controller
                     'employee_id' => $r->employee_id,
                     'user_id' => $r->user_id,
                     'name' => trim($r->first_name.' '.$r->last_name),
+                    'email' => $r->email,
                 ]),
             ],
         ]);

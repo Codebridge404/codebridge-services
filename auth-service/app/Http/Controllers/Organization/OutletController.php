@@ -9,7 +9,10 @@ use App\Http\Requests\Outlet\UpdateOutletRequest;
 use App\Http\Requests\Outlet\UpdateTerminalSettingsRequest;
 use App\Http\Resources\Outlet\OutletResource;
 use App\Models\Organization\Outlet;
+use App\Services\ImageService;
 use App\Services\PosBusinessProfileService;
+use App\Services\TenantAccess;
+use App\Services\UserAuthorizationService;
 use App\Support\SchemaGuard;
 use App\Support\TenantSettingsCache;
 use Illuminate\Http\Request;
@@ -20,10 +23,15 @@ use Illuminate\Support\Str;
  * [BD-0004 & BD-0019] Multi-Outlet & POS Business Operating Profile Management Controller.
  *
  * @ticket BD-0004, BD-0019
+ *
  * @component auth-service
+ *
  * @file codebridge-services/auth-service/app/Http/Controllers/Api/V1/OutletController.php
+ *
  * @related-model App\Models\Organization\Outlet, App\Models\Auth\User, App\Services\PosBusinessProfileService
+ *
  * @entry-point GET /api/v1/outlets, POST /api/v1/outlets, PUT /api/v1/outlets/{id}, PATCH /api/v1/outlets/{id}/terminal-settings, PATCH /api/v1/outlets/{id}/business-profile
+ *
  * @date-time 2026-10-25T09:45:00+07:00
  *
  * Process Capabilities:
@@ -39,11 +47,11 @@ class OutletController extends Controller
         $user = $request->user();
         abort_unless($user, 401);
 
-        if (\App\Services\UserAuthorizationService::isSuperAdmin($user)) {
+        if (UserAuthorizationService::isSuperAdmin($user)) {
             return 'super';
         }
 
-        $context = \App\Services\UserAuthorizationService::resolveAuthorizationContext(
+        $context = UserAuthorizationService::resolveAuthorizationContext(
             $user,
             null,
             $user->tenant_id ? (int) $user->tenant_id : null,
@@ -64,43 +72,43 @@ class OutletController extends Controller
         $query = DB::table('outlets as o');
 
         // Multi-tenant scoping: Non-super-admin users only see outlets belonging to their tenant/workspace
-        if ($user && !\App\Services\UserAuthorizationService::hasPlatformSuperAdminRole($user)) {
-            if (!empty($user->tenant_id)) {
+        if ($user && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)) {
+            if (! empty($user->tenant_id)) {
                 $query->where('o.tenant_id', $user->tenant_id);
-            } elseif (!empty($user->outlet_id)) {
+            } elseif (! empty($user->outlet_id)) {
                 $query->where('o.id', $user->outlet_id);
             }
         }
 
-        if (!empty($search)) {
+        if (! empty($search)) {
             $escaped = SchemaGuard::escapeLike(trim((string) $search));
             $query->where(function ($q) use ($escaped) {
                 $q->where('o.name', 'like', "%{$escaped}%")
-                  ->orWhere('o.code', 'like', "%{$escaped}%");
+                    ->orWhere('o.code', 'like', "%{$escaped}%");
             });
         }
 
         $perPage = min(100, max(1, (int) $request->query('per_page', 50)));
         $paginator = $query->select(
-                'o.id',
-                'o.tenant_id',
-                'o.name',
-                'o.business_type',
-                'o.code',
-                'o.address',
-                'o.phone',
-                'o.receipt_header',
-                'o.receipt_footer',
-                'o.is_active',
-                'o.is_kds_enabled',
-                'o.is_cfd_enabled',
-                'o.terminal_settings',
-                'o.created_at',
-                DB::raw('(SELECT COUNT(*) FROM tenant_user_outlets WHERE outlet_uuid = o.uuid) as staff_count'),
-                SchemaGuard::hasTable('registers')
-                    ? DB::raw('(SELECT COUNT(*) FROM registers WHERE outlet_id = o.id) as registers_count')
-                    : DB::raw('0 as registers_count')
-            )
+            'o.id',
+            'o.tenant_id',
+            'o.name',
+            'o.business_type',
+            'o.code',
+            'o.address',
+            'o.phone',
+            'o.receipt_header',
+            'o.receipt_footer',
+            'o.is_active',
+            'o.is_kds_enabled',
+            'o.is_cfd_enabled',
+            'o.terminal_settings',
+            'o.created_at',
+            DB::raw('(SELECT COUNT(*) FROM tenant_user_outlets WHERE outlet_uuid = o.uuid) as staff_count'),
+            SchemaGuard::hasTable('registers')
+                ? DB::raw('(SELECT COUNT(*) FROM registers WHERE outlet_id = o.id) as registers_count')
+                : DB::raw('0 as registers_count')
+        )
             ->orderBy('o.name', 'asc')
             ->paginate($perPage);
 
@@ -124,20 +132,7 @@ class OutletController extends Controller
         $validated = $request->validated();
 
         $tenantId = $user ? $user->tenant_id : null;
-        if ($tenantId && ! \App\Services\UserAuthorizationService::isSuperAdmin($user)) {
-            $existingCount = DB::table('outlets')->where('tenant_id', (int) $tenantId)->count();
-            if ($existingCount >= 1) {
-                $missing = OrganizationSuiteController::missingMultiStoreModules((int) $tenantId);
-                if (! empty($missing)) {
-                    return response()->json([
-                        'status' => 'error',
-                        'code' => 'MULTI_OUTLET_PREREQUISITES_REQUIRED',
-                        'message' => 'Adding a 2nd or subsequent store requires active Inventory and HRM modules.',
-                        'missing_modules' => $missing,
-                    ], 403);
-                }
-            }
-        }
+        $enforceMultiStoreGate = $tenantId && ! UserAuthorizationService::isSuperAdmin($user);
         $businessType = $validated['business_type'] ?? 'retail_mart';
         $profile = PosBusinessProfileService::getProfile($businessType);
 
@@ -148,23 +143,57 @@ class OutletController extends Controller
         $terminalSettings['businessType'] = $businessType;
         $terminalSettings['tablesEnabled'] = $profile['presets']['tables_enabled'];
 
-        $id = DB::table('outlets')->insertGetId([
-            'uuid' => (string) Str::uuid(),
-            'tenant_id' => $tenantId,
-            'name' => $validated['name'],
-            'business_type' => $businessType,
-            'code' => $validated['code'],
-            'phone' => $validated['phone'] ?? null,
-            'address' => $validated['address'] ?? null,
-            'receipt_header' => $validated['receipt_header'] ?? 'Thank you for shopping!',
-            'receipt_footer' => $validated['receipt_footer'] ?? 'Please come again!',
-            'is_kds_enabled' => $isKdsEnabled,
-            'is_cfd_enabled' => $isCfdEnabled,
-            'terminal_settings' => json_encode($terminalSettings),
-            'is_active' => true,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
+        $result = DB::transaction(function () use (
+            $tenantId,
+            $enforceMultiStoreGate,
+            $validated,
+            $businessType,
+            $isKdsEnabled,
+            $isCfdEnabled,
+            $terminalSettings
+        ) {
+            if ($enforceMultiStoreGate) {
+                DB::table('tenants')->where('id', (int) $tenantId)->lockForUpdate()->first();
+                $existingCount = DB::table('outlets')->where('tenant_id', (int) $tenantId)->count();
+                if ($existingCount >= 1) {
+                    $missing = OrganizationSuiteController::missingMultiStoreModules((int) $tenantId);
+                    if (! empty($missing)) {
+                        return ['blocked' => $missing];
+                    }
+                }
+            }
+
+            $id = DB::table('outlets')->insertGetId([
+                'uuid' => (string) Str::uuid(),
+                'tenant_id' => $tenantId,
+                'name' => $validated['name'],
+                'business_type' => $businessType,
+                'code' => $validated['code'],
+                'phone' => $validated['phone'] ?? null,
+                'address' => $validated['address'] ?? null,
+                'receipt_header' => $validated['receipt_header'] ?? 'Thank you for shopping!',
+                'receipt_footer' => $validated['receipt_footer'] ?? 'Please come again!',
+                'is_kds_enabled' => $isKdsEnabled,
+                'is_cfd_enabled' => $isCfdEnabled,
+                'terminal_settings' => json_encode($terminalSettings),
+                'is_active' => true,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            return ['id' => $id];
+        });
+
+        if (isset($result['blocked'])) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'MULTI_OUTLET_PREREQUISITES_REQUIRED',
+                'message' => 'Adding a 2nd or subsequent store requires active Inventory and HRM modules.',
+                'missing_modules' => $result['blocked'],
+            ], 403);
+        }
+
+        $id = $result['id'];
 
         return response()->json([
             'status' => 'success',
@@ -181,7 +210,7 @@ class OutletController extends Controller
     {
         $user = $request->user();
         $outletModel = Outlet::find($id);
-        if (!$outletModel) {
+        if (! $outletModel) {
             return response()->json(['status' => 'error', 'message' => 'Outlet not found.'], 404);
         }
         $this->authorize('update', $outletModel);
@@ -247,7 +276,7 @@ class OutletController extends Controller
             $callerScope,
             $id,
             function () use ($id, $request) {
-                $outlet = \App\Services\TenantAccess::record('outlets', $id, $request);
+                $outlet = TenantAccess::record('outlets', $id, $request);
                 $businessType = $outlet->business_type ?? 'retail_mart';
 
                 return [
@@ -275,7 +304,7 @@ class OutletController extends Controller
     {
         $user = $request->user();
         $outletModel = Outlet::find($id);
-        if (!$outletModel) {
+        if (! $outletModel) {
             return response()->json(['status' => 'error', 'message' => 'Outlet not found.'], 404);
         }
         $this->authorize('update', $outletModel);
@@ -307,7 +336,7 @@ class OutletController extends Controller
             'updated_at' => now(),
         ]);
 
-        if (!empty($outlet->tenant_id)) {
+        if (! empty($outlet->tenant_id)) {
             DB::table('tenants')->where('id', $outlet->tenant_id)->update([
                 'business_type' => $businessType,
                 'updated_at' => now(),
@@ -345,7 +374,7 @@ class OutletController extends Controller
             $callerScope,
             $id,
             function () use ($id, $request) {
-                $outlet = \App\Services\TenantAccess::record('outlets', $id, $request);
+                $outlet = TenantAccess::record('outlets', $id, $request);
                 $businessType = $outlet->business_type ?? 'retail_mart';
                 $terminalSettings = $outlet->terminal_settings;
                 if (is_string($terminalSettings)) {
@@ -381,7 +410,7 @@ class OutletController extends Controller
     {
         $user = $request->user();
         $outletModel = Outlet::find($id);
-        if (!$outletModel) {
+        if (! $outletModel) {
             return response()->json(['status' => 'error', 'message' => 'Outlet not found.'], 404);
         }
         $this->authorize('update', $outletModel);
@@ -406,10 +435,10 @@ class OutletController extends Controller
             $profile = PosBusinessProfileService::getProfile($businessType);
 
             // If kds/cfd not explicitly overridden, preset from profile
-            if (!array_key_exists('is_kds_enabled', $validated)) {
+            if (! array_key_exists('is_kds_enabled', $validated)) {
                 $updates['is_kds_enabled'] = $profile['presets']['kds_enabled'];
             }
-            if (!array_key_exists('is_cfd_enabled', $validated)) {
+            if (! array_key_exists('is_cfd_enabled', $validated)) {
                 $updates['is_cfd_enabled'] = $profile['presets']['cfd_enabled'];
             }
 
@@ -418,7 +447,7 @@ class OutletController extends Controller
             $currentSettings['barcodeContinuousMode'] = $profile['presets']['barcode_continuous_mode'];
 
             // Also keep tenant default aligned
-            if (!empty($outlet->tenant_id)) {
+            if (! empty($outlet->tenant_id)) {
                 DB::table('tenants')->where('id', $outlet->tenant_id)->update([
                     'business_type' => $businessType,
                     'updated_at' => now(),
@@ -469,7 +498,7 @@ class OutletController extends Controller
     {
         $user = $request->user();
         $outletModel = Outlet::find($id);
-        if (!$outletModel) {
+        if (! $outletModel) {
             return response()->json(['status' => 'error', 'message' => 'Outlet not found.'], 404);
         }
         $this->authorize('delete', $outletModel);
@@ -493,9 +522,9 @@ class OutletController extends Controller
      */
     public function updateReceiptBranding(Request $request, $id)
     {
-        \App\Services\TenantAccess::record('outlets', $id, $request);
+        TenantAccess::record('outlets', $id, $request);
         $outletModel = Outlet::find($id);
-        if (!$outletModel) {
+        if (! $outletModel) {
             return response()->json(['status' => 'error', 'message' => 'Outlet not found'], 404);
         }
         $this->authorize('update', $outletModel);
@@ -510,7 +539,7 @@ class OutletController extends Controller
                 'string',
                 'max:500',
                 function (string $attribute, mixed $value, \Closure $fail): void {
-                    if (is_string($value) && trim($value) !== '' && !\App\Services\ImageService::isSafeImageUrlOrDataUri($value)) {
+                    if (is_string($value) && trim($value) !== '' && ! ImageService::isSafeImageUrlOrDataUri($value)) {
                         $fail('Unsupported or unsafe receipt logo URL format (SVGs are not permitted).');
                     }
                 },
@@ -524,19 +553,27 @@ class OutletController extends Controller
             'updated_at' => now(),
         ];
 
-        if ($request->has('receipt_header')) $updateData['receipt_header'] = $validated['receipt_header'];
-        if ($request->has('receipt_footer')) $updateData['receipt_footer'] = $validated['receipt_footer'];
-        if ($request->has('phone')) $updateData['phone'] = $validated['phone'];
-        if ($request->has('address')) $updateData['address'] = $validated['address'];
+        if ($request->has('receipt_header')) {
+            $updateData['receipt_header'] = $validated['receipt_header'];
+        }
+        if ($request->has('receipt_footer')) {
+            $updateData['receipt_footer'] = $validated['receipt_footer'];
+        }
+        if ($request->has('phone')) {
+            $updateData['phone'] = $validated['phone'];
+        }
+        if ($request->has('address')) {
+            $updateData['address'] = $validated['address'];
+        }
 
         // If logo file is uploaded
         if ($request->hasFile('logo')) {
             try {
-                /** @var \App\Services\ImageService $imageService */
-                $imageService = app(\App\Services\ImageService::class);
+                /** @var ImageService $imageService */
+                $imageService = app(ImageService::class);
                 $updateData['receipt_logo_url'] = $imageService->storeLogo(
                     $request->file('logo'),
-                    'receipt_' . $id,
+                    'receipt_'.$id,
                     $outlet->receipt_logo_url ?? null
                 );
             } catch (\InvalidArgumentException $e) {

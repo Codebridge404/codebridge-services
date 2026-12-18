@@ -67,11 +67,9 @@ Route::middleware(['auth:sanctum', 'module:inventory'])->group(function () use (
         Route::get('/inventory/alert-rules', [InventoryGovernanceController::class, 'getAlertRules']);
         Route::get('/inventory/rtvs', [InventoryGovernanceController::class, 'listRtvs']);
         Route::get('/inventory/channel-buffers', [InventoryGovernanceController::class, 'listChannelBuffers']);
-        Route::get('/inventory/audit-logs', [InventoryGovernanceController::class, 'listAuditLogs']);
         Route::get('/inventory/consignment-settlements', [InventoryGovernanceController::class, 'listConsignments']);
         Route::get('/inventory/periods', [InventoryGovernanceController::class, 'listPeriods']);
         Route::get('/inventory/catalog/push-branches', [InventoryGovernanceController::class, 'listCatalogPushes']);
-        Route::get('/inventory/webhooks', [InventoryGovernanceController::class, 'listWebhooks']);
     });
 
     // Operations Tier (Clerks, Managers & Admins)
@@ -132,6 +130,8 @@ Route::middleware(['auth:sanctum', 'module:inventory'])->group(function () use (
 
     // Manager / Director Governance Tier
     Route::middleware($managerRoles)->group(function () {
+        Route::get('/inventory/audit-logs', [InventoryGovernanceController::class, 'listAuditLogs']);
+        Route::get('/inventory/webhooks', [InventoryGovernanceController::class, 'listWebhooks']);
         Route::patch('/inventory/discrepancies/{id}/approve', [InventoryAuditValuationController::class, 'approveDiscrepancy'])->whereNumber('id');
         Route::patch('/inventory/discrepancies/{id}/reject', [InventoryAuditValuationController::class, 'rejectDiscrepancy'])->whereNumber('id');
         Route::put('/inventory/alert-rules', [InventoryGovernanceController::class, 'updateAlertRules']);

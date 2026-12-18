@@ -1,135 +1,67 @@
-# 🛠️ CodeBridges Services — Backend Microservices Architecture
+<!--
+Author: CodeBridges
+Date: 2026-12-18
+Task: Public README Sanitization
+-->
 
-[![Laravel](https://img.shields.io/badge/Laravel-11-FF2D20?style=for-the-badge&logo=laravel)](https://laravel.com/)
-[![PHP](https://img.shields.io/badge/PHP-8.2%20%7C%208.4-777BB4?style=for-the-badge&logo=php&logoColor=white)](https://php.net/)
-[![Docker](https://img.shields.io/badge/Docker-11_Containers-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/)
-[![MySQL](https://img.shields.io/badge/MySQL-8.4-4479A1?style=for-the-badge&logo=mysql&logoColor=white)](https://mysql.com/)
-[![Redis](https://img.shields.io/badge/Redis-8--alpine-DC382D?style=for-the-badge&logo=redis&logoColor=white)](https://redis.io/)
-[![CI](https://github.com/Codebridge404/codebridge-services/actions/workflows/laravel.yml/badge.svg)](https://github.com/Codebridge404/codebridge-services/actions/workflows/laravel.yml)
+# CodeBridges Services
 
-The distributed backend microservices powering the **CodeBridges Multi-Tenant SaaS Retail & POS platform**. Built with Laravel 11, running in a containerized Docker cluster with dedicated database and queue per service domain.
+The modular backend platform powering **CodeBridges**, a multi-tenant Enterprise Resource Planning (ERP) and business operations suite designed for small, medium, and multi-branch organizations.
 
 ---
 
-## 🏗️ Architecture Overview
+## Overview
+
+CodeBridges Services provides the core business APIs, tenant isolation, security controls, and real-time operational processing behind the CodeBridges platform. The backend is structured into dedicated, independently scalable service domains so organizations can enable only the modules they need.
+
+---
+
+## Core Service Domains
+
+- **Identity & Access (`auth-service`)**
+  - Multi-tenant organization onboarding, workspace management, and subscription plan enforcement.
+  - Authentication, role-based access control (RBAC), and multi-branch access scoping.
+  - Human Resource Management (HRM), employee directories, attendance, leave tracking, payroll, and document management.
+  - Meeting room scheduling, equipment reservations, agendas, and approval workflows.
+- **Operations & Commerce (`operations-service`)**
+  - Point of Sale (POS), shift and register management, Kitchen Display System (KDS), and Customer-Facing Display (CFD).
+  - Multi-warehouse inventory tracking, stocktakes, transfers, purchase orders, suppliers, and expiry monitoring.
+  - Financial & Accounting: chart of accounts, double-entry journals, invoices, vendor bills, bank reconciliation, and financial reporting.
+  - Customer Relationship Management (CRM), loyalty profiles, gift cards, and unified payment processing (including Bakong KHQR).
+
+---
+
+## High-Level Architecture
 
 ```mermaid
-graph TD
-    Client["Next.js Frontend Client<br/>(Port 3000)"]
-    Gateway["API Gateway / Nginx Reverse Proxy<br/>(Port 8080)"]
-
-    subgraph AuthCluster["Auth & Identity Domain"]
-        AuthApp["Auth Service (PHP-FPM)"]
-        AuthHorizon["Auth Horizon Queue Worker"]
-        AuthDB[("Auth MySQL DB<br/>Port 3307")]
-        AuthRedis[("Auth Redis<br/>Port 6379")]
-        AuthPMA["phpMyAdmin (:8081)"]
-    end
-
-    subgraph OpsCluster["Operations Domain"]
-        OpsApp["Operations Service (PHP-FPM)"]
-        OpsHorizon["Operations Horizon Queue Worker"]
-        OpsDB[("Operations MySQL DB<br/>Port 3308")]
-        OpsRedis[("Operations Redis")]
-        OpsPMA["phpMyAdmin (:8082)"]
-    end
-
-    Client --> Gateway
-    Gateway -->|/api/v1/auth/*| AuthApp
-    Gateway -->|/api/v1/operations/*| OpsApp
-
-    AuthApp --> AuthDB
-    AuthApp --> AuthRedis
-    AuthHorizon --> AuthRedis
-
-    OpsApp --> OpsDB
-    OpsApp --> OpsRedis
-    OpsHorizon --> OpsRedis
+graph LR
+    Client["Web & POS Clients"] --> Gateway["API Gateway"]
+    Gateway --> Identity["Identity & Access Domain"]
+    Gateway --> Operations["Operations & Commerce Domain"]
+    Identity --> Data["Isolated Data & Cache Layer"]
+    Operations --> Data
 ```
 
 ---
 
-## 🔌 Container & Port Reference
+## Platform Highlights
 
-| Service Container | Role / Description | Host Port | Internal Port |
-| :--- | :--- | :--- | :--- |
-| **`codebridge-api-gateway`** | Nginx Reverse Proxy & Entrypoint | **`8080`** | `80` |
-| **`codebridge-auth-service`** | Authentication, Tenants, Roles, Outlets | *Network only* | `9000` |
-| **`codebridge-auth-horizon`** | Background queue worker (Auth) | *Worker* | — |
-| **`codebridge-auth-mysql`** | Dedicated Auth MySQL database | **`3307`** | `3306` |
-| **`codebridge-auth-redis`** | Dedicated Auth cache & queue store | **`6379`** | `6379` |
-| **`codebridge-auth-phpmyadmin`** | Database Web GUI (Auth DB) | **`8081`** | `80` |
-| **`codebridge-operations-service`** | Catalog, Inventory, POS, Orders, Shifts | *Network only* | `9000` |
-| **`codebridge-operations-horizon`** | Background queue worker (Operations) | *Worker* | — |
-| **`codebridge-operations-mysql`** | Dedicated Operations MySQL database | **`3308`** | `3306` |
-| **`codebridge-operations-redis`** | Dedicated Operations cache & queue store | *Network only* | `6379` |
-| **`codebridge-operations-phpmyadmin`**| Database Web GUI (Operations DB) | **`8082`** | `80` |
-| **`codebridge-minio`** | MinIO S3 Object Storage API & Web Console | **`9000`** (API), **`9001`** (Console) | `9000`, `9001` |
+- **Multi-Tenant Isolation**: Strict tenant-level data separation across organizations and branches.
+- **Modular Capabilities**: Enable or disable business modules per organization and subscription tier.
+- **Bilingual Support**: Built to support English and Khmer (`EN` / `KM`) workflows and reporting.
+- **Localized Payments & Compliance**: Support for USD/KHR dual-currency operations, Bakong KHQR, and regional payroll/tax reporting.
+- **Auditability & Security**: Role-based permissions, session controls, and activity audit logging.
 
 ---
 
-## 🚀 Quickstart & Setup
+## Documentation & Support
 
-### Prerequisites
-- [Docker Desktop](https://www.docker.com/) (with Docker Compose v2)
-- Git
+For end-user guides, module walkthroughs, and release notes, please refer to the official CodeBridges documentation.
 
-### 1. Clone & Setup Network
-```bash
-git clone https://github.com/Codebridge404/codebridge-services.git
-cd codebridge-services
-
-# Create the shared docker network (if not existing)
-docker network create codebridge-network
-```
-
-### 2. Configure Environment Files
-Copy the example environment files for both microservices:
-```bash
-cp auth-service/.env.example auth-service/.env
-cp operations-service/.env.example operations-service/.env
-```
-
-### 3. Spin Up Containers
-```bash
-docker compose up -d --build
-```
-
-Verify all 12 containers are healthy:
-```bash
-docker compose ps
-```
-
-### 4. Run Migrations & Seeders
-```bash
-# Auth Service migrations
-docker compose exec auth-service php artisan migrate --seed
-
-# Operations Service migrations
-docker compose exec operations-service php artisan migrate --seed
-```
+Internal deployment configurations, infrastructure details, and developer operations are maintained separately and are not published in this repository.
 
 ---
 
-## 🌿 GitFlow & Branching Guidelines
+## License
 
-- **`master` (Production)**: Protected. Only merged via approved Pull Requests from `demo`.
-- **`demo` (Staging / Integration)**: Protected. The integration branch for testing before release.
-- **`feature/*`**: All team members branch from and PR to **`demo`**.
-
-```bash
-# Branching off demo
-git checkout demo
-git pull origin demo
-git checkout -b feature/your-feature-name
-
-# Pushing feature work
-git push -u origin feature/your-feature-name
-# Then open PR on GitHub: feature/your-feature-name -> demo
-```
-
----
-
-## 👥 Organization
-- **Owner**: [@VibolSen](https://github.com/VibolSen)
-- **Team**: [@Codebridge404/developers](https://github.com/orgs/Codebridge404/teams/developers)
+Copyright © CodeBridges. All rights reserved unless otherwise specified in the repository license.

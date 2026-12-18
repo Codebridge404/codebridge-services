@@ -2,8 +2,8 @@
 
 /**
  * Author: Antigravity Team
- * Date: 2026-12-17
- * Task: Financial-Phase-3 - Statements (#9), FX Revaluation (#11), Cambodian GDT Tax Reports (#21)
+ * Date: 2026-12-18
+ * Task: Financial-Phase-3, BE-81, BE-88, BE-89 - Statements (#9), FX Revaluation (#11), Cambodian GDT Tax Reports (#21)
  */
 
 namespace App\Http\Controllers\Api\V1\Finance;
@@ -31,12 +31,51 @@ class FinanceReportFxTaxController extends Controller
     }
 
     /**
-     * Aggregate posted journal lines per COA account.
+     * Build a SQLite/PostgreSQL-compatible CASE expression that converts a journal line
+     * amount into the tenant's base currency (USD <-> KHR) using the journal's exchange_rate
+     * with fallback to the configured finance_settings exchange_rate_khr.
+     */
+    private function fxAmountSql(string $column, string $baseCurrency): string
+    {
+        if ($baseCurrency === 'USD') {
+            return "CASE WHEN UPPER(COALESCE(j.currency, 'USD')) = 'KHR' THEN ({$column} * 1.0) / COALESCE(NULLIF(j.exchange_rate, 0), ?) ELSE {$column} END";
+        }
+        if ($baseCurrency === 'KHR') {
+            return "CASE WHEN UPPER(COALESCE(j.currency, 'KHR')) = 'USD' THEN ({$column} * 1.0) * COALESCE(NULLIF(j.exchange_rate, 0), ?) ELSE {$column} END";
+        }
+
+        return $column;
+    }
+
+    /**
+     * Resolve tenant base currency and positive fallback KHR/USD exchange rate.
+     *
+     * @return array{0:string, 1:float}
+     */
+    private function fxContext(string $tenantId): array
+    {
+        $settings = FinanceLedgerService::ensureDefaultSettings($tenantId);
+        $baseCurrency = strtoupper((string) ($settings->base_currency ?: 'USD'));
+        $defaultRate = (float) ($settings->exchange_rate_khr ?: 4100.0);
+        if ($defaultRate <= 0) {
+            $defaultRate = 4100.0;
+        }
+
+        return [$baseCurrency, $defaultRate];
+    }
+
+    /**
+     * Aggregate posted journal lines per COA account in the tenant's base currency.
      * Includes 'reversed' journals because their paired reversing entry is stored as 'posted',
      * so original + reversal cleanly net to zero while preserving the full audit trail.
      */
     private function postedAccountTotals(string $tenantId, ?string $from, ?string $to, ?int $outletId)
     {
+        [$baseCurrency, $defaultRate] = $this->fxContext($tenantId);
+        $debitExpr = $this->fxAmountSql('l.debit', $baseCurrency);
+        $creditExpr = $this->fxAmountSql('l.credit', $baseCurrency);
+        $bindings = in_array($baseCurrency, ['USD', 'KHR'], true) ? [$defaultRate, $defaultRate] : [];
+
         return DB::table('finance_accounts as a')
             ->leftJoin('finance_journal_lines as l', function ($join) use ($tenantId, $outletId) {
                 $join->on('a.id', '=', 'l.account_id')
@@ -58,9 +97,12 @@ class FinanceReportFxTaxController extends Controller
             })
             ->where('a.tenant_id', (int) $tenantId)
             ->groupBy('a.id', 'a.code', 'a.name', 'a.name_km', 'a.type', 'a.normal_balance')
-            ->selectRaw('a.id, a.code, a.name, a.name_km, a.type, a.normal_balance,
-                SUM(CASE WHEN j.id IS NOT NULL THEN l.debit ELSE 0 END) as total_debit,
-                SUM(CASE WHEN j.id IS NOT NULL THEN l.credit ELSE 0 END) as total_credit')
+            ->selectRaw(
+                "a.id, a.code, a.name, a.name_km, a.type, a.normal_balance,
+                SUM(CASE WHEN j.id IS NOT NULL THEN ({$debitExpr}) ELSE 0 END) as total_debit,
+                SUM(CASE WHEN j.id IS NOT NULL THEN ({$creditExpr}) ELSE 0 END) as total_credit",
+                $bindings
+            )
             ->orderBy('a.code')
             ->get()
             ->map(function ($r) {
@@ -69,6 +111,7 @@ class FinanceReportFxTaxController extends Controller
                 $r->total_debit = $d;
                 $r->total_credit = $c;
                 $r->balance = $r->normal_balance === 'debit' ? round($d - $c, 2) : round($c - $d, 2);
+                $r->signed_balance = in_array($r->type, ['asset', 'expense'], true) ? round($d - $c, 2) : round($c - $d, 2);
 
                 return $r;
             });
@@ -77,9 +120,14 @@ class FinanceReportFxTaxController extends Controller
     public function trialBalance(Request $request): JsonResponse|StreamedResponse
     {
         $tenantId = $this->requireScopedTenant($request);
-        $from = $request->query('from');
-        $to = $request->query('to');
-        $outletId = $request->query('outlet_id') ? (int) $request->query('outlet_id') : null;
+        $validated = $request->validate([
+            'from' => ['nullable', 'date'],
+            'to' => ['nullable', 'date'],
+            'outlet_id' => ['nullable', 'integer'],
+        ]);
+        $from = ! empty($validated['from']) ? Carbon::parse($validated['from'])->toDateString() : null;
+        $to = ! empty($validated['to']) ? Carbon::parse($validated['to'])->toDateString() : null;
+        $outletId = ! empty($validated['outlet_id']) ? (int) $validated['outlet_id'] : null;
 
         $rows = $this->postedAccountTotals($tenantId, $from, $to, $outletId);
         $totalDebit = round($rows->sum('total_debit'), 2);
@@ -105,15 +153,20 @@ class FinanceReportFxTaxController extends Controller
     public function pnl(Request $request): JsonResponse|StreamedResponse
     {
         $tenantId = $this->requireScopedTenant($request);
-        $from = $request->query('from') ?: now()->startOfMonth()->toDateString();
-        $to = $request->query('to') ?: now()->toDateString();
-        $outletId = $request->query('outlet_id') ? (int) $request->query('outlet_id') : null;
+        $validated = $request->validate([
+            'from' => ['nullable', 'date'],
+            'to' => ['nullable', 'date'],
+            'outlet_id' => ['nullable', 'integer'],
+        ]);
+        $from = ! empty($validated['from']) ? Carbon::parse($validated['from'])->toDateString() : now()->startOfMonth()->toDateString();
+        $to = ! empty($validated['to']) ? Carbon::parse($validated['to'])->toDateString() : now()->toDateString();
+        $outletId = ! empty($validated['outlet_id']) ? (int) $validated['outlet_id'] : null;
 
         $rows = $this->postedAccountTotals($tenantId, $from, $to, $outletId);
         $revenue = $rows->where('type', 'revenue')->values();
         $expenses = $rows->where('type', 'expense')->values();
-        $totalRevenue = round($revenue->sum('balance'), 2);
-        $totalExpenses = round($expenses->sum('balance'), 2);
+        $totalRevenue = round($revenue->sum('signed_balance'), 2);
+        $totalExpenses = round($expenses->sum('signed_balance'), 2);
         $netIncome = round($totalRevenue - $totalExpenses, 2);
 
         if ($request->query('format') === 'csv') {
@@ -146,18 +199,22 @@ class FinanceReportFxTaxController extends Controller
     public function balanceSheet(Request $request): JsonResponse|StreamedResponse
     {
         $tenantId = $this->requireScopedTenant($request);
-        $asOf = $request->query('as_of') ?: now()->toDateString();
-        $outletId = $request->query('outlet_id') ? (int) $request->query('outlet_id') : null;
+        $validated = $request->validate([
+            'as_of' => ['nullable', 'date'],
+            'outlet_id' => ['nullable', 'integer'],
+        ]);
+        $asOf = ! empty($validated['as_of']) ? Carbon::parse($validated['as_of'])->toDateString() : now()->toDateString();
+        $outletId = ! empty($validated['outlet_id']) ? (int) $validated['outlet_id'] : null;
 
         $rows = $this->postedAccountTotals($tenantId, null, $asOf, $outletId);
         $assets = $rows->where('type', 'asset')->values();
         $liabilities = $rows->where('type', 'liability')->values();
         $equity = $rows->where('type', 'equity')->values();
-        $netIncome = round($rows->where('type', 'revenue')->sum('balance') - $rows->where('type', 'expense')->sum('balance'), 2);
+        $netIncome = round($rows->where('type', 'revenue')->sum('signed_balance') - $rows->where('type', 'expense')->sum('signed_balance'), 2);
 
-        $totalAssets = round($assets->sum('balance'), 2);
-        $totalLiabilities = round($liabilities->sum('balance'), 2);
-        $totalEquity = round($equity->sum('balance') + $netIncome, 2);
+        $totalAssets = round($assets->sum('signed_balance'), 2);
+        $totalLiabilities = round($liabilities->sum('signed_balance'), 2);
+        $totalEquity = round($equity->sum('signed_balance') + $netIncome, 2);
 
         if ($request->query('format') === 'csv') {
             $csvRows = [];
@@ -194,18 +251,28 @@ class FinanceReportFxTaxController extends Controller
     public function cashFlow(Request $request): JsonResponse
     {
         $tenantId = $this->requireScopedTenant($request);
-        $from = $request->query('from') ?: now()->startOfMonth()->toDateString();
-        $to = $request->query('to') ?: now()->toDateString();
+        $validated = $request->validate([
+            'from' => ['nullable', 'date'],
+            'to' => ['nullable', 'date'],
+        ]);
+        $from = ! empty($validated['from']) ? Carbon::parse($validated['from'])->toDateString() : now()->startOfMonth()->toDateString();
+        $to = ! empty($validated['to']) ? Carbon::parse($validated['to'])->toDateString() : now()->toDateString();
+
+        [$baseCurrency, $defaultRate] = $this->fxContext($tenantId);
+        $debitExpr = $this->fxAmountSql('l.debit', $baseCurrency);
+        $creditExpr = $this->fxAmountSql('l.credit', $baseCurrency);
+        $bindings = in_array($baseCurrency, ['USD', 'KHR'], true) ? [$defaultRate, $defaultRate] : [];
 
         $cashMovements = DB::table('finance_journal_lines as l')
             ->join('finance_journals as j', 'l.journal_id', '=', 'j.id')
             ->join('finance_accounts as a', 'l.account_id', '=', 'a.id')
             ->where('l.tenant_id', (int) $tenantId)
             ->where('j.tenant_id', (int) $tenantId)
+            ->where('a.tenant_id', (int) $tenantId)
             ->whereIn('j.status', ['posted', 'reversed'])
             ->whereIn('a.code', ['1010', '1020'])
             ->whereBetween('j.entry_date', [$from, $to])
-            ->selectRaw('j.source_type, SUM(l.debit) as inflow, SUM(l.credit) as outflow')
+            ->selectRaw("j.source_type, SUM({$debitExpr}) as inflow, SUM({$creditExpr}) as outflow", $bindings)
             ->groupBy('j.source_type')
             ->get();
 
@@ -240,20 +307,31 @@ class FinanceReportFxTaxController extends Controller
         ]);
 
         $actor = $request->user();
-        $settings = FinanceLedgerService::ensureDefaultSettings($tenantId);
-        $oldRate = (float) ($settings->exchange_rate_khr ?: 4100);
         $newRate = (float) $validated['new_rate_khr'];
         $khrAmt = (float) $validated['khr_balance_amount'];
+        $entryDate = Carbon::parse($validated['entry_date'])->toDateString();
 
-        $oldUsd = round($khrAmt / $oldRate, 2);
-        $newUsd = round($khrAmt / $newRate, 2);
-        $diff = round($newUsd - $oldUsd, 2);
+        $result = DB::transaction(function () use ($tenantId, $validated, $newRate, $khrAmt, $entryDate, $actor) {
+            FinanceLedgerService::ensureDefaultSettings($tenantId);
+            $settings = DB::table('finance_settings')
+                ->where('tenant_id', (int) $tenantId)
+                ->lockForUpdate()
+                ->first();
 
-        if ($diff === 0.0) {
-            return response()->json(['status' => 'success', 'message' => 'No FX revaluation variance at the selected rate.', 'variance_usd' => 0]);
-        }
+            $oldRate = (float) ($settings->exchange_rate_khr ?: 4100);
+            $oldUsd = round($khrAmt / $oldRate, 2);
+            $newUsd = round($khrAmt / $newRate, 2);
+            $diff = round($newUsd - $oldUsd, 2);
 
-        $journal = DB::transaction(function () use ($tenantId, $validated, $diff, $oldRate, $newRate, $actor) {
+            if ($diff === 0.0) {
+                return [
+                    'old_rate' => $oldRate,
+                    'new_rate' => $newRate,
+                    'variance_usd' => 0.0,
+                    'journal' => null,
+                ];
+            }
+
             $bankAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '1020');
             $gainAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '4200');
             $lossAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '6500');
@@ -273,23 +351,29 @@ class FinanceReportFxTaxController extends Controller
                 'updated_at' => now(),
             ]);
 
-            return FinanceLedgerService::createJournal($tenantId, [
-                'entry_date' => Carbon::parse($validated['entry_date'])->toDateString(),
+            $journal = FinanceLedgerService::createJournal($tenantId, [
+                'entry_date' => $entryDate,
                 'reference' => 'FX-REVAL',
-                'description' => $validated['notes'] ?: "FX Revaluation USD/KHR {$oldRate} -> {$newRate}",
+                'description' => (! empty($validated['notes']) ? $validated['notes'] : "FX Revaluation USD/KHR {$oldRate} -> {$newRate}"),
                 'exchange_rate' => $newRate,
                 'source_type' => 'fx_revaluation',
             ], $lines, true, $actor?->id, $actor?->name);
-        });
 
-        return response()->json([
-            'status' => 'success',
-            'data' => [
+            return [
                 'old_rate' => $oldRate,
                 'new_rate' => $newRate,
                 'variance_usd' => $diff,
                 'journal' => $journal,
-            ],
+            ];
+        });
+
+        if ($result['journal'] === null) {
+            return response()->json(['status' => 'success', 'message' => 'No FX revaluation variance at the selected rate.', 'variance_usd' => 0]);
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $result,
         ], 201);
     }
 
@@ -299,8 +383,8 @@ class FinanceReportFxTaxController extends Controller
 
     private function buildGdtTaxData(string $tenantId, string $period): array
     {
-        $start = Carbon::createFromFormat('Y-m', $period)->startOfMonth()->toDateString();
-        $end = Carbon::createFromFormat('Y-m', $period)->endOfMonth()->toDateString();
+        $start = Carbon::createFromFormat('!Y-m', $period)->startOfMonth()->toDateString();
+        $end = Carbon::createFromFormat('!Y-m', $period)->endOfMonth()->toDateString();
         $settings = FinanceLedgerService::ensureDefaultSettings($tenantId);
         $rows = $this->postedAccountTotals($tenantId, $start, $end, null);
 
@@ -334,8 +418,10 @@ class FinanceReportFxTaxController extends Controller
     public function gdtTaxReport(Request $request): JsonResponse
     {
         $tenantId = $this->requireScopedTenant($request);
-        $period = (string) ($request->query('period') ?: now()->format('Y-m'));
-        abort_unless(preg_match('/^\d{4}-\d{2}$/', $period) === 1, 422, 'Period must be YYYY-MM.');
+        $validated = $request->validate([
+            'period' => ['nullable', 'date_format:Y-m'],
+        ]);
+        $period = (string) (! empty($validated['period']) ? $validated['period'] : now()->format('Y-m'));
 
         return response()->json(['status' => 'success', 'data' => $this->buildGdtTaxData($tenantId, $period)]);
     }
@@ -343,15 +429,17 @@ class FinanceReportFxTaxController extends Controller
     public function gdtTaxCsv(Request $request): StreamedResponse
     {
         $tenantId = $this->requireScopedTenant($request);
-        $period = (string) ($request->query('period') ?: now()->format('Y-m'));
-        abort_unless(preg_match('/^\d{4}-\d{2}$/', $period) === 1, 422, 'Period must be YYYY-MM.');
+        $validated = $request->validate([
+            'period' => ['nullable', 'date_format:Y-m'],
+        ]);
+        $period = (string) (! empty($validated['period']) ? $validated['period'] : now()->format('Y-m'));
 
         $d = $this->buildGdtTaxData($tenantId, $period);
         $rows = [
             ['Period', $d['period'], ''],
             ['NBC Exchange Rate (KHR/USD)', (string) $d['exchange_rate_khr'], ''],
             ['Taxable Sales Revenue', number_format($d['taxable_sales_usd'], 2, '.', ''), 'USD'],
-            ['Output VAT (10%)', number_format($d['output_vat_usd'], 2, '.', ''), 'USD'],
+            ['Output VAT ('.$d['vat_rate'].'%)', number_format($d['output_vat_usd'], 2, '.', ''), 'USD'],
             ['Input VAT Credit', number_format($d['input_vat_usd'], 2, '.', ''), 'USD'],
             ['Net VAT Payable / (Credit)', number_format($d['net_vat_payable_usd'], 2, '.', ''), 'USD'],
             ['Prepayment of Tax on Income (PToI)', number_format($d['ptoi_payable_usd'], 2, '.', ''), 'USD'],

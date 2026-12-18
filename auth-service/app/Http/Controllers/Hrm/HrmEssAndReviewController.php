@@ -9,11 +9,13 @@
 namespace App\Http\Controllers\Hrm;
 
 use App\Http\Controllers\Controller;
+use App\Services\Hrm\HrmPayrollCalculator;
 use App\Services\NotificationInboxService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class HrmEssAndReviewController extends Controller
@@ -54,8 +56,8 @@ class HrmEssAndReviewController extends Controller
             return response()->json(['status' => 'success', 'data' => null]);
         }
 
-        $dept = $emp->department_id ? DB::table('departments')->where('id', $emp->department_id)->first(['id', 'name']) : null;
-        $outlet = $emp->outlet_id ? DB::table('outlets')->where('id', $emp->outlet_id)->first(['id', 'name']) : null;
+        $dept = $emp->department_id ? DB::table('departments')->where('id', $emp->department_id)->where('tenant_id', $tenantId)->first(['id', 'name']) : null;
+        $outlet = $emp->outlet_id ? DB::table('outlets')->where('id', $emp->outlet_id)->where('tenant_id', $tenantId)->first(['id', 'name']) : null;
 
         return response()->json([
             'status' => 'success',
@@ -118,7 +120,7 @@ class HrmEssAndReviewController extends Controller
         $run = DB::table('hrm_payroll_runs')->where('id', $slip->payroll_run_id)->first();
         $tenant = DB::table('tenants')->where('id', $tenantId)->first();
 
-        return response(\App\Services\Hrm\HrmPayrollCalculator::renderPayslipHtml($slip, $run, $emp, $tenant?->name), 200)
+        return response(HrmPayrollCalculator::renderPayslipHtml($slip, $run, $emp, $tenant?->name), 200)
             ->header('Content-Type', 'text/html; charset=UTF-8');
     }
 
@@ -322,17 +324,53 @@ class HrmEssAndReviewController extends Controller
             return response()->json(['status' => 'error', 'message' => 'Tenant context is required.'], 403);
         }
 
+        $settings = DB::table('hrm_settings')->where('tenant_id', $tenantId)->first();
+        $alertChannels = isset($settings->alert_channels)
+            ? (json_decode((string) $settings->alert_channels, true) ?: ['in_app' => true])
+            : ['in_app' => true];
+        $alertRules = isset($settings->alert_rules)
+            ? (json_decode((string) $settings->alert_rules, true) ?: [])
+            : [];
+
+        if (array_key_exists('in_app', $alertChannels) && ! (bool) $alertChannels['in_app']) {
+            return response()->json(['status' => 'success', 'data' => ['alerts_dispatched' => 0]]);
+        }
+
+        $docDays = max(1, (int) ($alertRules['document_expiry_days'] ?? 30));
+        $probDays = max(1, (int) ($alertRules['probation_reminder_days'] ?? 14));
+
+        $recentKeys = [];
+        if (Schema::hasTable('user_notifications')) {
+            $recent = DB::table('user_notifications')
+                ->where('tenant_id', $tenantId)
+                ->where('category', 'hrm')
+                ->where('created_at', '>=', now()->subHours(24))
+                ->pluck('metadata');
+            foreach ($recent as $rawMeta) {
+                $meta = is_string($rawMeta) ? json_decode($rawMeta, true) : null;
+                if (! empty($meta['alert_key'])) {
+                    $recentKeys[(string) $meta['alert_key']] = true;
+                } elseif (! empty($meta['document_id'])) {
+                    $recentKeys['doc:'.$meta['document_id']] = true;
+                }
+            }
+        }
+
         $today = now()->toDateString();
-        $in30 = now()->addDays(30)->toDateString();
+        $docCutoff = now()->addDays($docDays)->toDateString();
 
         $expiringDocs = DB::table('hrm_documents as d')
             ->join('employees as e', 'd.employee_id', '=', 'e.id')
             ->where('d.tenant_id', $tenantId)
-            ->whereBetween('d.expires_at', [$today, $in30])
+            ->whereBetween('d.expires_at', [$today, $docCutoff])
             ->get(['d.id', 'd.title', 'd.expires_at', 'e.first_name', 'e.last_name']);
 
         $sent = 0;
         foreach ($expiringDocs as $doc) {
+            $alertKey = "doc:{$doc->id}";
+            if (isset($recentKeys[$alertKey])) {
+                continue;
+            }
             $name = trim($doc->first_name.' '.$doc->last_name);
             NotificationInboxService::dispatch(
                 title: "HR Document expiring: {$doc->title}",
@@ -342,9 +380,49 @@ class HrmEssAndReviewController extends Controller
                 tenantId: $tenantId,
                 targetRole: 'organization',
                 actionUrl: '/hrm/documents',
-                metadata: ['document_id' => $doc->id]
+                metadata: ['document_id' => $doc->id, 'alert_key' => $alertKey]
             );
+            $recentKeys[$alertKey] = true;
             $sent++;
+        }
+
+        $probCol = null;
+        foreach (['probation_ends_at', 'probation_end_date', 'probation_end'] as $candidate) {
+            if (Schema::hasTable('employees') && Schema::hasColumn('employees', $candidate)) {
+                $probCol = $candidate;
+                break;
+            }
+        }
+
+        if ($probCol !== null) {
+            $probCutoff = now()->addDays($probDays)->toDateString();
+            $upcomingProbations = DB::table('employees')
+                ->where('tenant_id', $tenantId)
+                ->where('status', '!=', 'terminated')
+                ->whereNotNull($probCol)
+                ->whereBetween($probCol, [$today, $probCutoff])
+                ->get(['id', 'first_name', 'last_name', $probCol]);
+
+            foreach ($upcomingProbations as $emp) {
+                $endDate = (string) $emp->{$probCol};
+                $alertKey = "probation:{$emp->id}";
+                if (isset($recentKeys[$alertKey])) {
+                    continue;
+                }
+                $name = trim(($emp->first_name ?? '').' '.($emp->last_name ?? ''));
+                NotificationInboxService::dispatch(
+                    title: "Probation ending soon: {$name}",
+                    message: "{$name}'s probation period ends on {$endDate}.",
+                    category: 'hrm',
+                    severity: 'info',
+                    tenantId: $tenantId,
+                    targetRole: 'organization',
+                    actionUrl: '/hrm/employees',
+                    metadata: ['employee_id' => $emp->id, 'probation_end_date' => $endDate, 'alert_key' => $alertKey]
+                );
+                $recentKeys[$alertKey] = true;
+                $sent++;
+            }
         }
 
         return response()->json(['status' => 'success', 'data' => ['alerts_dispatched' => $sent]]);

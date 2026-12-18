@@ -20,7 +20,6 @@ Route::get('/meetings/stats', [MeetingController::class, 'stats']);
 Route::get('/meetings/analytics/costs', [MeetingController::class, 'analyticsCosts']);
 Route::get('/meetings/analytics/catering', [MeetingController::class, 'cateringBudgetSummary']);
 Route::get('/meetings/hrm-availability', [MeetingController::class, 'hrmAvailability']);
-Route::get('/hrm/availability', [MeetingController::class, 'hrmAvailability']);
 Route::get('/meetings', [MeetingController::class, 'index']);
 Route::post('/meetings', [MeetingController::class, 'store']);
 // MMS Governance & Specific Meeting by ID

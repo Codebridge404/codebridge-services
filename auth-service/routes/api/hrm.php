@@ -57,13 +57,8 @@ Route::prefix('hrm')->group(function () {
         Route::get('/reviews', [HrmEssAndReviewController::class, 'listReviews']);
     });
 
-    // High-Privilege HR / Org Admin / Accountant Mutations
+    // HR Operations Mutations (Leaves, Schedules, Documents, Advances, Draft Payroll, Reviews)
     Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin,outlet_manager,accountant')->group(function () {
-        Route::put('/settings', [HrmPolicyHolidayLeaveController::class, 'updateSettings']);
-        Route::post('/holidays', [HrmPolicyHolidayLeaveController::class, 'storeHoliday']);
-        Route::post('/holidays/import-preset', [HrmPolicyHolidayLeaveController::class, 'importHolidayPreset']);
-        Route::delete('/holidays/{id}', [HrmPolicyHolidayLeaveController::class, 'destroyHoliday'])->whereNumber('id');
-
         Route::patch('/leaves/{id}/approve', [HrmPolicyHolidayLeaveController::class, 'approveLeave'])->whereNumber('id');
         Route::patch('/leaves/{id}/reject', [HrmPolicyHolidayLeaveController::class, 'rejectLeave'])->whereNumber('id');
 
@@ -80,15 +75,24 @@ Route::prefix('hrm')->group(function () {
         Route::patch('/reimbursements/{id}/status', [HrmPayrollReportController::class, 'updateReimbursementStatus'])->whereNumber('id');
 
         Route::post('/payroll/run', [HrmPayrollReportController::class, 'runPayroll']);
-        Route::post('/payroll/runs/{id}/approve', [HrmPayrollReportController::class, 'approvePayrollRun'])->whereNumber('id');
         Route::patch('/payroll/slips/{id}/adjustment', [HrmPayrollReportController::class, 'updatePayrollSlipAdjustment'])->whereNumber('id');
-        Route::post('/payroll/{runId}/post-ledger', [HrmIntegrationController::class, 'postPayrollLedger'])->whereNumber('runId');
-
-        Route::post('/employees/{employeeId}/provision-user', [HrmIntegrationController::class, 'provisionUser'])->whereNumber('employeeId');
-        Route::post('/employees/{employeeId}/offboard', [HrmIntegrationController::class, 'offboardEmployee'])->whereNumber('employeeId');
 
         Route::post('/reviews', [HrmEssAndReviewController::class, 'storeReview']);
         Route::put('/reviews/{id}', [HrmEssAndReviewController::class, 'updateReview'])->whereNumber('id');
         Route::post('/alerts/dispatch-expiring', [HrmEssAndReviewController::class, 'dispatchExpiringAlerts']);
+    });
+
+    // High-Privilege Org Admin / Owner Only Mutations (Settings, Holidays, Payroll Approve/Post, Provision, Offboard)
+    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin')->group(function () {
+        Route::put('/settings', [HrmPolicyHolidayLeaveController::class, 'updateSettings']);
+        Route::post('/holidays', [HrmPolicyHolidayLeaveController::class, 'storeHoliday']);
+        Route::post('/holidays/import-preset', [HrmPolicyHolidayLeaveController::class, 'importHolidayPreset']);
+        Route::delete('/holidays/{id}', [HrmPolicyHolidayLeaveController::class, 'destroyHoliday'])->whereNumber('id');
+
+        Route::post('/payroll/runs/{id}/approve', [HrmPayrollReportController::class, 'approvePayrollRun'])->whereNumber('id');
+        Route::post('/payroll/{runId}/post-ledger', [HrmIntegrationController::class, 'postPayrollLedger'])->whereNumber('runId');
+
+        Route::post('/employees/{employeeId}/provision-user', [HrmIntegrationController::class, 'provisionUser'])->whereNumber('employeeId');
+        Route::post('/employees/{employeeId}/offboard', [HrmIntegrationController::class, 'offboardEmployee'])->whereNumber('employeeId');
     });
 });

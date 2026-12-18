@@ -306,6 +306,36 @@ return new class extends Migration
 
     public function down(): void
     {
+        if (Schema::hasTable('attendances')) {
+            $cols = array_values(array_filter(
+                ['attendance_method', 'verified_lat', 'verified_lng'],
+                fn (string $c) => Schema::hasColumn('attendances', $c)
+            ));
+            if (! empty($cols)) {
+                Schema::table('attendances', fn (Blueprint $table) => $table->dropColumn($cols));
+            }
+        }
+
+        if (Schema::hasTable('outlets')) {
+            $cols = array_values(array_filter(
+                ['latitude', 'longitude', 'geofence_radius_m'],
+                fn (string $c) => Schema::hasColumn('outlets', $c)
+            ));
+            if (! empty($cols)) {
+                Schema::table('outlets', fn (Blueprint $table) => $table->dropColumn($cols));
+            }
+        }
+
+        if (Schema::hasTable('employees')) {
+            $cols = array_values(array_filter(
+                ['probation_ends_at', 'terminated_at', 'termination_reason'],
+                fn (string $c) => Schema::hasColumn('employees', $c)
+            ));
+            if (! empty($cols)) {
+                Schema::table('employees', fn (Blueprint $table) => $table->dropColumn($cols));
+            }
+        }
+
         Schema::dropIfExists('hrm_reviews');
         Schema::dropIfExists('hrm_payroll_slips');
         Schema::dropIfExists('hrm_reimbursements');

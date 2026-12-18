@@ -2,8 +2,8 @@
 
 /**
  * Author: Antigravity Team
- * Date: 2026-12-17
- * Task: Financial-Phases-4-5 - Integrations (#13-#18), Budgets (#19), Fixed Assets (#20), Maker-Checker & Audit (#22)
+ * Date: 2026-12-18
+ * Task: Financial-Phases-4-5, BE-84, BE-86, BE-88, BE-90, BE-91 - Integrations (#13-#18), Budgets (#19), Fixed Assets (#20), Maker-Checker & Audit (#22)
  */
 
 namespace App\Http\Controllers\Api\V1\Finance;
@@ -42,14 +42,14 @@ class FinanceIntegrationGovController extends Controller
         }
 
         $shifts = DB::table('shifts')
-            ->where('tenant_id', $tenantId)
+            ->where('tenant_id', (int) $tenantId)
             ->orderByDesc('opened_at')
             ->limit(30)
             ->get();
 
         $shiftIds = $shifts->pluck('id')->all();
         $salesByShift = empty($shiftIds) ? collect() : DB::table('sales')
-            ->where('tenant_id', $tenantId)
+            ->where('tenant_id', (int) $tenantId)
             ->whereIn('shift_id', $shiftIds)
             ->where('status', 'completed')
             ->selectRaw('shift_id, COUNT(*) as order_count, SUM(subtotal) as subtotal, SUM(tax_total) as tax_total, SUM(discount_total) as discount_total, SUM(grand_total) as grand_total')
@@ -81,13 +81,15 @@ class FinanceIntegrationGovController extends Controller
     {
         $tenantId = $this->requireScopedTenant($request);
         $validated = $request->validate(['shift_id' => ['required', 'integer']]);
+
         abort_unless(Schema::hasTable('shifts') && Schema::hasTable('sales'), 422, 'POS tables not available.');
 
-        $shift = DB::table('shifts')->where('id', $validated['shift_id'])->where('tenant_id', $tenantId)->first();
+        $shift = DB::table('shifts')->where('id', $validated['shift_id'])->where('tenant_id', (int) $tenantId)->first();
+
         abort_unless($shift, 404, 'POS shift not found.');
 
         $agg = DB::table('sales')
-            ->where('tenant_id', $tenantId)
+            ->where('tenant_id', (int) $tenantId)
             ->where('shift_id', $shift->id)
             ->where('status', 'completed')
             ->selectRaw('SUM(subtotal) as subtotal, SUM(tax_total) as tax_total, SUM(discount_total) as discount_total, SUM(grand_total) as grand_total')
@@ -99,15 +101,18 @@ class FinanceIntegrationGovController extends Controller
         abort_if($grand <= 0, 422, 'No completed POS sales found for this shift.');
 
         $cashAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '1010');
-        $revAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '4000');
         $lines = [
             ['account_id' => $cashAcc, 'debit' => $grand, 'credit' => 0, 'description' => "POS Shift #{$shift->id} gross receipts"],
-            ['account_id' => $revAcc, 'debit' => 0, 'credit' => $netRev, 'description' => "POS Shift #{$shift->id} net sales"],
         ];
+        if ($netRev > 0) {
+            $revAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '4000');
+            $lines[] = ['account_id' => $revAcc, 'debit' => 0, 'credit' => $netRev, 'description' => "POS Shift #{$shift->id} net sales"];
+        }
         if ($tax > 0) {
             $vatAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '2100');
             $lines[] = ['account_id' => $vatAcc, 'debit' => 0, 'credit' => $tax, 'description' => "POS Shift #{$shift->id} Output VAT"];
         }
+        abort_if(count($lines) < 2, 422, 'No valid non-zero POS sales revenue or tax amounts found for this shift.');
 
         $actor = $request->user();
         $journal = FinanceLedgerService::createJournal($tenantId, [
@@ -133,10 +138,11 @@ class FinanceIntegrationGovController extends Controller
         $validated = $request->validate([
             'purchase_order_id' => ['nullable', 'integer'],
         ]);
+
         abort_unless(Schema::hasTable('purchase_orders'), 422, 'Purchase orders table not available.');
 
         $query = DB::table('purchase_orders')
-            ->where('tenant_id', $tenantId)
+            ->where('tenant_id', (int) $tenantId)
             ->where('status', 'received');
         if (! empty($validated['purchase_order_id'])) {
             $query->where('id', $validated['purchase_order_id']);
@@ -189,7 +195,7 @@ class FinanceIntegrationGovController extends Controller
                     'created_at' => $now,
                     'updated_at' => $now,
                 ]);
-                $created[] = DB::table('finance_bills')->find($id);
+                $created[] = DB::table('finance_bills')->where('id', $id)->where('tenant_id', (int) $tenantId)->first();
             }
         });
 
@@ -228,21 +234,24 @@ class FinanceIntegrationGovController extends Controller
         $taxPay = FinanceLedgerService::getAccountIdByCode($tenantId, '2110');
         $nssfPay = FinanceLedgerService::getAccountIdByCode($tenantId, '2120');
 
-        $lines = [
-            ['account_id' => $salExp, 'debit' => $gross, 'credit' => 0, 'description' => "Gross Payroll: {$validated['label']}"],
-        ];
+        $lines = [];
+        if ($gross > 0) {
+            $lines[] = ['account_id' => $salExp, 'debit' => $gross, 'credit' => 0, 'description' => "Gross Payroll: {$validated['label']}"];
+        }
         if ($nssfEmp > 0) {
             $lines[] = ['account_id' => $nssfExp, 'debit' => $nssfEmp, 'credit' => 0, 'description' => 'NSSF Employer Contribution'];
         }
         if ($net > 0) {
             $lines[] = ['account_id' => $salPay, 'debit' => 0, 'credit' => $net, 'description' => 'Net Salaries Payable'];
         }
-        if ($tax + max(0, $otherWithholding) > 0) {
-            $lines[] = ['account_id' => $taxPay, 'debit' => 0, 'credit' => round($tax + max(0, $otherWithholding), 2), 'description' => 'Salary Tax & Deductions Payable'];
+        $taxCredit = round($tax + max(0, $otherWithholding), 2);
+        if ($taxCredit > 0) {
+            $lines[] = ['account_id' => $taxPay, 'debit' => 0, 'credit' => $taxCredit, 'description' => 'Salary Tax & Deductions Payable'];
         }
         if ($nssfEmp > 0) {
             $lines[] = ['account_id' => $nssfPay, 'debit' => 0, 'credit' => $nssfEmp, 'description' => 'NSSF Payable'];
         }
+        abort_if(count($lines) < 2, 422, 'Payroll posting requires at least 2 non-zero journal lines.');
 
         $actor = $request->user();
         $journal = FinanceLedgerService::createJournal($tenantId, [
@@ -291,12 +300,15 @@ class FinanceIntegrationGovController extends Controller
             'incurred_date' => ['required', 'date'],
         ]);
 
+        FinanceLedgerService::assertOwned('outlets', isset($validated['outlet_id']) ? (int) $validated['outlet_id'] : null, $tenantId, 'Outlet');
+
         $module = $forcedModule ?? $validated['source_module'];
         $actor = $request->user();
         $row = DB::transaction(function () use ($tenantId, $validated, $module, $actor) {
             $expCode = $module === 'subscription' ? '6100' : ($module === 'meetings' ? '6200' : '6300');
             $expAcc = FinanceLedgerService::getAccountIdByCode($tenantId, $expCode);
             $apAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '2010');
+
             $amt = round((float) $validated['amount'], 2);
             $date = Carbon::parse($validated['incurred_date'])->toDateString();
 
@@ -328,7 +340,7 @@ class FinanceIntegrationGovController extends Controller
                 'updated_at' => now(),
             ]);
 
-            return DB::table('finance_cost_allocations')->find($id);
+            return DB::table('finance_cost_allocations')->where('id', $id)->where('tenant_id', (int) $tenantId)->first();
         });
 
         return response()->json(['status' => 'success', 'data' => $row], 201);
@@ -357,6 +369,9 @@ class FinanceIntegrationGovController extends Controller
             'description' => ['required', 'string', 'max:300'],
         ]);
 
+        FinanceLedgerService::assertOwned('outlets', isset($validated['from_outlet_id']) ? (int) $validated['from_outlet_id'] : null, $tenantId, 'Source outlet');
+        FinanceLedgerService::assertOwned('outlets', isset($validated['to_outlet_id']) ? (int) $validated['to_outlet_id'] : null, $tenantId, 'Destination outlet');
+
         $amt = round((float) $validated['amount'], 2);
         $actor = $request->user();
         $journal = FinanceLedgerService::createJournal($tenantId, [
@@ -379,7 +394,10 @@ class FinanceIntegrationGovController extends Controller
     public function listBudgets(Request $request): JsonResponse
     {
         $tenantId = $this->requireScopedTenant($request);
-        $year = (int) ($request->query('year') ?: now()->year);
+        $validated = $request->validate([
+            'year' => ['nullable', 'integer', 'min:1900', 'max:2100'],
+        ]);
+        $year = (int) (! empty($validated['year']) ? $validated['year'] : now()->year);
 
         $budgets = DB::table('finance_budgets as b')
             ->join('finance_accounts as a', 'b.account_id', '=', 'a.id')
@@ -389,18 +407,44 @@ class FinanceIntegrationGovController extends Controller
             ->orderBy('a.code')
             ->get();
 
-        $actuals = DB::table('finance_journal_lines as l')
+        $accountIds = $budgets->pluck('account_id')->unique()->values()->all();
+        $monthExpr = DB::connection()->getDriverName() === 'sqlite'
+            ? "CAST(strftime('%m', j.entry_date) AS INTEGER)"
+            : 'EXTRACT(MONTH FROM j.entry_date)';
+
+        $actualRows = empty($accountIds) ? collect() : DB::table('finance_journal_lines as l')
             ->join('finance_journals as j', 'l.journal_id', '=', 'j.id')
             ->where('l.tenant_id', (int) $tenantId)
             ->where('j.tenant_id', (int) $tenantId)
             ->whereIn('j.status', ['posted', 'reversed'])
+            ->whereIn('l.account_id', $accountIds)
             ->whereBetween('j.entry_date', ["{$year}-01-01", "{$year}-12-31"])
-            ->selectRaw('l.account_id, SUM(l.debit - l.credit) as net_debit')
-            ->groupBy('l.account_id')
-            ->pluck('net_debit', 'account_id');
+            ->selectRaw("l.account_id, l.outlet_id, {$monthExpr} as entry_month, SUM(l.debit - l.credit) as net_debit")
+            ->groupByRaw("l.account_id, l.outlet_id, {$monthExpr}")
+            ->get();
 
-        $data = $budgets->map(function ($b) use ($actuals) {
-            $actual = round(abs((float) ($actuals->get($b->account_id) ?? 0)), 2);
+        $data = $budgets->map(function ($b) use ($actualRows) {
+            $netDebit = (float) $actualRows
+                ->filter(function ($r) use ($b) {
+                    if ((int) $r->account_id !== (int) $b->account_id) {
+                        return false;
+                    }
+                    if ($b->month !== null && (int) $r->entry_month !== (int) $b->month) {
+                        return false;
+                    }
+                    if ($b->outlet_id !== null && ($r->outlet_id === null || (int) $r->outlet_id !== (int) $b->outlet_id)) {
+                        return false;
+                    }
+
+                    return true;
+                })
+                ->sum('net_debit');
+
+            $isCreditNormal = in_array($b->account_type, ['revenue', 'liability', 'equity'], true);
+            $actual = round($isCreditNormal ? -$netDebit : $netDebit, 2);
+            if ($actual == 0.0) {
+                $actual = 0.0;
+            }
             $budget = round((float) $b->budget_amount, 2);
             $b->actual_amount = $actual;
             $b->variance = round($budget - $actual, 2);
@@ -424,6 +468,8 @@ class FinanceIntegrationGovController extends Controller
             'notes' => ['nullable', 'string', 'max:300'],
         ]);
 
+        FinanceLedgerService::assertOwned('outlets', isset($validated['outlet_id']) ? (int) $validated['outlet_id'] : null, $tenantId, 'Outlet');
+
         abort_unless(
             DB::table('finance_accounts')->where('id', $validated['account_id'])->where('tenant_id', (int) $tenantId)->exists(),
             422,
@@ -443,13 +489,14 @@ class FinanceIntegrationGovController extends Controller
             'updated_at' => now(),
         ]);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('finance_budgets')->find($id)], 201);
+        return response()->json(['status' => 'success', 'data' => DB::table('finance_budgets')->where('id', $id)->where('tenant_id', (int) $tenantId)->first()], 201);
     }
 
     public function destroyBudget(Request $request, int $id): JsonResponse
     {
         $tenantId = $this->requireScopedTenant($request);
         $deleted = DB::table('finance_budgets')->where('id', $id)->where('tenant_id', (int) $tenantId)->delete();
+
         abort_unless($deleted > 0, 404, 'Budget not found.');
 
         return response()->json(['status' => 'success', 'message' => 'Budget deleted.']);
@@ -512,25 +559,26 @@ class FinanceIntegrationGovController extends Controller
             'updated_at' => now(),
         ]);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('finance_fixed_assets')->find($id)], 201);
+        return response()->json(['status' => 'success', 'data' => DB::table('finance_fixed_assets')->where('id', $id)->where('tenant_id', (int) $tenantId)->first()], 201);
     }
 
     public function runDepreciation(Request $request): JsonResponse
     {
         $tenantId = $this->requireScopedTenant($request);
         $validated = $request->validate([
-            'period' => ['required', 'regex:/^\d{4}-\d{2}$/'],
+            'period' => ['required', 'date_format:Y-m'],
         ]);
 
         $period = $validated['period'];
-        $entryDate = Carbon::createFromFormat('Y-m', $period)->endOfMonth()->toDateString();
+        $entryDate = Carbon::createFromFormat('!Y-m', $period)->endOfMonth()->toDateString();
         $actor = $request->user();
 
         $result = DB::transaction(function () use ($tenantId, $period, $entryDate, $actor) {
             $assets = DB::table('finance_fixed_assets')
                 ->where('tenant_id', (int) $tenantId)
                 ->where('status', 'active')
-                ->where(fn ($q) => $q->whereNull('last_depreciated_period')->orWhere('last_depreciated_period', '<>', $period))
+                ->where('acquisition_date', '<=', $entryDate)
+                ->where(fn ($q) => $q->whereNull('last_depreciated_period')->orWhere('last_depreciated_period', '<', $period))
                 ->lockForUpdate()
                 ->get();
 
@@ -546,7 +594,7 @@ class FinanceIntegrationGovController extends Controller
                 $newAccum = round((float) $a->accumulated_depreciation + $charge, 2);
                 $fully = $newAccum >= round((float) $a->purchase_cost - (float) $a->salvage_value, 2);
 
-                DB::table('finance_fixed_assets')->where('id', $a->id)->update([
+                DB::table('finance_fixed_assets')->where('id', $a->id)->where('tenant_id', (int) $tenantId)->update([
                     'accumulated_depreciation' => $newAccum,
                     'last_depreciated_period' => $period,
                     'status' => $fully ? 'fully_depreciated' : 'active',
@@ -610,7 +658,20 @@ class FinanceIntegrationGovController extends Controller
         ]);
 
         $actor = $request->user();
+
         abort_unless($actor?->id, 401);
+
+        $entityTable = match ($validated['entity_type']) {
+            'journal' => 'finance_journals',
+            'bill' => 'finance_bills',
+            'period_unlock' => 'finance_periods',
+        };
+
+        abort_unless(
+            DB::table($entityTable)->where('id', $validated['entity_id'])->where('tenant_id', (int) $tenantId)->exists(),
+            404,
+            'Target entity not found in this organization.'
+        );
 
         $id = DB::table('finance_approvals')->insertGetId([
             'uuid' => (string) Str::uuid(),
@@ -627,7 +688,7 @@ class FinanceIntegrationGovController extends Controller
 
         FinanceLedgerService::recordAudit($tenantId, 'finance.approval.requested', 'finance_approvals', (string) $id, $validated, $actor->id, $actor->name);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('finance_approvals')->find($id)], 201);
+        return response()->json(['status' => 'success', 'data' => DB::table('finance_approvals')->where('id', $id)->where('tenant_id', (int) $tenantId)->first()], 201);
     }
 
     public function approveRequest(Request $request, int $id): JsonResponse
@@ -645,15 +706,17 @@ class FinanceIntegrationGovController extends Controller
         $tenantId = $this->requireScopedTenant($request);
         $validated = $request->validate(['review_notes' => ['nullable', 'string', 'max:400']]);
         $actor = $request->user();
+
         abort_unless($actor?->id, 401);
 
         $updated = DB::transaction(function () use ($tenantId, $id, $decision, $validated, $actor) {
             $req = DB::table('finance_approvals')->where('id', $id)->where('tenant_id', (int) $tenantId)->lockForUpdate()->first();
+
             abort_unless($req, 404, 'Approval request not found.');
             abort_if($req->status !== 'pending', 422, 'Approval request has already been reviewed.');
             abort_if((int) $req->requested_by === (int) $actor->id, 403, 'Maker-checker violation: you cannot approve or reject your own request.');
 
-            DB::table('finance_approvals')->where('id', $id)->update([
+            DB::table('finance_approvals')->where('id', $id)->where('tenant_id', (int) $tenantId)->update([
                 'status' => $decision,
                 'reviewed_by' => $actor->id,
                 'reviewed_at' => now(),
@@ -661,9 +724,16 @@ class FinanceIntegrationGovController extends Controller
                 'updated_at' => now(),
             ]);
 
+            if ($decision === 'approved' && $req->entity_type === 'period_unlock') {
+                DB::table('finance_periods')
+                    ->where('id', $req->entity_id)
+                    ->where('tenant_id', (int) $tenantId)
+                    ->update(['status' => 'open', 'closed_by' => null, 'closed_at' => null, 'updated_at' => now()]);
+            }
+
             FinanceLedgerService::recordAudit($tenantId, "finance.approval.{$decision}", 'finance_approvals', (string) $id, ['entity_type' => $req->entity_type, 'entity_id' => $req->entity_id], $actor->id, $actor->name);
 
-            return DB::table('finance_approvals')->find($id);
+            return DB::table('finance_approvals')->where('id', $id)->where('tenant_id', (int) $tenantId)->first();
         });
 
         return response()->json(['status' => 'success', 'data' => $updated]);

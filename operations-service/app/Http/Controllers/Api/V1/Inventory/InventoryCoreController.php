@@ -87,10 +87,19 @@ class InventoryCoreController extends Controller
         InventorySuiteService::assertOwned('inventory_uoms', (int) $v['uom_id'], $tid, 'UOM');
 
         if (! empty($v['conversion_factor'])) {
-            DB::table('inventory_product_uoms')->updateOrInsert(
-                ['tenant_id' => $tid, 'product_id' => $v['product_id'], 'uom_id' => $v['uom_id']],
-                ['conversion_factor' => round((float) $v['conversion_factor'], 4), 'updated_at' => now()]
-            );
+            DB::table('inventory_product_uoms')->insertOrIgnore([
+                'tenant_id' => $tid,
+                'product_id' => $v['product_id'],
+                'uom_id' => $v['uom_id'],
+                'conversion_factor' => round((float) $v['conversion_factor'], 4),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+            DB::table('inventory_product_uoms')
+                ->where('tenant_id', $tid)
+                ->where('product_id', $v['product_id'])
+                ->where('uom_id', $v['uom_id'])
+                ->update(['conversion_factor' => round((float) $v['conversion_factor'], 4), 'updated_at' => now()]);
         }
 
         $map = DB::table('inventory_product_uoms')
@@ -141,6 +150,13 @@ class InventoryCoreController extends Controller
             };
         }
 
+        $existing = DB::table('inventory_barcodes')->where('tenant_id', $tid)->where('code', $code)->first();
+        if ($existing) {
+            abort_if((int) $existing->product_id !== (int) $v['product_id'], 422, 'Barcode is already assigned to a different product.');
+
+            return response()->json(['status' => 'success', 'data' => $existing], 201);
+        }
+
         DB::table('inventory_barcodes')->insertOrIgnore([
             'tenant_id' => $tid,
             'product_id' => $v['product_id'],
@@ -152,6 +168,7 @@ class InventoryCoreController extends Controller
         ]);
 
         $row = DB::table('inventory_barcodes')->where('tenant_id', $tid)->where('code', $code)->first();
+        abort_if($row && (int) $row->product_id !== (int) $v['product_id'], 422, 'Barcode is already assigned to a different product.');
 
         return response()->json(['status' => 'success', 'data' => $row], 201);
     }
@@ -174,10 +191,10 @@ class InventoryCoreController extends Controller
         $tid = $this->tenantInt($request);
         $v = $request->validate([
             'warehouse_id' => ['required', 'integer'],
-            'zone' => ['required', 'string', 'max:30'],
-            'aisle' => ['required', 'string', 'max:30'],
-            'rack' => ['required', 'string', 'max:30'],
-            'bin' => ['required', 'string', 'max:30'],
+            'zone' => ['required', 'string', 'max:18'],
+            'aisle' => ['required', 'string', 'max:18'],
+            'rack' => ['required', 'string', 'max:18'],
+            'bin' => ['required', 'string', 'max:18'],
             'capacity' => ['sometimes', 'integer', 'min:0'],
         ]);
         InventorySuiteService::assertOwned('warehouses', (int) $v['warehouse_id'], $tid, 'Warehouse');
@@ -248,15 +265,28 @@ class InventoryCoreController extends Controller
         if (! empty($v['warehouse_id'])) {
             InventorySuiteService::assertOwned('warehouses', (int) $v['warehouse_id'], $tid, 'Warehouse');
         }
+        if (! empty($v['location_id'])) {
+            InventorySuiteService::assertOwned('inventory_locations', (int) $v['location_id'], $tid, 'Location');
+        }
 
-        $row = DB::transaction(function () use ($tid, $v) {
+        $lotNumber = trim($v['lot_number']);
+        $row = DB::transaction(function () use ($tid, $v, $lotNumber) {
             InventorySuiteService::assertPeriodOpen($tid);
+            abort_if(
+                DB::table('inventory_batches')
+                    ->where('tenant_id', $tid)
+                    ->where('product_id', (int) $v['product_id'])
+                    ->where('lot_number', $lotNumber)
+                    ->exists(),
+                422,
+                'Batch lot number already exists for this product.'
+            );
             $id = DB::table('inventory_batches')->insertGetId([
                 'tenant_id' => $tid,
                 'product_id' => $v['product_id'],
                 'warehouse_id' => $v['warehouse_id'] ?? null,
                 'location_id' => $v['location_id'] ?? null,
-                'lot_number' => trim($v['lot_number']),
+                'lot_number' => $lotNumber,
                 'manufactured_date' => $v['manufactured_date'] ?? null,
                 'expiry_date' => $v['expiry_date'] ?? null,
                 'supplier_ref' => $v['supplier_ref'] ?? null,
@@ -283,8 +313,17 @@ class InventoryCoreController extends Controller
         ]);
         $exists = DB::table('inventory_batches')->where('id', $id)->where('tenant_id', $tid)->exists();
         abort_unless($exists, 404, 'Batch lot not found.');
+        if (! empty($v['location_id'])) {
+            InventorySuiteService::assertOwned('inventory_locations', (int) $v['location_id'], $tid, 'Location');
+        }
 
-        DB::table('inventory_batches')->where('id', $id)->where('tenant_id', $tid)->update(array_merge($v, ['updated_at' => now()]));
+        DB::transaction(function () use ($tid, $id, $v) {
+            InventorySuiteService::assertPeriodOpen($tid);
+            if (array_key_exists('quantity', $v)) {
+                $v['quantity'] = round((float) $v['quantity'], 4);
+            }
+            DB::table('inventory_batches')->where('id', $id)->where('tenant_id', $tid)->update(array_merge($v, ['updated_at' => now()]));
+        });
 
         return response()->json(['status' => 'success', 'data' => DB::table('inventory_batches')->where('id', $id)->where('tenant_id', $tid)->first()]);
     }
@@ -315,6 +354,9 @@ class InventoryCoreController extends Controller
             'notes' => ['nullable', 'string', 'max:300'],
         ]);
         InventorySuiteService::assertOwned('products', (int) $v['product_id'], $tid, 'Product');
+        if (! empty($v['warehouse_id'])) {
+            InventorySuiteService::assertOwned('warehouses', (int) $v['warehouse_id'], $tid, 'Warehouse');
+        }
         $sn = trim($v['serial_number']);
         abort_if(DB::table('inventory_serial_numbers')->where('tenant_id', $tid)->where('serial_number', $sn)->exists(), 422, 'Serial number already exists.');
 
@@ -344,7 +386,10 @@ class InventoryCoreController extends Controller
         abort_unless($row, 404, 'Serial number not found.');
         abort_if($row->status === 'scrapped' && $v['status'] !== 'scrapped', 422, 'Scrapped serial numbers cannot be restored.');
 
-        DB::table('inventory_serial_numbers')->where('id', $id)->where('tenant_id', $tid)->update(array_merge($v, ['updated_at' => now()]));
+        DB::transaction(function () use ($tid, $id, $v) {
+            InventorySuiteService::assertPeriodOpen($tid);
+            DB::table('inventory_serial_numbers')->where('id', $id)->where('tenant_id', $tid)->update(array_merge($v, ['updated_at' => now()]));
+        });
 
         return response()->json(['status' => 'success', 'data' => DB::table('inventory_serial_numbers')->where('id', $id)->where('tenant_id', $tid)->first()]);
     }
@@ -364,6 +409,7 @@ class InventoryCoreController extends Controller
             ->where('product_id', (int) $v['product_id'])
             ->where('is_quarantined', false)
             ->where('quantity', '>', 0)
+            ->where(fn ($q) => $q->whereNull('expiry_date')->orWhere('expiry_date', '>=', now()->toDateString()))
             ->when(! empty($v['warehouse_id']), fn ($q) => $q->where('warehouse_id', (int) $v['warehouse_id']))
             ->orderByRaw('CASE WHEN expiry_date IS NULL THEN 1 ELSE 0 END, expiry_date ASC, id ASC')
             ->get();

@@ -10,6 +10,7 @@ namespace App\Services\Finance;
 
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -103,17 +104,39 @@ class FinanceLedgerService
         return (int) $row->id;
     }
 
+    public static function assertOwned(string $table, ?int $id, string $tenantId, string $label = 'Record'): void
+    {
+        if ($id === null || $id <= 0) {
+            return;
+        }
+        abort_unless(Schema::hasTable($table), 422, "{$label} table is unavailable.");
+        abort_unless(Schema::hasColumn($table, 'tenant_id'), 422, "{$label} is not tenant-scoped.");
+        $exists = DB::table($table)->where('id', $id)->where('tenant_id', (int) $tenantId)->exists();
+        abort_unless($exists, 422, "{$label} does not belong to this organization.");
+    }
+
     public static function assertPeriodOpen(string $tenantId, string $entryDate): void
     {
         $d = Carbon::parse($entryDate);
-        $closed = DB::table('finance_periods')
+        $now = now();
+        DB::table('finance_periods')->insertOrIgnore([
+            'tenant_id' => (int) $tenantId,
+            'year' => $d->year,
+            'month' => $d->month,
+            'start_date' => $d->copy()->startOfMonth()->toDateString(),
+            'end_date' => $d->copy()->endOfMonth()->toDateString(),
+            'status' => 'open',
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+        $row = DB::table('finance_periods')
             ->where('tenant_id', (int) $tenantId)
             ->where('year', $d->year)
             ->where('month', $d->month)
-            ->where('status', 'closed')
-            ->exists();
+            ->lockForUpdate()
+            ->first(['status']);
 
-        if ($closed) {
+        if ($row && $row->status === 'closed') {
             throw ValidationException::withMessages([
                 'entry_date' => "Accounting period {$d->format('Y-m')} is closed and locked.",
             ]);
@@ -163,8 +186,13 @@ class FinanceLedgerService
         $totalCredit = 0.0;
         $normalizedLines = [];
         foreach ($lines as $idx => $line) {
-            $debit = round(max(0, (float) ($line['debit'] ?? 0)), 2);
-            $credit = round(max(0, (float) ($line['credit'] ?? 0)), 2);
+            $rawDebit = (float) ($line['debit'] ?? 0);
+            $rawCredit = (float) ($line['credit'] ?? 0);
+            if ($rawDebit < 0 || $rawCredit < 0) {
+                throw ValidationException::withMessages(["lines.{$idx}" => 'Debit and credit amounts cannot be negative.']);
+            }
+            $debit = round($rawDebit, 2);
+            $credit = round($rawCredit, 2);
             if ($debit <= 0 && $credit <= 0) {
                 throw ValidationException::withMessages(["lines.{$idx}" => 'Each journal line must have a debit or credit amount.']);
             }
@@ -192,11 +220,10 @@ class FinanceLedgerService
         }
 
         $entryDate = Carbon::parse((string) ($header['entry_date'] ?? now()->toDateString()))->toDateString();
-        self::assertPeriodOpen($tenantId, $entryDate);
-
         $idempotencyKey = ! empty($header['idempotency_key']) ? (string) $header['idempotency_key'] : null;
 
         return DB::transaction(function () use ($tenantId, $header, $normalizedLines, $totalDebit, $totalCredit, $entryDate, $postImmediately, $actorId, $actorName, $idempotencyKey) {
+            self::assertPeriodOpen($tenantId, $entryDate);
             if ($idempotencyKey) {
                 $existing = DB::table('finance_journals')
                     ->where('tenant_id', (int) $tenantId)
@@ -220,7 +247,18 @@ class FinanceLedgerService
 
             $now = now();
             $settings = self::ensureDefaultSettings($tenantId);
-            $voucherNo = $header['voucher_number'] ?? ('JV-'.Carbon::parse($entryDate)->format('Ym').'-'.strtoupper(Str::random(5)));
+            if (! empty($header['voucher_number'])) {
+                $voucherNo = (string) $header['voucher_number'];
+            } else {
+                $prefix = 'JV-'.Carbon::parse($entryDate)->format('Ym').'-';
+                $voucherNo = $prefix.strtoupper(Str::random(6));
+                for ($attempt = 0; $attempt < 5; $attempt++) {
+                    if (! DB::table('finance_journals')->where('tenant_id', (int) $tenantId)->where('voucher_number', $voucherNo)->exists()) {
+                        break;
+                    }
+                    $voucherNo = $prefix.strtoupper(Str::random(6));
+                }
+            }
 
             $journalId = DB::table('finance_journals')->insertGetId([
                 'uuid' => (string) Str::uuid(),
@@ -270,7 +308,7 @@ class FinanceLedgerService
                 $actorName
             );
 
-            return DB::table('finance_journals')->find($journalId);
+            return DB::table('finance_journals')->where('id', $journalId)->where('tenant_id', (int) $tenantId)->first();
         });
     }
 
@@ -320,7 +358,7 @@ class FinanceLedgerService
                 'outlet_id' => $orig->outlet_id,
             ], $revLines, true, $actorId, $actorName);
 
-            DB::table('finance_journals')->where('id', $journalId)->update([
+            DB::table('finance_journals')->where('id', $journalId)->where('tenant_id', (int) $tenantId)->update([
                 'status' => 'reversed',
                 'updated_at' => now(),
             ]);

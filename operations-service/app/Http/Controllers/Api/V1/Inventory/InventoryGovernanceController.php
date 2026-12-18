@@ -13,6 +13,7 @@ use App\Services\Inventory\InventorySuiteService;
 use App\Traits\ResolvesTenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -65,10 +66,29 @@ class InventoryGovernanceController extends Controller
     {
         $tid = $this->tenantInt($request);
         $v = $request->validate(['status' => ['required', 'in:acknowledged,in_transit,arrived,received']]);
-        $updated = DB::table('inventory_asns')->where('id', $id)->where('tenant_id', $tid)->update(['status' => $v['status'], 'updated_at' => now()]);
-        abort_unless($updated > 0, 404, 'ASN not found.');
+        $allowed = [
+            'acknowledged' => ['in_transit'],
+            'in_transit' => ['arrived'],
+            'arrived' => ['received'],
+            'received' => [],
+        ];
 
-        return response()->json(['status' => 'success', 'data' => DB::table('inventory_asns')->where('id', $id)->where('tenant_id', $tid)->first()]);
+        $row = DB::transaction(function () use ($tid, $id, $v, $allowed) {
+            $current = DB::table('inventory_asns')->where('id', $id)->where('tenant_id', $tid)->lockForUpdate()->first();
+            abort_unless($current, 404, 'ASN not found.');
+            if ($v['status'] !== $current->status) {
+                abort_unless(
+                    in_array($v['status'], $allowed[$current->status] ?? [], true),
+                    422,
+                    "Invalid ASN status transition from '{$current->status}' to '{$v['status']}'."
+                );
+                DB::table('inventory_asns')->where('id', $id)->where('tenant_id', $tid)->update(['status' => $v['status'], 'updated_at' => now()]);
+            }
+
+            return DB::table('inventory_asns')->where('id', $id)->where('tenant_id', $tid)->first();
+        });
+
+        return response()->json(['status' => 'success', 'data' => $row]);
     }
 
     // #31 Telegram & Email Alert Rules
@@ -118,6 +138,9 @@ class InventoryGovernanceController extends Controller
             'reason' => ['required', 'string', 'max:300'],
             'total_amount' => ['required', 'numeric', 'min:0'],
         ]);
+        if (! empty($v['purchase_order_id'])) {
+            InventorySuiteService::assertOwned('purchase_orders', (int) $v['purchase_order_id'], $tid, 'Purchase order');
+        }
         $num = 'RTV-'.now()->format('Ym').'-'.strtoupper(Str::random(5));
         $id = DB::table('inventory_rtvs')->insertGetId([
             'tenant_id' => $tid,
@@ -138,10 +161,29 @@ class InventoryGovernanceController extends Controller
     {
         $tid = $this->tenantInt($request);
         $v = $request->validate(['status' => ['required', 'in:draft,shipped,credited,closed']]);
-        $updated = DB::table('inventory_rtvs')->where('id', $id)->where('tenant_id', $tid)->update(['status' => $v['status'], 'updated_at' => now()]);
-        abort_unless($updated > 0, 404, 'RTV not found.');
+        $allowed = [
+            'draft' => ['shipped'],
+            'shipped' => ['credited'],
+            'credited' => ['closed'],
+            'closed' => [],
+        ];
 
-        return response()->json(['status' => 'success', 'data' => DB::table('inventory_rtvs')->where('id', $id)->where('tenant_id', $tid)->first()]);
+        $row = DB::transaction(function () use ($tid, $id, $v, $allowed) {
+            $current = DB::table('inventory_rtvs')->where('id', $id)->where('tenant_id', $tid)->lockForUpdate()->first();
+            abort_unless($current, 404, 'RTV not found.');
+            if ($v['status'] !== $current->status) {
+                abort_unless(
+                    in_array($v['status'], $allowed[$current->status] ?? [], true),
+                    422,
+                    "Invalid RTV status transition from '{$current->status}' to '{$v['status']}'."
+                );
+                DB::table('inventory_rtvs')->where('id', $id)->where('tenant_id', $tid)->update(['status' => $v['status'], 'updated_at' => now()]);
+            }
+
+            return DB::table('inventory_rtvs')->where('id', $id)->where('tenant_id', $tid)->first();
+        });
+
+        return response()->json(['status' => 'success', 'data' => $row]);
     }
 
     // #33 Omnichannel Safety Buffers
@@ -162,10 +204,19 @@ class InventoryGovernanceController extends Controller
         $pos = (int) $v['pos_pct'];
         $ecom = 100 - $pos;
 
-        DB::table('inventory_channel_buffers')->updateOrInsert(
-            ['tenant_id' => $tid, 'product_id' => $v['product_id']],
-            ['pos_pct' => $pos, 'ecommerce_pct' => $ecom, 'safety_stock_units' => (int) ($v['safety_stock_units'] ?? 0), 'updated_at' => now()]
-        );
+        DB::table('inventory_channel_buffers')->insertOrIgnore([
+            'tenant_id' => $tid,
+            'product_id' => $v['product_id'],
+            'pos_pct' => $pos,
+            'ecommerce_pct' => $ecom,
+            'safety_stock_units' => (int) ($v['safety_stock_units'] ?? 0),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        DB::table('inventory_channel_buffers')
+            ->where('tenant_id', $tid)
+            ->where('product_id', $v['product_id'])
+            ->update(['pos_pct' => $pos, 'ecommerce_pct' => $ecom, 'safety_stock_units' => (int) ($v['safety_stock_units'] ?? 0), 'updated_at' => now()]);
 
         return response()->json(['status' => 'success', 'data' => DB::table('inventory_channel_buffers')->where('tenant_id', $tid)->where('product_id', $v['product_id'])->first()]);
     }
@@ -273,6 +324,9 @@ class InventoryGovernanceController extends Controller
             'cost_override' => ['nullable', 'numeric', 'min:0'],
         ]);
         InventorySuiteService::assertOwned('products', (int) $v['product_id'], $tid, 'Product');
+        foreach ($v['outlet_ids'] as $oid) {
+            InventorySuiteService::assertOwned('outlets', (int) $oid, $tid, 'Outlet');
+        }
 
         $id = DB::table('inventory_catalog_pushes')->insertGetId([
             'tenant_id' => $tid,
@@ -280,15 +334,19 @@ class InventoryGovernanceController extends Controller
             'outlet_ids' => json_encode(array_values(array_unique(array_map('intval', $v['outlet_ids'])))),
             'price_override' => isset($v['price_override']) ? round((float) $v['price_override'], 2) : null,
             'cost_override' => isset($v['cost_override']) ? round((float) $v['cost_override'], 4) : null,
-            'status' => 'pushed',
+            'status' => 'recorded',
             'pushed_by' => $request->user()?->id,
             'created_at' => now(),
             'updated_at' => now(),
         ]);
 
-        InventorySuiteService::recordMasterAudit($tid, 'products', (string) $v['product_id'], 'catalog.pushed', $v, $request);
+        InventorySuiteService::recordMasterAudit($tid, 'products', (string) $v['product_id'], 'catalog.recorded', $v, $request);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('inventory_catalog_pushes')->where('id', $id)->where('tenant_id', $tid)->first()], 201);
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Catalog push recorded for audit. Price and cost overrides are not automatically applied to branch pricing tables.',
+            'data' => DB::table('inventory_catalog_pushes')->where('id', $id)->where('tenant_id', $tid)->first(),
+        ], 201);
     }
 
     // #43 Signed Webhooks & Retry Queue
@@ -305,16 +363,34 @@ class InventoryGovernanceController extends Controller
     {
         $tid = $this->tenantInt($request);
         $v = $request->validate([
-            'url' => ['required', 'url', 'max:500'],
+            'url' => ['required', 'url:https', 'max:500'],
             'events' => ['required', 'array', 'min:1'],
             'events.*' => ['string', 'max:80'],
         ]);
+        $host = trim((string) parse_url($v['url'], PHP_URL_HOST), '[]');
+        $port = parse_url($v['url'], PHP_URL_PORT);
+        abort_if($port !== null && (int) $port !== 443, 422, 'Webhook URL must use standard HTTPS port 443.');
+        $ips = filter_var($host, FILTER_VALIDATE_IP) ? [$host] : [];
+        if (empty($ips) && $host !== '') {
+            foreach (@dns_get_record($host, DNS_A | DNS_AAAA) ?: [] as $rec) {
+                if (! empty($rec['ip'])) {
+                    $ips[] = $rec['ip'];
+                }
+                if (! empty($rec['ipv6'])) {
+                    $ips[] = $rec['ipv6'];
+                }
+            }
+        }
+        abort_if(empty($ips), 422, 'Webhook hostname could not be resolved.');
+        foreach ($ips as $ip) {
+            abort_if(! filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE), 422, 'Webhook URL must not point to a private or reserved network address.');
+        }
         $secret = 'whsec_'.Str::random(32);
         $id = DB::table('inventory_webhooks')->insertGetId([
             'tenant_id' => $tid,
             'url' => $v['url'],
             'events' => json_encode(array_values(array_unique($v['events']))),
-            'signing_secret' => $secret,
+            'signing_secret' => Crypt::encryptString($secret),
             'is_active' => true,
             'created_at' => now(),
             'updated_at' => now(),
@@ -335,15 +411,21 @@ class InventoryGovernanceController extends Controller
     public function retryDelivery(Request $request, int $id): JsonResponse
     {
         $tid = $this->tenantInt($request);
-        $d = DB::table('inventory_webhook_deliveries')->where('id', $id)->where('tenant_id', $tid)->first();
-        abort_unless($d, 404, 'Delivery not found.');
-        DB::table('inventory_webhook_deliveries')->where('id', $id)->where('tenant_id', $tid)->update([
-            'status' => 'queued',
-            'attempts' => (int) $d->attempts + 1,
-            'last_attempt_at' => now(),
-            'updated_at' => now(),
-        ]);
+        $updated = DB::transaction(function () use ($tid, $id) {
+            $d = DB::table('inventory_webhook_deliveries')->where('id', $id)->where('tenant_id', $tid)->lockForUpdate()->first();
+            abort_unless($d, 404, 'Delivery not found.');
+            abort_if($d->status !== 'failed', 422, 'Only failed webhook deliveries can be retried.');
+            abort_if((int) $d->attempts >= 10, 422, 'Maximum retry attempts reached.');
+            DB::table('inventory_webhook_deliveries')->where('id', $id)->where('tenant_id', $tid)->update([
+                'status' => 'queued',
+                'attempts' => DB::raw('attempts + 1'),
+                'last_attempt_at' => now(),
+                'updated_at' => now(),
+            ]);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('inventory_webhook_deliveries')->where('id', $id)->where('tenant_id', $tid)->first()]);
+            return DB::table('inventory_webhook_deliveries')->where('id', $id)->where('tenant_id', $tid)->first();
+        });
+
+        return response()->json(['status' => 'success', 'data' => $updated]);
     }
 }

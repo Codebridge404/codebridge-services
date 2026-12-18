@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\Security\SecurityEvent;
 use App\Support\SchemaGuard;
 use Closure;
 use Illuminate\Http\Request;
@@ -12,12 +13,18 @@ use Symfony\Component\HttpFoundation\Response;
  * [BD-0083] Machine-to-Machine API Key Verification & Rate Protection Middleware
  *
  * @ticket BD-0083
+ *
  * @component auth-service
+ *
  * @file codebridge-services/auth-service/app/Http/Middleware/ApiKeyMiddleware.php
+ *
  * @related-model App\Models\Security\ApiKey, DB table api_keys
+ *
  * @entry-point ApiKeyMiddleware::handle()
+ *
  * @routes
  *  - Middleware: api_key
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -32,8 +39,7 @@ class ApiKeyMiddleware
     /**
      * Handle an incoming request with an X-API-Key header.
      *
-     * @param  \Closure(Request): (Response)  $next
-     * @param  string|null  $permissionRequired
+     * @param  Closure(Request): (Response)  $next
      */
     public function handle(Request $request, Closure $next, ?string $permissionRequired = null): Response
     {
@@ -42,7 +48,7 @@ class ApiKeyMiddleware
         if (empty($rawKey)) {
             try {
                 if (SchemaGuard::hasTable('security_events')) {
-                    \App\Models\Security\SecurityEvent::record(
+                    SecurityEvent::record(
                         eventType: 'api_key_missing',
                         ruleCode: 'SEC_API_KEY_MISSING',
                         summary: 'Missing Merchant API Key header',
@@ -53,7 +59,8 @@ class ApiKeyMiddleware
                         statusCode: 401
                     );
                 }
-            } catch (\Throwable) {}
+            } catch (\Throwable) {
+            }
 
             return response()->json([
                 'status' => 'error',
@@ -70,14 +77,29 @@ class ApiKeyMiddleware
             ->where('is_active', true)
             ->where(function ($q) {
                 $q->whereNull('expires_at')
-                  ->orWhere('expires_at', '>', now());
+                    ->orWhere('expires_at', '>', now());
             })
             ->first();
 
-        if (!$apiKey) {
+        $keyTable = 'api_keys';
+        if (! $apiKey && SchemaGuard::hasTable('org_api_keys')) {
+            $apiKey = DB::table('org_api_keys')
+                ->where('key_hash', $hashedSecret)
+                ->where('is_active', true)
+                ->where(function ($q) {
+                    $q->whereNull('expires_at')
+                        ->orWhere('expires_at', '>', now());
+                })
+                ->first();
+            if ($apiKey) {
+                $keyTable = 'org_api_keys';
+            }
+        }
+
+        if (! $apiKey) {
             try {
                 if (SchemaGuard::hasTable('security_events')) {
-                    \App\Models\Security\SecurityEvent::record(
+                    SecurityEvent::record(
                         eventType: 'api_key_invalid',
                         ruleCode: 'SEC_API_KEY_INVALID',
                         summary: 'Invalid, revoked, or expired Merchant API Key',
@@ -89,7 +111,8 @@ class ApiKeyMiddleware
                         statusCode: 401
                     );
                 }
-            } catch (\Throwable) {}
+            } catch (\Throwable) {
+            }
 
             return response()->json([
                 'status' => 'error',
@@ -100,11 +123,12 @@ class ApiKeyMiddleware
 
         // Check specific permission if specified
         if ($permissionRequired) {
-            $permissions = json_decode($apiKey->permissions ?? '[]', true) ?: [];
-            if (!in_array('*', $permissions) && !in_array($permissionRequired, $permissions)) {
+            $rawPerms = $keyTable === 'org_api_keys' ? ($apiKey->scopes ?? '[]') : ($apiKey->permissions ?? '[]');
+            $permissions = json_decode($rawPerms, true) ?: [];
+            if (! in_array('*', $permissions) && ! in_array($permissionRequired, $permissions)) {
                 try {
                     if (SchemaGuard::hasTable('security_events')) {
-                        \App\Models\Security\SecurityEvent::record(
+                        SecurityEvent::record(
                             eventType: 'api_key_forbidden',
                             ruleCode: 'SEC_API_KEY_FORBIDDEN',
                             summary: "Merchant API Key lacks required '{$permissionRequired}' permission",
@@ -116,7 +140,8 @@ class ApiKeyMiddleware
                             statusCode: 403
                         );
                     }
-                } catch (\Throwable) {}
+                } catch (\Throwable) {
+                }
 
                 return response()->json([
                     'status' => 'error',
@@ -127,7 +152,7 @@ class ApiKeyMiddleware
         }
 
         // Touch last_used_at
-        DB::table('api_keys')->where('id', $apiKey->id)->update([
+        DB::table($keyTable)->where('id', $apiKey->id)->update([
             'last_used_at' => now(),
             'updated_at' => now(),
         ]);

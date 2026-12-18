@@ -2,8 +2,8 @@
 
 /**
  * Author: Antigravity Team
- * Date: 2026-12-17
- * Task: Financial-Phase-2 - AR Invoices (#7), AP Vendor Bills (#8), Bank Statement Import & Matching (#10)
+ * Date: 2026-12-18
+ * Task: Financial-Phase-2, BE-85, BE-88, BE-90, BE-91 - AR Invoices (#7), AP Vendor Bills (#8), Bank Statement Import & Matching (#10)
  */
 
 namespace App\Http\Controllers\Api\V1\Finance;
@@ -90,6 +90,9 @@ class FinanceArApBankController extends Controller
             'lines.*.unit_price' => ['required', 'numeric', 'min:0'],
         ]);
 
+        FinanceLedgerService::assertOwned('customers', isset($validated['customer_id']) ? (int) $validated['customer_id'] : null, $tenantId, 'Customer');
+        FinanceLedgerService::assertOwned('outlets', isset($validated['outlet_id']) ? (int) $validated['outlet_id'] : null, $tenantId, 'Outlet');
+
         $actor = $request->user();
         $invoice = DB::transaction(function () use ($tenantId, $validated, $actor) {
             $settings = FinanceLedgerService::ensureDefaultSettings($tenantId);
@@ -121,25 +124,29 @@ class FinanceArApBankController extends Controller
             $journalId = null;
             if ($status === 'sent' && $grandTotal > 0) {
                 $arAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '1100');
-                $revAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '4100');
                 $jLines = [
                     ['account_id' => $arAcc, 'debit' => $grandTotal, 'credit' => 0, 'description' => "AR {$invNum} - {$validated['customer_name']}"],
-                    ['account_id' => $revAcc, 'debit' => 0, 'credit' => $subtotal, 'description' => "Revenue {$invNum}"],
                 ];
+                if ($subtotal > 0) {
+                    $revAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '4100');
+                    $jLines[] = ['account_id' => $revAcc, 'debit' => 0, 'credit' => $subtotal, 'description' => "Revenue {$invNum}"];
+                }
                 if ($taxTotal > 0) {
                     $vatAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '2100');
                     $jLines[] = ['account_id' => $vatAcc, 'debit' => 0, 'credit' => $taxTotal, 'description' => "Output VAT {$invNum}"];
                 }
-                $journal = FinanceLedgerService::createJournal($tenantId, [
-                    'entry_date' => $issueDate,
-                    'reference' => $invNum,
-                    'description' => "Customer Invoice {$invNum} ({$validated['customer_name']})",
-                    'currency' => $validated['currency'] ?? $settings->base_currency ?? 'USD',
-                    'outlet_id' => $validated['outlet_id'] ?? null,
-                    'source_type' => 'ar_invoice',
-                    'idempotency_key' => "t{$tenantId}:inv:{$invNum}",
-                ], $jLines, true, $actor?->id, $actor?->name);
-                $journalId = $journal->id;
+                if (count($jLines) >= 2) {
+                    $journal = FinanceLedgerService::createJournal($tenantId, [
+                        'entry_date' => $issueDate,
+                        'reference' => $invNum,
+                        'description' => "Customer Invoice {$invNum} ({$validated['customer_name']})",
+                        'currency' => $validated['currency'] ?? $settings->base_currency ?? 'USD',
+                        'outlet_id' => $validated['outlet_id'] ?? null,
+                        'source_type' => 'ar_invoice',
+                        'idempotency_key' => "t{$tenantId}:inv:{$invNum}",
+                    ], $jLines, true, $actor?->id, $actor?->name);
+                    $journalId = $journal->id;
+                }
             }
 
             $id = DB::table('finance_invoices')->insertGetId([
@@ -176,7 +183,7 @@ class FinanceArApBankController extends Controller
 
             FinanceLedgerService::recordAudit($tenantId, 'finance.invoice.created', 'finance_invoices', (string) $id, ['invoice_number' => $invNum, 'grand_total' => $grandTotal], $actor?->id, $actor?->name);
 
-            return DB::table('finance_invoices')->find($id);
+            return DB::table('finance_invoices')->where('id', $id)->where('tenant_id', (int) $tenantId)->first();
         });
 
         return response()->json(['status' => 'success', 'data' => $invoice], 201);
@@ -201,30 +208,40 @@ class FinanceArApBankController extends Controller
             if ($inv->status === 'paid' || $inv->status === 'void') {
                 abort(422, 'Paid or void invoices cannot be modified.');
             }
+            if ($validated['status'] === 'draft' && $inv->status !== 'draft') {
+                abort(422, 'Cannot revert a sent or partial invoice back to draft.');
+            }
 
             $journalId = $inv->journal_id;
-            if ($validated['status'] === 'sent' && ! $journalId && (float) $inv->grand_total > 0) {
+            $invGrand = round((float) $inv->grand_total, 2);
+            $invSub = round((float) $inv->subtotal, 2);
+            $invTax = round((float) $inv->tax_total, 2);
+            if ($validated['status'] === 'sent' && ! $journalId && $invGrand > 0) {
                 $arAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '1100');
-                $revAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '4100');
                 $jLines = [
-                    ['account_id' => $arAcc, 'debit' => (float) $inv->grand_total, 'credit' => 0, 'description' => "AR {$inv->invoice_number}"],
-                    ['account_id' => $revAcc, 'debit' => 0, 'credit' => (float) $inv->subtotal, 'description' => "Revenue {$inv->invoice_number}"],
+                    ['account_id' => $arAcc, 'debit' => $invGrand, 'credit' => 0, 'description' => "AR {$inv->invoice_number}"],
                 ];
-                if ((float) $inv->tax_total > 0) {
-                    $vatAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '2100');
-                    $jLines[] = ['account_id' => $vatAcc, 'debit' => 0, 'credit' => (float) $inv->tax_total, 'description' => "Output VAT {$inv->invoice_number}"];
+                if ($invSub > 0) {
+                    $revAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '4100');
+                    $jLines[] = ['account_id' => $revAcc, 'debit' => 0, 'credit' => $invSub, 'description' => "Revenue {$inv->invoice_number}"];
                 }
-                $journal = FinanceLedgerService::createJournal($tenantId, [
-                    'entry_date' => $inv->issue_date,
-                    'reference' => $inv->invoice_number,
-                    'description' => "Customer Invoice {$inv->invoice_number} ({$inv->customer_name})",
-                    'currency' => $inv->currency,
-                    'outlet_id' => $inv->outlet_id,
-                    'source_type' => 'ar_invoice',
-                    'source_id' => (string) $inv->id,
-                    'idempotency_key' => "t{$tenantId}:inv:{$inv->id}:sent",
-                ], $jLines, true, $actor?->id, $actor?->name);
-                $journalId = $journal->id;
+                if ($invTax > 0) {
+                    $vatAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '2100');
+                    $jLines[] = ['account_id' => $vatAcc, 'debit' => 0, 'credit' => $invTax, 'description' => "Output VAT {$inv->invoice_number}"];
+                }
+                if (count($jLines) >= 2) {
+                    $journal = FinanceLedgerService::createJournal($tenantId, [
+                        'entry_date' => $inv->issue_date,
+                        'reference' => $inv->invoice_number,
+                        'description' => "Customer Invoice {$inv->invoice_number} ({$inv->customer_name})",
+                        'currency' => $inv->currency,
+                        'outlet_id' => $inv->outlet_id,
+                        'source_type' => 'ar_invoice',
+                        'source_id' => (string) $inv->id,
+                        'idempotency_key' => "t{$tenantId}:inv:{$inv->id}:sent",
+                    ], $jLines, true, $actor?->id, $actor?->name);
+                    $journalId = $journal->id;
+                }
             }
 
             if ($validated['status'] === 'void' && $journalId) {
@@ -243,7 +260,7 @@ class FinanceArApBankController extends Controller
 
             FinanceLedgerService::recordAudit($tenantId, "finance.invoice.{$validated['status']}", 'finance_invoices', (string) $id, ['invoice_number' => $inv->invoice_number], $actor?->id, $actor?->name);
 
-            return DB::table('finance_invoices')->find($id);
+            return DB::table('finance_invoices')->where('id', $id)->where('tenant_id', (int) $tenantId)->first();
         });
 
         return response()->json(['status' => 'success', 'data' => $updated]);
@@ -263,7 +280,7 @@ class FinanceArApBankController extends Controller
         $result = DB::transaction(function () use ($tenantId, $id, $validated, $actor) {
             $inv = DB::table('finance_invoices')->where('id', $id)->where('tenant_id', (int) $tenantId)->lockForUpdate()->first();
             abort_unless($inv, 404, 'Invoice not found.');
-            abort_if(in_array($inv->status, ['void', 'paid'], true), 422, 'Invoice is already paid or void.');
+            abort_if(! in_array($inv->status, ['sent', 'partial'], true) || empty($inv->journal_id), 422, 'Only sent or partial invoices with a posted AR journal can accept payments.');
 
             $remaining = round((float) $inv->grand_total - (float) $inv->paid_amount, 2);
             $amount = round((float) $validated['amount'], 2);
@@ -297,7 +314,7 @@ class FinanceArApBankController extends Controller
 
             FinanceLedgerService::recordAudit($tenantId, 'finance.invoice.payment', 'finance_invoices', (string) $id, ['amount' => $amount, 'journal_id' => $journal->id], $actor?->id, $actor?->name);
 
-            return ['invoice' => DB::table('finance_invoices')->find($id), 'journal' => $journal];
+            return ['invoice' => DB::table('finance_invoices')->where('id', $id)->where('tenant_id', (int) $tenantId)->first(), 'journal' => $journal];
         });
 
         return response()->json(['status' => 'success', 'data' => $result]);
@@ -306,7 +323,10 @@ class FinanceArApBankController extends Controller
     public function invoiceAging(Request $request): JsonResponse
     {
         $tenantId = $this->requireScopedTenant($request);
-        $asOf = Carbon::parse((string) ($request->query('as_of') ?: now()->toDateString()))->startOfDay();
+        $validated = $request->validate([
+            'as_of' => ['nullable', 'date'],
+        ]);
+        $asOf = Carbon::parse((string) (! empty($validated['as_of']) ? $validated['as_of'] : now()->toDateString()))->startOfDay();
 
         $rows = DB::table('finance_invoices')
             ->where('tenant_id', (int) $tenantId)
@@ -405,6 +425,10 @@ class FinanceArApBankController extends Controller
             'lines.*.unit_price' => ['required', 'numeric', 'min:0'],
         ]);
 
+        FinanceLedgerService::assertOwned('suppliers', isset($validated['supplier_id']) ? (int) $validated['supplier_id'] : null, $tenantId, 'Supplier');
+        FinanceLedgerService::assertOwned('purchase_orders', isset($validated['purchase_order_id']) ? (int) $validated['purchase_order_id'] : null, $tenantId, 'Purchase order');
+        FinanceLedgerService::assertOwned('outlets', isset($validated['outlet_id']) ? (int) $validated['outlet_id'] : null, $tenantId, 'Outlet');
+
         $actor = $request->user();
         $bill = DB::transaction(function () use ($tenantId, $validated, $actor) {
             $settings = FinanceLedgerService::ensureDefaultSettings($tenantId);
@@ -467,7 +491,7 @@ class FinanceArApBankController extends Controller
 
             FinanceLedgerService::recordAudit($tenantId, 'finance.bill.created', 'finance_bills', (string) $id, ['bill_number' => $billNum, 'grand_total' => $grandTotal], $actor?->id, $actor?->name);
 
-            return DB::table('finance_bills')->find($id);
+            return DB::table('finance_bills')->where('id', $id)->where('tenant_id', (int) $tenantId)->first();
         });
 
         return response()->json(['status' => 'success', 'data' => $bill], 201);
@@ -485,34 +509,65 @@ class FinanceArApBankController extends Controller
             $bill = DB::table('finance_bills')->where('id', $id)->where('tenant_id', (int) $tenantId)->lockForUpdate()->first();
             abort_unless($bill, 404, 'Vendor bill not found.');
             abort_if(in_array($bill->status, ['paid', 'void'], true), 422, 'Paid or void bills cannot be modified.');
+            if ($validated['status'] === 'draft' && $bill->status !== 'draft') {
+                abort(422, 'Cannot revert an approved or partial bill back to draft.');
+            }
 
             if ($validated['status'] === 'void' && (float) $bill->paid_amount > 0) {
                 abort(422, 'Cannot void a bill with recorded payments.');
             }
 
+            if ($validated['status'] === 'approved') {
+                abort_if($bill->created_by && $actor && (int) $bill->created_by === (int) $actor->id, 403, 'Maker-checker violation: you cannot approve your own vendor bill.');
+                $settings = FinanceLedgerService::ensureDefaultSettings($tenantId);
+                if ((float) $bill->grand_total >= (float) ($settings->approval_threshold ?? 1000)) {
+                    $hasApproval = DB::table('finance_approvals')
+                        ->where('tenant_id', (int) $tenantId)
+                        ->where('entity_type', 'bill')
+                        ->where('entity_id', $bill->id)
+                        ->where('status', 'approved')
+                        ->exists();
+                    abort_unless($hasApproval, 403, 'This bill exceeds the approval threshold and requires an approved maker-checker request.');
+                }
+            }
+
             $journalId = $bill->journal_id;
-            if ($validated['status'] === 'approved' && ! $journalId && (float) $bill->grand_total > 0) {
-                $expAcc = FinanceLedgerService::getAccountIdByCode($tenantId, $bill->purchase_order_id ? '1200' : '6300');
+            $billGrand = round((float) $bill->grand_total, 2);
+            $billSub = round((float) $bill->subtotal, 2);
+            $billTax = round((float) $bill->tax_total, 2);
+            if ($validated['status'] === 'approved' && ! $journalId && $billGrand > 0) {
                 $apAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '2010');
                 $jLines = [
-                    ['account_id' => $expAcc, 'debit' => (float) $bill->subtotal, 'credit' => 0, 'description' => "Bill {$bill->bill_number} - {$bill->supplier_name}"],
-                    ['account_id' => $apAcc, 'debit' => 0, 'credit' => (float) $bill->grand_total, 'description' => "AP {$bill->bill_number}"],
+                    ['account_id' => $apAcc, 'debit' => 0, 'credit' => $billGrand, 'description' => "AP {$bill->bill_number}"],
                 ];
-                if ((float) $bill->tax_total > 0) {
-                    $inVat = FinanceLedgerService::getAccountIdByCode($tenantId, '1300');
-                    $jLines[] = ['account_id' => $inVat, 'debit' => (float) $bill->tax_total, 'credit' => 0, 'description' => "Input VAT {$bill->bill_number}"];
+                if ($billSub > 0) {
+                    $expAcc = FinanceLedgerService::getAccountIdByCode($tenantId, $bill->purchase_order_id ? '1200' : '6300');
+                    $jLines[] = ['account_id' => $expAcc, 'debit' => $billSub, 'credit' => 0, 'description' => "Bill {$bill->bill_number} - {$bill->supplier_name}"];
                 }
-                $journal = FinanceLedgerService::createJournal($tenantId, [
-                    'entry_date' => $bill->bill_date,
-                    'reference' => $bill->bill_number,
-                    'description' => "Vendor Bill {$bill->bill_number} ({$bill->supplier_name})",
-                    'currency' => $bill->currency,
-                    'outlet_id' => $bill->outlet_id,
-                    'source_type' => 'ap_bill',
-                    'source_id' => (string) $bill->id,
-                    'idempotency_key' => "t{$tenantId}:bill:{$bill->id}:approved",
-                ], $jLines, true, $actor?->id, $actor?->name);
-                $journalId = $journal->id;
+                if ($billTax > 0) {
+                    $inVat = FinanceLedgerService::getAccountIdByCode($tenantId, '1300');
+                    $jLines[] = ['account_id' => $inVat, 'debit' => $billTax, 'credit' => 0, 'description' => "Input VAT {$bill->bill_number}"];
+                }
+                if (count($jLines) >= 2) {
+                    $journal = FinanceLedgerService::createJournal($tenantId, [
+                        'entry_date' => $bill->bill_date,
+                        'reference' => $bill->bill_number,
+                        'description' => "Vendor Bill {$bill->bill_number} ({$bill->supplier_name})",
+                        'currency' => $bill->currency,
+                        'outlet_id' => $bill->outlet_id,
+                        'source_type' => 'ap_bill',
+                        'source_id' => (string) $bill->id,
+                        'idempotency_key' => "t{$tenantId}:bill:{$bill->id}:approved",
+                    ], $jLines, true, $actor?->id, $actor?->name);
+                    $journalId = $journal->id;
+                }
+            }
+
+            if ($validated['status'] === 'void' && $journalId) {
+                $j = DB::table('finance_journals')->where('id', $journalId)->where('tenant_id', (int) $tenantId)->first();
+                if ($j && $j->status === 'posted') {
+                    FinanceLedgerService::reverseJournal($tenantId, (int) $journalId, "Void bill {$bill->bill_number}", $actor?->id, $actor?->name);
+                }
             }
 
             DB::table('finance_bills')->where('id', $id)->where('tenant_id', (int) $tenantId)->update([
@@ -523,7 +578,7 @@ class FinanceArApBankController extends Controller
 
             FinanceLedgerService::recordAudit($tenantId, "finance.bill.{$validated['status']}", 'finance_bills', (string) $id, ['bill_number' => $bill->bill_number], $actor?->id, $actor?->name);
 
-            return DB::table('finance_bills')->find($id);
+            return DB::table('finance_bills')->where('id', $id)->where('tenant_id', (int) $tenantId)->first();
         });
 
         return response()->json(['status' => 'success', 'data' => $updated]);
@@ -582,7 +637,7 @@ class FinanceArApBankController extends Controller
     {
         $bill = DB::table('finance_bills')->where('id', $id)->where('tenant_id', (int) $tenantId)->lockForUpdate()->first();
         abort_unless($bill, 404, 'Vendor bill not found.');
-        abort_if(in_array($bill->status, ['void', 'paid'], true), 422, 'Bill is already paid or void.');
+        abort_if(in_array($bill->status, ['draft', 'void', 'paid'], true) || empty($bill->journal_id), 422, 'Only approved or partial bills with a posted AP journal can be paid.');
 
         $remaining = round((float) $bill->grand_total - (float) $bill->paid_amount, 2);
         $amount = round($amount, 2);
@@ -615,7 +670,7 @@ class FinanceArApBankController extends Controller
 
         FinanceLedgerService::recordAudit($tenantId, 'finance.bill.payment', 'finance_bills', (string) $id, ['amount' => $amount, 'journal_id' => $journal->id], $actorId, $actorName);
 
-        return ['bill' => DB::table('finance_bills')->find($id), 'journal' => $journal];
+        return ['bill' => DB::table('finance_bills')->where('id', $id)->where('tenant_id', (int) $tenantId)->first(), 'journal' => $journal];
     }
 
     // -------------------------------------------------------------------------
@@ -643,15 +698,28 @@ class FinanceArApBankController extends Controller
             'csv_content' => ['required', 'string', 'max:500000'],
         ]);
 
-        $bank = DB::table('bank_accounts')->where('id', $bankAccountId)->where('tenant_id', $tenantId)->first();
+        $tenantIdInt = (int) $tenantId;
+        $bank = DB::table('bank_accounts')->where('id', $bankAccountId)->where('tenant_id', $tenantIdInt)->first();
         abort_unless($bank, 404, 'Bank account not found.');
+
+        $linkedAccountId = property_exists($bank, 'account_id') && ! empty($bank->account_id)
+            ? (int) $bank->account_id
+            : null;
+        $bankGlAccountIds = $linkedAccountId !== null
+            ? [$linkedAccountId]
+            : DB::table('finance_accounts')
+                ->where('tenant_id', $tenantIdInt)
+                ->whereIn('code', ['1010', '1020'])
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
 
         $lines = preg_split('/\r\n|\r|\n/', trim($validated['csv_content'])) ?: [];
         $inserted = 0;
         $autoMatched = 0;
         $now = now();
 
-        DB::transaction(function () use ($tenantId, $bankAccountId, $lines, &$inserted, &$autoMatched, $now) {
+        DB::transaction(function () use ($tenantIdInt, $bankAccountId, $bankGlAccountIds, $lines, &$inserted, &$autoMatched, $now) {
             foreach ($lines as $idx => $raw) {
                 $raw = trim($raw);
                 if ($raw === '') {
@@ -676,21 +744,42 @@ class FinanceArApBankController extends Controller
                     continue;
                 }
 
-                // Auto-match by exact absolute amount and within +/- 3 days against posted journals
+                // Auto-match by linked bank/cash GL account, exact signed amount, +/- 3 days, excluding already-matched journals
                 $absAmt = abs($amount);
-                $match = DB::table('finance_journals')
-                    ->where('tenant_id', (int) $tenantId)
-                    ->where('status', 'posted')
-                    ->where('total_debit', $absAmt)
-                    ->whereBetween('entry_date', [
+                $match = empty($bankGlAccountIds) ? null : DB::table('finance_journals as j')
+                    ->where('j.tenant_id', $tenantIdInt)
+                    ->where('j.status', 'posted')
+                    ->whereBetween('j.entry_date', [
                         Carbon::parse($txDate)->subDays(3)->toDateString(),
                         Carbon::parse($txDate)->addDays(3)->toDateString(),
                     ])
+                    ->whereExists(function ($sub) use ($tenantIdInt, $bankGlAccountIds, $amount, $absAmt) {
+                        $sub->select(DB::raw(1))
+                            ->from('finance_journal_lines as l')
+                            ->whereColumn('l.journal_id', 'j.id')
+                            ->where('l.tenant_id', $tenantIdInt)
+                            ->whereIn('l.account_id', $bankGlAccountIds);
+                        if ($amount > 0) {
+                            $sub->where('l.debit', $absAmt);
+                        } else {
+                            $sub->where('l.credit', $absAmt);
+                        }
+                    })
+                    ->whereNotExists(function ($sub) use ($tenantIdInt) {
+                        $sub->select(DB::raw(1))
+                            ->from('finance_bank_statement_lines as bsl')
+                            ->where('bsl.tenant_id', $tenantIdInt)
+                            ->where('bsl.status', 'matched')
+                            ->whereColumn('bsl.matched_journal_id', 'j.id');
+                    })
+                    ->select('j.id')
+                    ->orderBy('j.entry_date')
+                    ->orderBy('j.id')
                     ->first();
 
                 DB::table('finance_bank_statement_lines')->insert([
                     'uuid' => (string) Str::uuid(),
-                    'tenant_id' => (int) $tenantId,
+                    'tenant_id' => $tenantIdInt,
                     'bank_account_id' => $bankAccountId,
                     'transaction_date' => $txDate,
                     'reference' => $reference,
@@ -740,6 +829,6 @@ class FinanceArApBankController extends Controller
             'updated_at' => now(),
         ]);
 
-        return response()->json(['status' => 'success', 'data' => DB::table('finance_bank_statement_lines')->find($lineId)]);
+        return response()->json(['status' => 'success', 'data' => DB::table('finance_bank_statement_lines')->where('id', $lineId)->where('tenant_id', (int) $tenantId)->first()]);
     }
 }
