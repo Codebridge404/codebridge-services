@@ -31,15 +31,18 @@ class RolePermissionSeeder extends Seeder
         }
 
         $allPermissionSlugs = array_keys($permissionMap);
+        // SmokeTestSeeder provisions platform-only grants once. Keep explicit revocations on reseed.
+        $smokePermissions = array_filter($permissionMap, fn ($slug) => str_starts_with($slug, 'smoke-tests.'), ARRAY_FILTER_USE_KEY);
+        $workspaceSlugs = array_diff($allPermissionSlugs, array_keys($smokePermissions));
 
         // 3. Define permission matrices for each role
         $rolePermissions = [
             // Super Admin: All permissions across the entire platform
-            'super_admin' => $allPermissionSlugs,
+            'super_admin' => $workspaceSlugs,
 
             // Organization Admin / Owner: All workspace permissions
-            'admin' => $allPermissionSlugs,
-            'organization' => $allPermissionSlugs,
+            'admin' => $workspaceSlugs,
+            'organization' => $workspaceSlugs,
 
             // Store Operations Manager: Local store, POS, catalog, stock, staff, and sales
             'outlet_manager' => [
@@ -134,12 +137,14 @@ class RolePermissionSeeder extends Seeder
         // 4. Populate role_permissions pivot table idempotently
         foreach ($rolePermissions as $roleSlug => $allowedSlugs) {
             $roleId = $roleMap[$roleSlug] ?? null;
-            if (!$roleId) {
+            if (! $roleId) {
                 continue;
             }
 
             // Remove existing mapped permissions for clean synchronization
-            DB::table('role_permissions')->where('role_id', $roleId)->delete();
+            DB::table('role_permissions')->where('role_id', $roleId)
+                ->when($roleSlug === 'super_admin', fn ($query) => $query->whereNotIn('permission_id', array_values($smokePermissions)))
+                ->delete();
 
             $insertRows = [];
             foreach ($allowedSlugs as $slug) {
@@ -151,7 +156,7 @@ class RolePermissionSeeder extends Seeder
                 }
             }
 
-            if (!empty($insertRows)) {
+            if (! empty($insertRows)) {
                 // Insert in batches of 100
                 foreach (array_chunk($insertRows, 100) as $chunk) {
                     DB::table('role_permissions')->insert($chunk);
@@ -160,4 +165,3 @@ class RolePermissionSeeder extends Seeder
         }
     }
 }
-

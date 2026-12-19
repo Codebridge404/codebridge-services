@@ -25,6 +25,7 @@ class DatabaseSeeder extends Seeder
             PermissionSeeder::class,
             RoleSeeder::class,
             RolePermissionSeeder::class,
+            SmokeTestSeeder::class,
             PlatformModuleSeeder::class,
             ClientTierSeeder::class,
             SubscriptionPlanSeeder::class,

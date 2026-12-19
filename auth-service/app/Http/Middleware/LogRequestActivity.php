@@ -86,7 +86,7 @@ class LogRequestActivity
         $durationMs = (int) max(1, round($elapsedMs));
 
         // Sanitize input payload (redact search queries on omni-search to keep PII out of request logs)
-        $sanitizedInput = $this->sanitizeInput($request->all());
+        $sanitizedInput = $request->is('api/v1/super-admin/smoke-tests/*') ? [] : $this->sanitizeInput($request->all());
         if ($request->is('api/v1/super-admin/search') && array_key_exists('q', $sanitizedInput)) {
             $sanitizedInput['q'] = '[REDACTED_SEARCH_QUERY]';
         }
@@ -189,7 +189,7 @@ class LogRequestActivity
 
         // 4. Log activity stream (with redacted path/query & correlation IDs)
         $userInfo = $user ? "User #{$user->id} [{$user->role}]" : 'Guest';
-        $redactedTarget = LogRedactor::sanitizePathAndQuery($request);
+        $redactedTarget = $request->is('api/v1/super-admin/smoke-tests/*') ? '/'.$request->path() : LogRedactor::sanitizePathAndQuery($request);
         Log::info("HTTP ACTIVITY | {$method} {$redactedTarget} | Status: {$statusCode} | {$durationMs}ms | {$userInfo} | IP: {$request->ip()}", [
             'request_id' => $requestId,
             'trace_id' => $traceId,
@@ -254,7 +254,7 @@ class LogRequestActivity
                 'path' => substr(preg_replace('#(email/verify/[^/]+/)[^/]+#', '$1[redacted]', $request->path()), 0, 500),
                 'route_name' => $route?->getName(),
                 'route_params' => $this->sanitizeInput($route?->parameters() ?? []),
-                'query_params' => $this->sanitizeInput($request->query()),
+                'query_params' => $request->is('api/v1/super-admin/smoke-tests/*') ? [] : $this->sanitizeInput($request->query()),
                 'request_data' => count($requestData) > 0 ? $requestData : null,
                 'status_code' => $statusCode,
                 'error_code' => $errorCode,

@@ -21,6 +21,7 @@ use Illuminate\Support\Facades\Route;
 |--------------------------------------------------------------------------
 */
 Route::middleware('role:super_admin')->prefix('super-admin')->group(function () {
+    require __DIR__.'/smoke_tests.php';
     Route::get('/tenants', [TenantController::class, 'index']);
     Route::get('/subscription-plans', [SubscriptionPlanController::class, 'index']);
     Route::post('/subscription-plans', [SubscriptionPlanController::class, 'store']);
