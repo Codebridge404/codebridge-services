@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-18
+ * Task: SuperAdmin-Platform - Register BE #7, #8, #14, #15, #20, #26, #27, #28, #39, #40, #41 routes
+ */
+
 use App\Http\Controllers\Billing\PlatformPromoCodeController;
 use App\Http\Controllers\Billing\PlatformSubscriptionRadarController;
 use App\Http\Controllers\Organization\ClientTierController;
@@ -10,7 +16,9 @@ use App\Http\Controllers\System\MaintenanceController;
 use App\Http\Controllers\System\PlatformDeliveryController;
 use App\Http\Controllers\System\PlatformModuleController;
 use App\Http\Controllers\System\QueueMonitorController;
+use App\Http\Controllers\System\SuperAdminPlatformController;
 use App\Http\Controllers\System\SuperAdminSearchController;
+use App\Http\Controllers\System\SuperAdminTenantOpsController;
 use App\Http\Controllers\System\SupportController;
 use App\Http\Controllers\System\TelemetryController;
 use Illuminate\Support\Facades\Route;
@@ -94,4 +102,48 @@ Route::middleware('role:super_admin')->prefix('super-admin')->group(function () 
     Route::get('/deliveries', [PlatformDeliveryController::class, 'index']);
     Route::get('/deliveries/{id}', [PlatformDeliveryController::class, 'show']);
     Route::post('/deliveries/{id}/replay', [PlatformDeliveryController::class, 'replay']);
+
+    // BE #7: Secure Short-Lived Tenant Impersonation
+    Route::post('/impersonate/{tenant_id}', [SuperAdminTenantOpsController::class, 'impersonate']);
+
+    // BE #8: Tenant Trial Override
+    Route::put('/tenants/{id}/trial', [SuperAdminTenantOpsController::class, 'overrideTrial']);
+
+    // BE #39: Tenant Encrypted Data Export
+    Route::post('/tenants/{id}/export', [SuperAdminTenantOpsController::class, 'exportTenant']);
+
+    // BE #41: Tenant Custom Domains & DNS TXT Verification
+    Route::get('/tenants/{id}/domains', [SuperAdminTenantOpsController::class, 'listDomains']);
+    Route::post('/tenants/{id}/domains', [SuperAdminTenantOpsController::class, 'storeDomain']);
+    Route::post('/tenants/{id}/domains/{domainId}/verify-dns', [SuperAdminTenantOpsController::class, 'verifyDomain']);
+    Route::delete('/tenants/{id}/domains/{domainId}', [SuperAdminTenantOpsController::class, 'destroyDomain']);
+
+    // BE #14: Platform Payment Gateway Integration (masked metadata only)
+    Route::get('/gateways', [SuperAdminPlatformController::class, 'listGateways']);
+    Route::post('/gateways', [SuperAdminPlatformController::class, 'storeGateway']);
+    Route::match(['put', 'patch'], '/gateways', [SuperAdminPlatformController::class, 'updateGateway']);
+    Route::match(['put', 'patch'], '/gateways/{id}', [SuperAdminPlatformController::class, 'updateGateway']);
+
+    // BE #15 & #26: Cross-Tenant SaaS Revenue & Tenant Health Analytics
+    Route::get('/analytics/revenue', [SuperAdminPlatformController::class, 'revenueAnalytics']);
+    Route::get('/analytics/tenant-health', [SuperAdminPlatformController::class, 'tenantHealth']);
+
+    // BE #27: Platform Orders & Manual Payment Approval
+    Route::get('/platform/orders', [SuperAdminPlatformController::class, 'listOrders']);
+    Route::post('/platform/orders/{id}/approve', [SuperAdminPlatformController::class, 'approveOrder']);
+    Route::post('/platform/orders/{id}/reject', [SuperAdminPlatformController::class, 'rejectOrder']);
+    Route::get('/platform/orders/{id}/invoice', [SuperAdminPlatformController::class, 'orderInvoice']);
+
+    // BE #28: Platform Feature Flags CRUD
+    Route::get('/feature-flags', [SuperAdminPlatformController::class, 'listFeatureFlags']);
+    Route::post('/feature-flags', [SuperAdminPlatformController::class, 'storeFeatureFlag']);
+    Route::put('/feature-flags/{id}', [SuperAdminPlatformController::class, 'updateFeatureFlag']);
+    Route::delete('/feature-flags/{id}', [SuperAdminPlatformController::class, 'destroyFeatureFlag']);
+
+    // BE #20 & #40: Platform Backups, Slow Queries & Error Logs
+    Route::get('/infrastructure/backups', [SuperAdminPlatformController::class, 'listBackups']);
+    Route::post('/infrastructure/backups', [SuperAdminPlatformController::class, 'triggerBackup']);
+    Route::get('/infrastructure/backups/{id}/download', [SuperAdminPlatformController::class, 'downloadBackup']);
+    Route::get('/infrastructure/slow-queries', [SuperAdminPlatformController::class, 'slowQueries']);
+    Route::get('/infrastructure/error-logs', [SuperAdminPlatformController::class, 'errorLogs']);
 });
