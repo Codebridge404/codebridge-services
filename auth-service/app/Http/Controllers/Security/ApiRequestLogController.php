@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\ApiRequestLog\ApiRequestLogResource;
 use App\Models\Security\ApiRequestLog;
 use App\Services\UserAuthorizationService;
+use App\Support\SchemaGuard;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -76,7 +77,7 @@ class ApiRequestLogController extends Controller
 
         // Filter by path / endpoint
         if ($request->filled('path')) {
-            $query->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [\App\Support\SchemaGuard::containsLikePattern($request->input('path'))]);
+            $query->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [SchemaGuard::containsLikePattern($request->input('path'))]);
         }
 
         // Date range filter
@@ -89,13 +90,14 @@ class ApiRequestLogController extends Controller
             $query->where('created_at', '<=', Carbon::parse($to)->endOfDay());
         }
 
-        // Search in path, IP address, request_id, or error_message
+        // Search in path, IP address, request_id, trace_id, or error_message
         if ($request->filled('search')) {
-            $search = \App\Support\SchemaGuard::containsLikePattern($request->input('search'));
+            $search = SchemaGuard::containsLikePattern($request->input('search'));
             $query->where(function ($q) use ($search) {
                 $q->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [$search])
                     ->orWhereRaw("LOWER(ip_address) LIKE ? ESCAPE '!'", [$search])
                     ->orWhereRaw("LOWER(request_id) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(trace_id) LIKE ? ESCAPE '!'", [$search])
                     ->orWhereRaw("LOWER(error_message) LIKE ? ESCAPE '!'", [$search]);
             });
         }
@@ -224,4 +226,3 @@ class ApiRequestLogController extends Controller
         ]);
     }
 }
-
