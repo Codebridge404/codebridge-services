@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-19
+ * Task: POS-Enterprise-Suite - Register pos_suite.php routes
+ */
+
 use App\Http\Controllers\HealthController;
 use App\Http\Controllers\Internal\InternalDiagnosticsController;
 use App\Http\Controllers\Internal\InternalHrmSyncController;
@@ -41,4 +47,5 @@ Route::prefix('v1')->group(function () {
     require __DIR__.'/api/reports.php';
     require __DIR__.'/api/currencies.php';
     require __DIR__.'/api/pos_bff.php';
+    require __DIR__.'/api/pos_suite.php';
 });
