@@ -20,12 +20,14 @@ class PaymentProviderAccount extends Model
         'api_key_encrypted',
         'rsa_public_key',
         'rsa_private_key_encrypted',
+        'webhook_secret_encrypted',
         'is_active',
     ];
 
     protected $hidden = [
         'api_key_encrypted',
         'rsa_private_key_encrypted',
+        'webhook_secret_encrypted',
     ];
 
     protected $casts = [

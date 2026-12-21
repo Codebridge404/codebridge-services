@@ -21,7 +21,7 @@ final class SmokeWorkflow
             SmokeRun::findOrFail($data['parent_id']);
         }
         $suite = isset($data['suite_id']) ? SmokeSuite::lockForUpdate()->findOrFail($data['suite_id']) : null;
-        $ids = $suite?->cases()->pluck('smoke_test_cases.id')->all() ?? $data['case_ids'];
+        $ids = $suite?->cases()->withTrashed()->pluck('smoke_test_cases.id')->all() ?? $data['case_ids'];
         $cases = SmokeCase::whereKey($ids)->orderBy('code')->lockForUpdate()->get();
         if ($cases->isEmpty() || $cases->count() !== count($ids) || count($ids) > 200) {
             throw ValidationException::withMessages(['case_ids' => 'Select 1 to 200 distinct active cases.']);

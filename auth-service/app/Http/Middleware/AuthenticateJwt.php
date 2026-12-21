@@ -223,6 +223,19 @@ class AuthenticateJwt
                         $user->withAccessToken($session);
                     }
                 }
+                if (! empty($payload['impersonation'])) {
+                    $tenant = (int) ($payload['tenant_id'] ?? 0);
+                    $support = $request->attributes->get('user_session');
+                    abort_unless($support instanceof UserSession && $tenant > 0
+                        && $support->permissions === ['support.read:'.$tenant]
+                        && (int) $support->api_client_id === (int) $request->attributes->get('api_client_id')
+                        && UserAuthorizationService::hasPlatformSuperAdminRole($user)
+                        && $request->isMethod('GET') && $request->is('api/v1/outlets', 'api/v1/departments')
+                        && ! $request->hasHeader('X-Target-Tenant-ID') && ! $request->hasHeader('X-Tenant-Id')
+                        && ! $request->has('tenant_id'), 403, 'Restricted tenant support session.');
+                    $user->requestTenantId = $tenant;
+                    $request->attributes->set('support_tenant_id', $tenant);
+                }
                 $request->attributes->set('is_pos_session', ! empty($payload['is_pos_session']) || ($payload['scope'] ?? null) === 'pos');
                 $request->attributes->set('jwt_claims', $payload);
                 if (array_key_exists('tenant_id', $payload) && $payload['tenant_id'] !== null && $payload['tenant_id'] !== '') {

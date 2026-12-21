@@ -3,9 +3,8 @@
 namespace Tests\Feature;
 
 use App\Models\ExchangeRate;
-use App\Models\Shift;
 use App\Models\User;
-use App\Services\JwtService;
+use App\Services\AuthServiceClient;
 use Firebase\JWT\JWT;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
@@ -14,10 +13,23 @@ class JwtAuthenticationTest extends TestCase
 {
     use RefreshDatabase;
 
+    private function useCashierContract(int $id): void
+    {
+        config(['services.auth.verify_via_http' => true]);
+        $this->mock(AuthServiceClient::class)->shouldReceive('authorizeContext')->andReturn([
+            'authorized' => true,
+            'data' => [
+                'user_id' => $id, 'tenant_id' => 1, 'outlet_id' => 1, 'membership_status' => 'active',
+                'role' => 'cashier', 'roles' => ['cashier'], 'enabled_modules' => ['pos'], 'disabled_modules' => [],
+            ],
+        ]);
+    }
+
     public function test_protected_currencies_endpoint_authenticates_statelessly_with_jwt(): void
     {
         $secret = config('jwt.secret', 'codebridge_enterprise_stateless_jwt_secret_key_2026_secured');
 
+        $this->useCashierContract(42);
         // Create active exchange rate record
         ExchangeRate::create([
             'base_currency' => 'USD',
@@ -44,6 +56,10 @@ class JwtAuthenticationTest extends TestCase
         ];
         $jwtToken = JWT::encode($jwtPayload, $secret, 'HS256');
 
+        // Legacy impersonation tokens must never reach the normal cashier authorization path.
+        $support = JWT::encode($jwtPayload + ['impersonation' => true], $secret, 'HS256');
+        $this->withToken($support)->getJson('/api/v1/currencies/exchange-rate/active')->assertForbidden();
+
         // Call /api/v1/currencies/exchange-rate/active with JWT
         $response = $this->withHeaders([
             'Authorization' => "Bearer {$jwtToken}",
@@ -62,7 +78,8 @@ class JwtAuthenticationTest extends TestCase
     {
         $secret = config('jwt.secret', 'codebridge_enterprise_stateless_jwt_secret_key_2026_secured');
 
-        $user = User::factory()->create([
+        $this->useCashierContract(77);
+        $user = User::factory()->make([
             'id' => 77,
             'name' => 'Cashier Sreymom',
             'role' => 'cashier',

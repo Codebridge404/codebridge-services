@@ -10,6 +10,7 @@ namespace App\Http\Controllers\Api\V1\Finance;
 
 use App\Http\Controllers\Controller;
 use App\Services\Finance\FinanceLedgerService;
+use App\Services\Finance\PosShiftPosting;
 use App\Traits\ResolvesTenantContext;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -84,46 +85,10 @@ class FinanceIntegrationGovController extends Controller
 
         abort_unless(Schema::hasTable('shifts') && Schema::hasTable('sales'), 422, 'POS tables not available.');
 
-        $shift = DB::table('shifts')->where('id', $validated['shift_id'])->where('tenant_id', (int) $tenantId)->first();
-
-        abort_unless($shift, 404, 'POS shift not found.');
-
-        $agg = DB::table('sales')
-            ->where('tenant_id', (int) $tenantId)
-            ->where('shift_id', $shift->id)
-            ->where('status', 'completed')
-            ->selectRaw('SUM(subtotal) as subtotal, SUM(tax_total) as tax_total, SUM(discount_total) as discount_total, SUM(grand_total) as grand_total')
-            ->first();
-
-        $grand = round((float) ($agg->grand_total ?? 0), 2);
-        $tax = round((float) ($agg->tax_total ?? 0), 2);
-        $netRev = round($grand - $tax, 2);
-        abort_if($grand <= 0, 422, 'No completed POS sales found for this shift.');
-
-        $cashAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '1010');
-        $lines = [
-            ['account_id' => $cashAcc, 'debit' => $grand, 'credit' => 0, 'description' => "POS Shift #{$shift->id} gross receipts"],
-        ];
-        if ($netRev > 0) {
-            $revAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '4000');
-            $lines[] = ['account_id' => $revAcc, 'debit' => 0, 'credit' => $netRev, 'description' => "POS Shift #{$shift->id} net sales"];
-        }
-        if ($tax > 0) {
-            $vatAcc = FinanceLedgerService::getAccountIdByCode($tenantId, '2100');
-            $lines[] = ['account_id' => $vatAcc, 'debit' => 0, 'credit' => $tax, 'description' => "POS Shift #{$shift->id} Output VAT"];
-        }
-        abort_if(count($lines) < 2, 422, 'No valid non-zero POS sales revenue or tax amounts found for this shift.');
-
-        $actor = $request->user();
-        $journal = FinanceLedgerService::createJournal($tenantId, [
-            'entry_date' => Carbon::parse($shift->closed_at ?? $shift->opened_at ?? now())->toDateString(),
-            'reference' => "POS-SHIFT-{$shift->id}",
-            'description' => "POS Shift #{$shift->id} Auto-Post",
-            'outlet_id' => $shift->outlet_id ?? null,
-            'source_type' => 'pos_shift',
-            'source_id' => (string) $shift->id,
-            'idempotency_key' => "t{$tenantId}:pos_shift:{$shift->id}",
-        ], $lines, true, $actor?->id, $actor?->name);
+        $journal = DB::transaction(fn () => PosShiftPosting::post(
+            (int) $tenantId, $validated['shift_id'], $request->user()
+        )[4]);
+        abort_unless($journal, 422, 'No completed POS sales found for this shift.');
 
         return response()->json(['status' => 'success', 'data' => $journal], 201);
     }

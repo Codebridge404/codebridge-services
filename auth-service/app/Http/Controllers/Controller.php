@@ -40,7 +40,8 @@ abstract class Controller
         ?string $details = null,
         ?int $userId = null,
         ?string $userName = null,
-        ?int $tenantId = null
+        ?int $tenantId = null,
+        bool $platform = false
     ): ?AuditLog {
         return AuditLog::record(
             action: $action,
@@ -51,7 +52,8 @@ abstract class Controller
             entityType: $entityType,
             entityId: $entityId,
             payload: $payload,
-            details: $details
+            details: $details,
+            platform: $platform
         );
     }
 }

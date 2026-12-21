@@ -9,12 +9,15 @@
 namespace App\Http\Controllers\Api\V1\Pos;
 
 use App\Http\Controllers\Controller;
+use App\Services\AuthServiceClient;
 use App\Traits\ResolvesTenantContext;
 use Carbon\Carbon;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\ValidationException;
 
 class PosHospitalityController extends Controller
 {
@@ -68,6 +71,19 @@ class PosHospitalityController extends Controller
             'signature_data' => ['nullable', 'string', 'max:50000'],
             'notes' => ['nullable', 'string', 'max:300'],
         ]);
+
+        if (isset($v['waitstaff_id'])) {
+            abort_unless(app(AuthServiceClient::class)->activeWaitstaff(
+                $v['waitstaff_id'], $tid, $request->bearerToken(), $request->header('X-App-Key')
+            ), 422, 'Choose active staff from this organization.');
+        }
+        if (isset($v['signature_data'])) {
+            $valid = preg_match('~\Adata:image/(png|jpeg);base64,([A-Za-z0-9+/=]+)\z~', $v['signature_data'], $matches);
+            $bytes = $valid ? base64_decode($matches[2], true) : false;
+            $image = $bytes ? @getimagesizefromstring($bytes) : false;
+            abort_unless($image && $image['mime'] === 'image/'.$matches[1] && $image[0] <= 4096 && $image[1] <= 4096,
+                422, 'Use a PNG or JPEG signature.');
+        }
 
         $tipAmount = round((float) ($v['tip_amount'] ?? 0), 2);
         $serviceCharge = round((float) ($v['service_charge'] ?? 0), 2);
@@ -183,6 +199,11 @@ class PosHospitalityController extends Controller
     public function listReservations(Request $request): JsonResponse
     {
         $tid = $this->tenantInt($request);
+        $request->validate([
+            'date' => ['sometimes', 'date_format:Y-m-d'],
+            'from' => ['sometimes', 'date_format:Y-m-d'],
+            'to' => ['sometimes', 'date_format:Y-m-d', ...($request->filled('from') ? ['after_or_equal:from'] : [])],
+        ]);
         $query = DB::table('pos_table_reservations')->where('tenant_id', $tid);
 
         if ($request->filled('outlet_id')) {
@@ -281,64 +302,67 @@ class PosHospitalityController extends Controller
     public function updateReservation(Request $request, int $id): JsonResponse
     {
         $tid = $this->tenantInt($request);
-        $existing = DB::table('pos_table_reservations')->where('id', $id)->where('tenant_id', $tid)->first();
-        if (! $existing) {
-            return response()->json(['status' => 'error', 'message' => 'Reservation not found.'], 404);
-        }
 
-        $v = $request->validate([
-            'table_id' => ['nullable', 'integer'],
-            'table_name' => ['nullable', 'string', 'max:80'],
-            'zone' => ['nullable', 'string', 'max:80'],
-            'guest_name' => ['nullable', 'string', 'max:160'],
-            'guest_phone' => ['nullable', 'string', 'max:50'],
-            'party_size' => ['nullable', 'integer', 'min:1', 'max:200'],
-            'reserved_for' => ['nullable', 'date'],
-            'duration_minutes' => ['nullable', 'integer', 'min:15', 'max:720'],
-            'deposit_amount' => ['nullable', 'numeric', 'min:0'],
-            'deposit_status' => ['nullable', 'in:none,pending,paid,refunded,forfeited'],
-            'is_vip' => ['nullable', 'boolean'],
-            'vip_tag' => ['nullable', 'string', 'max:60'],
-            'status' => ['nullable', 'in:pending,confirmed,seated,completed,cancelled,no_show'],
-            'notes' => ['nullable', 'string', 'max:500'],
-        ]);
-
-        if (isset($v['status']) && $v['status'] !== $existing->status) {
-            $allowed = self::RESERVATION_TRANSITIONS[$existing->status] ?? [];
-            if (! in_array($v['status'], $allowed, true)) {
-                return response()->json([
-                    'status' => 'error',
-                    'message' => "Cannot transition reservation from '{$existing->status}' to '{$v['status']}'.",
-                ], 422);
+        return DB::transaction(function () use ($request, $id, $tid) {
+            $existing = DB::table('pos_table_reservations')->where('id', $id)->where('tenant_id', $tid)->lockForUpdate()->first();
+            if (! $existing) {
+                return response()->json(['status' => 'error', 'message' => 'Reservation not found.'], 404);
             }
-        }
 
-        if (! empty($v['table_id'])) {
-            $this->assertOwned('restaurant_tables', (int) $v['table_id'], $tid, 'Table');
-        }
+            $v = $request->validate([
+                'table_id' => ['nullable', 'integer'],
+                'table_name' => ['nullable', 'string', 'max:80'],
+                'zone' => ['nullable', 'string', 'max:80'],
+                'guest_name' => ['nullable', 'string', 'max:160'],
+                'guest_phone' => ['nullable', 'string', 'max:50'],
+                'party_size' => ['nullable', 'integer', 'min:1', 'max:200'],
+                'reserved_for' => ['nullable', 'date'],
+                'duration_minutes' => ['nullable', 'integer', 'min:15', 'max:720'],
+                'deposit_amount' => ['nullable', 'numeric', 'min:0'],
+                'deposit_status' => ['nullable', 'in:none,pending,paid,refunded,forfeited'],
+                'is_vip' => ['nullable', 'boolean'],
+                'vip_tag' => ['nullable', 'string', 'max:60'],
+                'status' => ['sometimes', 'required', 'in:pending,confirmed,seated,completed,cancelled,no_show'],
+                'notes' => ['nullable', 'string', 'max:500'],
+            ]);
 
-        $updates = ['updated_at' => now()];
-        foreach (['table_id', 'table_name', 'zone', 'guest_name', 'guest_phone', 'party_size', 'duration_minutes', 'deposit_status', 'vip_tag', 'status', 'notes'] as $field) {
-            if (array_key_exists($field, $v)) {
-                $updates[$field] = is_string($v[$field]) ? trim($v[$field]) : $v[$field];
+            if (isset($v['status']) && $v['status'] !== $existing->status) {
+                $allowed = self::RESERVATION_TRANSITIONS[$existing->status] ?? [];
+                if (! in_array($v['status'], $allowed, true)) {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => "Cannot transition reservation from '{$existing->status}' to '{$v['status']}'.",
+                    ], 422);
+                }
             }
-        }
-        if (array_key_exists('reserved_for', $v) && $v['reserved_for'] !== null) {
-            $updates['reserved_for'] = Carbon::parse($v['reserved_for'])->toDateTimeString();
-        }
-        if (array_key_exists('deposit_amount', $v) && $v['deposit_amount'] !== null) {
-            $updates['deposit_amount'] = round((float) $v['deposit_amount'], 2);
-        }
-        if (array_key_exists('is_vip', $v)) {
-            $updates['is_vip'] = (bool) $v['is_vip'];
-        }
 
-        DB::table('pos_table_reservations')->where('id', $id)->where('tenant_id', $tid)->update($updates);
+            if (! empty($v['table_id'])) {
+                $this->assertOwned('restaurant_tables', (int) $v['table_id'], $tid, 'Table');
+            }
 
-        return response()->json([
-            'status' => 'success',
-            'data' => DB::table('pos_table_reservations')->where('id', $id)->where('tenant_id', $tid)->first(),
-        ]);
+            $updates = ['updated_at' => now()];
+            foreach (['table_id', 'table_name', 'zone', 'guest_name', 'guest_phone', 'party_size', 'duration_minutes', 'deposit_status', 'vip_tag', 'status', 'notes'] as $field) {
+                if (array_key_exists($field, $v)) {
+                    $updates[$field] = is_string($v[$field]) ? trim($v[$field]) : $v[$field];
+                }
+            }
+            if (array_key_exists('reserved_for', $v) && $v['reserved_for'] !== null) {
+                $updates['reserved_for'] = Carbon::parse($v['reserved_for'])->toDateTimeString();
+            }
+            if (array_key_exists('deposit_amount', $v) && $v['deposit_amount'] !== null) {
+                $updates['deposit_amount'] = round((float) $v['deposit_amount'], 2);
+            }
+            if (array_key_exists('is_vip', $v)) {
+                $updates['is_vip'] = (bool) $v['is_vip'];
+            }
+
+            DB::table('pos_table_reservations')->where('id', $id)->where('tenant_id', $tid)->update($updates);
+
+            return response()->json([
+                'status' => 'success',
+                'data' => DB::table('pos_table_reservations')->where('id', $id)->where('tenant_id', $tid)->first(),
+            ]);
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -426,13 +450,18 @@ class PosHospitalityController extends Controller
             $id = $existing->id;
             $status = 200;
         } else {
-            $id = DB::table('pos_kds_station_routes')->insertGetId(array_merge($payload, [
-                'tenant_id' => $tid,
-                'outlet_id' => $v['outlet_id'] ?? null,
-                'category_id' => $v['category_id'] ?? null,
-                'product_id' => $v['product_id'] ?? null,
-                'created_at' => now(),
-            ]));
+            try {
+                $id = DB::table('pos_kds_station_routes')->insertGetId(array_merge($payload, [
+                    'tenant_id' => $tid,
+                    'outlet_id' => $v['outlet_id'] ?? null,
+                    'category_id' => $v['category_id'] ?? null,
+                    'product_id' => $v['product_id'] ?? null,
+                    'created_at' => now(),
+                ]));
+
+            } catch (UniqueConstraintViolationException) {
+                throw ValidationException::withMessages(['station_name' => 'A matching record already exists.']);
+            }
             $status = 201;
         }
 
@@ -528,11 +557,12 @@ class PosHospitalityController extends Controller
             'discount_value' => ['required', 'numeric', 'min:0'],
             'min_spend' => ['nullable', 'numeric', 'min:0'],
             'max_discount' => ['nullable', 'numeric', 'min:0'],
-            'days_of_week' => ['nullable', 'array'],
+            'days_of_week' => ['nullable', 'array', 'list', 'max:7'],
+            'days_of_week.*' => ['required', 'distinct', 'regex:/^([1-7]|mon(day)?|tue(sday)?|wed(nesday)?|thu(rsday)?|fri(day)?|sat(urday)?|sun(day)?)$/iD'],
             'start_time' => ['nullable', 'regex:/^\d{2}:\d{2}(:\d{2})?$/'],
             'end_time' => ['nullable', 'regex:/^\d{2}:\d{2}(:\d{2})?$/'],
             'starts_at' => ['nullable', 'date'],
-            'ends_at' => ['nullable', 'date'],
+            'ends_at' => ['nullable', 'date', ...($request->filled('starts_at') ? ['after_or_equal:starts_at'] : [])],
             'category_id' => ['nullable', 'integer'],
             'product_id' => ['nullable', 'integer'],
             'outlet_id' => ['nullable', 'integer'],
@@ -600,15 +630,18 @@ class PosHospitalityController extends Controller
             'discount_value' => ['nullable', 'numeric', 'min:0'],
             'min_spend' => ['nullable', 'numeric', 'min:0'],
             'max_discount' => ['nullable', 'numeric', 'min:0'],
-            'days_of_week' => ['nullable', 'array'],
+            'days_of_week' => ['nullable', 'array', 'list', 'max:7'],
+            'days_of_week.*' => ['required', 'distinct', 'regex:/^([1-7]|mon(day)?|tue(sday)?|wed(nesday)?|thu(rsday)?|fri(day)?|sat(urday)?|sun(day)?)$/iD'],
             'start_time' => ['nullable', 'regex:/^\d{2}:\d{2}(:\d{2})?$/'],
             'end_time' => ['nullable', 'regex:/^\d{2}:\d{2}(:\d{2})?$/'],
             'starts_at' => ['nullable', 'date'],
-            'ends_at' => ['nullable', 'date'],
+            'ends_at' => ['nullable', 'date', ...($request->filled('starts_at') ? ['after_or_equal:starts_at'] : [])],
             'priority' => ['nullable', 'integer', 'min:0', 'max:1000'],
             'is_active' => ['nullable', 'boolean'],
         ]);
 
+        $dates = array_replace((array) $existing, $v);
+        abort_if($dates['starts_at'] && $dates['ends_at'] && Carbon::parse($dates['starts_at'])->gt(Carbon::parse($dates['ends_at'])), 422, 'Invalid promotion dates.');
         $effectiveType = $v['promo_type'] ?? $existing->promo_type;
         $effectiveVal = isset($v['discount_value']) ? (float) $v['discount_value'] : (float) $existing->discount_value;
         if ($effectiveType === 'percentage' && $effectiveVal > 100) {

@@ -9,12 +9,16 @@
 namespace App\Http\Controllers\Api\V1\Pos;
 
 use App\Http\Controllers\Controller;
-use App\Services\Finance\FinanceLedgerService;
+use App\Services\Finance\PosShiftPosting;
+use App\Services\Pos\KitchenUpdates;
+use App\Services\Pos\Registers;
 use App\Traits\ResolvesTenantContext;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\ValidationException;
 
 class PosIntegrationsController extends Controller
 {
@@ -149,88 +153,19 @@ class PosIntegrationsController extends Controller
             'notes' => ['nullable', 'string', 'max:300'],
         ]);
 
-        $shift = DB::table('shifts')->where('id', $shiftId)->where('tenant_id', $tid)->first();
-        if (! $shift) {
-            return response()->json(['status' => 'error', 'message' => 'Shift not found.'], 404);
-        }
-
-        $salesAgg = DB::table('sales')
-            ->where('tenant_id', $tid)
-            ->where('shift_id', $shiftId)
-            ->where('status', 'completed')
-            ->selectRaw('COALESCE(SUM(grand_total), 0) as total_sales, COALESCE(SUM(tax_total), 0) as total_tax')
-            ->first();
-
-        $tipsAgg = DB::table('pos_tips')
-            ->where('tenant_id', $tid)
-            ->where('shift_id', $shiftId)
-            ->selectRaw('COALESCE(SUM(tip_amount + service_charge), 0) as total_tips')
-            ->first();
-
-        $totalSales = round((float) ($salesAgg->total_sales ?? 0), 2);
-        $totalTax = round((float) ($salesAgg->total_tax ?? 0), 2);
-        $totalTips = round((float) ($tipsAgg->total_tips ?? 0), 2);
-        $commissionRate = round((float) ($v['commission_rate'] ?? 0), 2);
-        $commissionAmount = round($totalSales * ($commissionRate / 100), 2);
-        $userId = $request->user()?->id;
-        $userName = $request->user()?->name;
-
-        $link = DB::transaction(function () use ($tid, $shiftId, $shift, $totalSales, $totalTax, $totalTips, $commissionRate, $commissionAmount, $v, $userId, $userName) {
+        $link = DB::transaction(function () use ($tid, $shiftId, $v, $request) {
+            [$shift, $totalSales, $totalTax, $totalTips, $journal] = PosShiftPosting::post($tid, $shiftId, $request->user());
+            $commissionRate = round((float) ($v['commission_rate'] ?? 0), 2);
+            $commissionAmount = round($totalSales * ($commissionRate / 100), 2);
+            $userId = $request->user()->id;
             $existing = DB::table('pos_shift_links')
                 ->where('tenant_id', $tid)
                 ->where('shift_id', $shiftId)
                 ->lockForUpdate()
                 ->first();
 
-            $glJournalId = $existing->gl_journal_id ?? null;
-            $glStatus = $existing->gl_status ?? 'pending';
-
-            $hasFinance = Schema::hasTable('finance_journals') && Schema::hasTable('finance_accounts');
-            if ($hasFinance && $totalSales > 0 && ! $glJournalId) {
-                $cashAcc = DB::table('finance_accounts')->where('tenant_id', $tid)->where('code', '1010')->value('id');
-                $revAcc = DB::table('finance_accounts')->where('tenant_id', $tid)->where('code', '4000')->value('id');
-                if ($cashAcc && $revAcc) {
-                    $taxAcc = $totalTax > 0
-                        ? DB::table('finance_accounts')->where('tenant_id', $tid)->where('code', '2100')->value('id')
-                        : null;
-                    $netSales = ($taxAcc && $totalTax > 0 && $totalSales >= $totalTax)
-                        ? round($totalSales - $totalTax, 2)
-                        : $totalSales;
-
-                    $lines = [
-                        ['account_id' => (int) $cashAcc, 'description' => "POS Shift #{$shiftId} takings", 'debit' => $totalSales, 'credit' => 0, 'outlet_id' => $shift->outlet_id ?? null],
-                        ['account_id' => (int) $revAcc, 'description' => "POS Shift #{$shiftId} sales revenue", 'debit' => 0, 'credit' => $netSales, 'outlet_id' => $shift->outlet_id ?? null],
-                    ];
-                    if ($taxAcc && $totalTax > 0 && $totalSales >= $totalTax) {
-                        $lines[] = ['account_id' => (int) $taxAcc, 'description' => "POS Shift #{$shiftId} output VAT", 'debit' => 0, 'credit' => $totalTax, 'outlet_id' => $shift->outlet_id ?? null];
-                    }
-
-                    $journal = FinanceLedgerService::createJournal(
-                        (string) $tid,
-                        [
-                            'entry_date' => now()->toDateString(),
-                            'reference' => "SHIFT-{$shiftId}",
-                            'description' => "POS Shift #{$shiftId} automated GL posting",
-                            'outlet_id' => $shift->outlet_id ?? null,
-                            'source_type' => 'pos_shift',
-                            'source_id' => (string) $shiftId,
-                            'idempotency_key' => "pos-shift-link-{$tid}-{$shiftId}",
-                        ],
-                        $lines,
-                        true,
-                        $userId,
-                        $userName
-                    );
-
-                    $glJournalId = $journal->id ?? null;
-                    $glStatus = $glJournalId ? 'posted' : 'pending';
-                } else {
-                    $glStatus = 'pending_coa';
-                }
-            } elseif (! $glJournalId) {
-                $glStatus = $totalSales > 0 ? 'pending_gl' : 'no_sales';
-            }
-
+            $glJournalId = $journal?->id;
+            $glStatus = $journal ? 'posted' : 'no_sales';
             $now = now();
             $payload = [
                 'outlet_id' => $shift->outlet_id ?? null,
@@ -291,9 +226,7 @@ class PosIntegrationsController extends Controller
             ? collect()
             : DB::table('online_order_lines')
                 ->whereIn('online_order_id', $orderIds)
-                ->where(function ($q) use ($tid) {
-                    $q->where('tenant_id', $tid)->orWhereNull('tenant_id');
-                })
+                ->where('tenant_id', $tid)
                 ->get()
                 ->groupBy('online_order_id');
 
@@ -319,7 +252,7 @@ class PosIntegrationsController extends Controller
     {
         $tid = $this->tenantInt($request);
         $v = $request->validate([
-            'status' => ['required', 'in:accept,accepted,preparing,ready,dispatched,completed,cancelled'],
+            'status' => ['required', 'in:accept,accepted,confirmed,preparing,ready,dispatched,completed,cancelled'],
             'outlet_id' => ['nullable', 'integer'],
             'station' => ['nullable', 'string', 'max:50'],
         ]);
@@ -328,7 +261,11 @@ class PosIntegrationsController extends Controller
             $this->assertOwned('outlets', (int) $v['outlet_id'], $tid, 'Outlet');
         }
 
-        $normalizedStatus = $v['status'] === 'accept' ? 'accepted' : $v['status'];
+        $normalizedStatus = match ($v['status']) {
+            'accept', 'accepted' => 'confirmed',
+            'dispatched' => 'ready',
+            default => $v['status'],
+        };
 
         $result = DB::transaction(function () use ($tid, $id, $normalizedStatus, $v) {
             $order = DB::table('online_orders')
@@ -341,17 +278,25 @@ class PosIntegrationsController extends Controller
                 return ['error' => 'Online order not found.', 'status' => 404];
             }
 
+            $allowed = match ($order->fulfillment_status) {
+                'pending' => ['confirmed', 'cancelled'],
+                'confirmed', 'accepted' => ['preparing', 'cancelled'],
+                'preparing' => ['ready', 'cancelled'],
+                'ready', 'dispatched' => ['completed', 'cancelled'],
+                default => [],
+            };
+            if ($normalizedStatus !== $order->fulfillment_status && ! in_array($normalizedStatus, $allowed, true)) {
+                return ['error' => 'Invalid fulfillment transition.', 'status' => 422];
+            }
             $now = now();
-            DB::table('online_orders')
-                ->where('id', $id)
-                ->where('tenant_id', $tid)
-                ->update([
-                    'fulfillment_status' => $normalizedStatus,
-                    'updated_at' => $now,
-                ]);
+            $updates = ['fulfillment_status' => $normalizedStatus, 'updated_at' => $now];
+            if ($normalizedStatus === 'completed' && in_array($order->payment_method, ['cash', 'cod', 'cash_on_delivery'], true)) {
+                $updates['payment_status'] = 'paid';
+            }
+            DB::table('online_orders')->where('id', $id)->where('tenant_id', $tid)->update($updates);
 
             $kdsTicketId = null;
-            if ($normalizedStatus === 'accepted' && Schema::hasTable('kds_tickets')) {
+            if ($normalizedStatus === 'confirmed' && Schema::hasColumn('kds_tickets', 'tenant_id')) {
                 $ticketNumber = 'ONL-'.$order->id;
                 $existingTicket = DB::table('kds_tickets')
                     ->where('tenant_id', $tid)
@@ -362,7 +307,7 @@ class PosIntegrationsController extends Controller
                     $kdsTicketId = $existingTicket->id;
                 } else {
                     $lines = DB::table('online_order_lines')
-                        ->where('online_order_id', $order->id)
+                        ->where('online_order_id', $order->id)->where('tenant_id', $tid)
                         ->get()
                         ->map(fn ($l) => [
                             'product_id' => $l->product_id,
@@ -393,6 +338,7 @@ class PosIntegrationsController extends Controller
                     }
 
                     $kdsTicketId = DB::table('kds_tickets')->insertGetId($ticketData);
+                    KitchenUpdates::notify($tid, $ticketData['outlet_id'] ?? null);
                 }
             }
 
@@ -421,16 +367,7 @@ class PosIntegrationsController extends Controller
     public function listRegisters(Request $request): JsonResponse
     {
         $tid = $this->tenantInt($request);
-        $hasRegTenant = Schema::hasColumn('registers', 'tenant_id');
-
-        $query = DB::table('registers as r')
-            ->join('outlets as o', 'r.outlet_id', '=', 'o.id')
-            ->where(function ($q) use ($tid, $hasRegTenant) {
-                $q->where('o.tenant_id', $tid);
-                if ($hasRegTenant) {
-                    $q->orWhere('r.tenant_id', $tid);
-                }
-            });
+        $query = Registers::scoped($tid);
 
         if ($request->filled('outlet_id')) {
             $query->where('r.outlet_id', (int) $request->query('outlet_id'));
@@ -504,28 +441,23 @@ class PosIntegrationsController extends Controller
             $row['tenant_id'] = $tid;
         }
 
-        $id = DB::table('registers')->insertGetId($row);
+        try {
+            $id = DB::table('registers')->insertGetId($row);
+        } catch (UniqueConstraintViolationException) {
+            throw ValidationException::withMessages(['code' => 'A matching record already exists.']);
+        }
 
         return response()->json([
             'status' => 'success',
-            'data' => DB::table('registers')->where('id', $id)->first(),
+            'data' => Registers::scoped($tid)->where('r.id', $id)
+                ->first(['r.id', 'r.tenant_id', 'r.outlet_id', 'r.name', 'r.code', 'r.is_active', 'r.created_at', 'r.updated_at']),
         ], 201);
     }
 
     public function updateRegister(Request $request, int $id): JsonResponse
     {
         $tid = $this->tenantInt($request);
-        $hasRegTenant = Schema::hasColumn('registers', 'tenant_id');
-
-        $existing = DB::table('registers as r')
-            ->join('outlets as o', 'r.outlet_id', '=', 'o.id')
-            ->where('r.id', $id)
-            ->where(function ($q) use ($tid, $hasRegTenant) {
-                $q->where('o.tenant_id', $tid);
-                if ($hasRegTenant) {
-                    $q->orWhere('r.tenant_id', $tid);
-                }
-            })
+        $existing = Registers::scoped($tid)->where('r.id', $id)
             ->select('r.*')
             ->first();
 
@@ -562,11 +494,18 @@ class PosIntegrationsController extends Controller
             $updates['is_active'] = (bool) $v['is_active'];
         }
 
-        DB::table('registers')->where('id', $id)->update($updates);
+        try {
+            DB::table('registers')->where('id', $id)->where('outlet_id', $existing->outlet_id)
+                ->when(Schema::hasColumn('registers', 'tenant_id'), fn ($q) => $q->where(fn ($row) => $row->whereNull('tenant_id')->orWhere('tenant_id', $tid)))
+                ->update($updates);
+        } catch (UniqueConstraintViolationException) {
+            throw ValidationException::withMessages(['code' => 'A matching record already exists.']);
+        }
 
         return response()->json([
             'status' => 'success',
-            'data' => DB::table('registers')->where('id', $id)->first(),
+            'data' => Registers::scoped($tid)->where('r.id', $id)
+                ->first(['r.id', 'r.tenant_id', 'r.outlet_id', 'r.name', 'r.code', 'r.is_active', 'r.created_at', 'r.updated_at']),
         ]);
     }
 

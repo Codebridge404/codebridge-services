@@ -30,6 +30,8 @@ use Laravel\Sanctum\PersonalAccessToken;
  */
 class JwtService
 {
+    public const SUPPORT_AUDIENCE = 'codebridge-auth-support';
+
     protected string $secret;
 
     protected string $algo;
@@ -117,6 +119,9 @@ class JwtService
                 ? $aud === $this->audience
                 : (is_array($aud) && in_array($this->audience, $aud, true));
 
+            if (! empty($decoded->impersonation)) {
+                $audienceMatches = $aud === self::SUPPORT_AUDIENCE && ! empty($decoded->sid);
+            }
             if (! $audienceMatches) {
                 Log::warning('Auth JWT decode rejected: missing or mismatched audience.');
 

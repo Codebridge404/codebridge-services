@@ -189,6 +189,11 @@ class SmokeTestWorkflowTest extends TestCase
         $download = self::API.'/attachments/'.$id;
         $response = $this->getJson($download)->assertOk()->assertDownload("screenshot-$id.webp");
         $this->assertSame('image/webp', getimagesizefromstring($response->streamedContent())['mime']);
+        $disk->put('unrelated.webp', 'private');
+        foreach (['unrelated.webp', 'smoke-tests/../unrelated.webp'] as $invalid) {
+            DB::table('smoke_test_attachments')->where('id', $id)->update(['path' => $invalid]);
+            $this->getJson($download)->assertNotFound();
+        }
         Sanctum::actingAs(User::factory()->create(), ['*']);
         $this->getJson($download)->assertForbidden();
     }
@@ -279,5 +284,21 @@ class SmokeTestWorkflowTest extends TestCase
             $item->priority = 'P0';
             $this->assertSame($status === 'passed' ? 'ready' : 'blocked', Readiness::calculate([$item])['readiness']);
         }
+    }
+
+    public function test_literal_search_no_op_and_archived_suite_member(): void
+    {
+        $run = $this->start();
+        foreach (['/cases', '/suites', '/runs', str_replace(self::API, '', $run).'/results'] as $route) {
+            $this->getJson(self::API.$route.'?search=%25')->assertOk()->assertJsonCount(0, 'data');
+        }
+        $ids = $this->payload()['case_ids'];
+        $suite = $this->postJson(self::API.'/suites', ['name' => 'Quick', 'case_ids' => $ids])->assertCreated()->json('data.id');
+        $this->patchJson(self::API."/suites/$suite", ['version' => 1, 'name' => 'Quick', 'case_ids' => array_reverse($ids)])->assertConflict();
+        $this->assertDatabaseHas('smoke_test_suites', ['id' => $suite, 'version' => 1]);
+        SmokeCase::find($ids[0])->delete();
+        $data = $this->payload(['suite_id' => $suite]);
+        unset($data['case_ids']);
+        $this->postJson(self::API.'/runs', $data)->assertUnprocessable();
     }
 }

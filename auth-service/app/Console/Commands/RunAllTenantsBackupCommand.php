@@ -136,13 +136,15 @@ class RunAllTenantsBackupCommand extends Command
                 }
                 $snapshot['tables'][$table] = DB::table($table)
                     ->select($availableCols)
-                    ->limit(5000)
+                    ->orderBy('id')
                     ->get()
                     ->all();
             }
 
-            $json = json_encode($snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
+            $json = json_encode($snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            unset($snapshot);
             $encrypted = Crypt::encryptString($json);
+            unset($json);
             $sha256 = hash('sha256', $encrypted);
             $sizeBytes = strlen($encrypted);
 
@@ -150,7 +152,9 @@ class RunAllTenantsBackupCommand extends Command
             $filename = "backup_{$safeService}_".now()->format('Ymd_His').'_'.substr($uuid, 0, 8).'.json.enc';
             $filePath = "platform-backups/{$filename}";
 
-            Storage::disk('local')->put($filePath, $encrypted);
+            if (! Storage::disk('local')->put($filePath, $encrypted)) {
+                throw new \RuntimeException('Backup archive write failed.');
+            }
 
             $completedAt = now();
             if ($hasRunsTable && $runId !== null) {
@@ -182,12 +186,12 @@ class RunAllTenantsBackupCommand extends Command
                 'completed_at' => $completedAt->toIso8601String(),
             ];
         } catch (\Throwable $e) {
-            Log::error('[RunAllTenantsBackupCommand] Failed: '.$e->getMessage());
+            Log::error('Platform backup failed', ['exception' => $e::class]);
             $failedAt = now();
             if ($hasRunsTable && $runId !== null) {
                 DB::table('platform_backup_runs')->where('id', $runId)->update([
                     'status' => 'failed',
-                    'error_message' => substr($e->getMessage(), 0, 1000),
+                    'error_message' => 'Backup archive creation failed.',
                     'completed_at' => $failedAt,
                     'updated_at' => $failedAt,
                 ]);
@@ -201,7 +205,7 @@ class RunAllTenantsBackupCommand extends Command
                 'service' => $service,
                 'backup_type' => $backupType,
                 'status' => 'failed',
-                'error_message' => $e->getMessage(),
+                'error_message' => 'Backup archive creation failed.',
                 'triggered_by' => $triggeredBy,
                 'started_at' => $startedAt->toIso8601String(),
                 'completed_at' => $failedAt->toIso8601String(),

@@ -10,7 +10,10 @@ namespace Tests\Feature;
 
 use App\Models\Auth\User;
 use App\Models\Billing\PaymentProviderAccount;
+use App\Services\Billing\PlatformSubscriptionPaymentService;
 use App\Services\JwtService;
+use App\Services\PasskeyService;
+use App\Services\TenantDomainVerifier;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Crypt;
@@ -18,6 +21,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use Tests\TestCase;
 
 class SuperAdminPlatformSuiteTest extends TestCase
@@ -30,6 +35,14 @@ class SuperAdminPlatformSuiteTest extends TestCase
         Sanctum::actingAs($user, ['*']);
 
         return $user;
+    }
+
+    private function stepUp(): self
+    {
+        $actor = auth('sanctum')->user();
+        $grant = app(PasskeyService::class)->createReauthGrant($actor, 'user_default:'.$actor->id, 'platform_admin');
+
+        return $this->withHeader('X-Grant-Token', $grant);
     }
 
     private function makeTenant(array $overrides = []): object
@@ -87,7 +100,7 @@ class SuperAdminPlatformSuiteTest extends TestCase
         $admin = $this->makeSuperAdmin();
         $tenant = $this->makeTenant();
 
-        $res = $this->postJson("/api/v1/super-admin/impersonate/{$tenant->id}", [
+        $res = $this->stepUp()->postJson("/api/v1/super-admin/impersonate/{$tenant->id}", [
             'reason' => 'Investigating billing discrepancy',
         ])->assertStatus(200)
             ->assertJsonMissingPath('data.refresh_token')
@@ -104,6 +117,19 @@ class SuperAdminPlatformSuiteTest extends TestCase
         $this->assertSame((int) $tenant->id, (int) $claims['tenant_id']);
         $this->assertSame((string) $tenant->uuid, (string) $claims['tenant_uuid']);
         $this->assertSame('access', $claims['token_use']);
+        $this->assertSame('viewer', $claims['role']);
+        $this->assertSame([], $claims['permissions']);
+        $this->assertSame(JwtService::SUPPORT_AUDIENCE, $claims['aud']);
+        $this->assertDatabaseHas('user_sessions', ['uuid' => $claims['sid'], 'user_id' => $admin->id]);
+        foreach ([$tenant, $this->makeTenant()] as $org) {
+            DB::table('outlets')->insert(['tenant_id' => $org->id, 'uuid' => Str::uuid(), 'name' => $org->slug, 'code' => $org->slug]);
+        }
+        $this->withToken($token)->getJson('/api/v1/outlets')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.name', $tenant->slug);
+        $this->getJson('/api/v1/super-admin/tenants')->assertForbidden();
+        $this->postJson('/api/v1/outlets')->assertForbidden();
+        $this->getJson('/api/v1/departments?tenant_id=all')->assertForbidden();
+        DB::table('user_sessions')->where('uuid', $claims['sid'])->update(['revoked_at' => now()]);
+        $this->getJson('/api/v1/outlets')->assertUnauthorized();
         $this->assertLessThanOrEqual(905, (int) $claims['exp'] - (int) $claims['iat']);
 
         $this->assertDatabaseHas('audit_logs', [
@@ -133,7 +159,7 @@ class SuperAdminPlatformSuiteTest extends TestCase
             'updated_at' => now(),
         ]);
 
-        $this->putJson("/api/v1/super-admin/tenants/{$tenant->id}/trial", [
+        $this->stepUp()->putJson("/api/v1/super-admin/tenants/{$tenant->id}/trial", [
             'days' => 14,
             'reason' => 'VIP onboarding extension approved',
         ])->assertStatus(200)
@@ -155,7 +181,7 @@ class SuperAdminPlatformSuiteTest extends TestCase
         $rawKey = 'sk_test_very_secret_value_998877';
         $rawWebhook = 'whsec_very_secret_value_112233';
 
-        $createRes = $this->postJson('/api/v1/super-admin/gateways', [
+        $createRes = $this->stepUp()->postJson('/api/v1/super-admin/gateways', [
             'name' => 'Stripe Global',
             'provider' => 'stripe',
             'merchant_id' => 'acct_123456',
@@ -173,14 +199,23 @@ class SuperAdminPlatformSuiteTest extends TestCase
         $rawRow = DB::table('payment_provider_accounts')->where('id', $id)->first();
         $this->assertNotSame($rawKey, $rawRow->api_key_encrypted);
         $this->assertSame($rawKey, Crypt::decryptString($rawRow->api_key_encrypted));
-        $this->assertSame($rawWebhook, Crypt::decryptString($rawRow->rsa_private_key_encrypted));
+        $this->assertSame($rawWebhook, Crypt::decryptString($rawRow->webhook_secret_encrypted));
+        $this->assertNull($rawRow->rsa_private_key_encrypted);
+        $billing = app(PlatformSubscriptionPaymentService::class);
+        $account = PaymentProviderAccount::find($id);
+        $this->assertTrue($billing->verifyWebhookSignature($account, 'fixture', hash_hmac('sha256', 'fixture', $rawWebhook)));
+        $this->assertFalse($billing->verifyWebhookSignature($account, 'fixture', hash_hmac('sha256', 'fixture', $rawKey)));
+        foreach (['http://api.stripe.com', 'https://localhost', 'https://192.168.0.1', 'https://api.stripe.com@other.example.com'] as $invalid) {
+            $this->stepUp()->putJson("/api/v1/super-admin/gateways/$id", ['api_base_url' => $invalid])->assertUnprocessable();
+        }
+        $this->putJson('/api/v1/super-admin/gateways', ['provider' => 'stripe'])->assertStatus(405);
 
         $this->getJson('/api/v1/super-admin/gateways')
             ->assertStatus(200)
             ->assertDontSee($rawKey)
             ->assertDontSee($rawWebhook);
 
-        $this->putJson("/api/v1/super-admin/gateways/{$id}", [
+        $this->stepUp()->putJson("/api/v1/super-admin/gateways/{$id}", [
             'name' => 'Stripe Global Updated',
             'is_active' => false,
         ])->assertStatus(200)
@@ -372,6 +407,14 @@ class SuperAdminPlatformSuiteTest extends TestCase
             'updated_at' => now(),
         ]);
 
+        $trialEnd = now()->addDays(12)->startOfSecond();
+        $priorId = DB::table('tenant_subscriptions')->insertGetId([
+            'tenant_id' => $tenant->id, 'status' => 'trial', 'trial_ends_at' => $trialEnd,
+        ]);
+        $created = now()->subYear()->startOfSecond();
+        DB::table('tenant_modules')->insert(['tenant_id' => $tenant->id, 'module_id' => 'pos-core',
+            'is_active' => false, 'created_at' => $created]);
+
         $approveOrderId = DB::table('subscription_payments')->insertGetId([
             'uuid' => (string) Str::uuid(),
             'tenant_subscription_id' => $subId,
@@ -396,13 +439,26 @@ class SuperAdminPlatformSuiteTest extends TestCase
             'updated_at' => now(),
         ]);
 
-        $this->postJson("/api/v1/super-admin/platform/orders/{$approveOrderId}/approve")
+        $promo = DB::table('platform_promo_codes')->insertGetId(['uuid' => (string) Str::uuid(),
+            'name' => 'Test', 'code' => 'RESERVE', 'discount_value' => 1, 'max_uses_per_tenant' => 2, 'times_used' => 2]);
+        foreach ([$approveOrderId, $rejectOrderId] as $paymentId) {
+            DB::table('platform_promo_redemptions')->insert(['uuid' => (string) Str::uuid(),
+                'promo_code_id' => $promo, 'tenant_id' => $tenant->id, 'tenant_subscription_id' => $subId,
+                'subscription_payment_id' => $paymentId, 'status' => 'reserved']);
+        }
+
+        $this->stepUp()->postJson("/api/v1/super-admin/platform/orders/{$approveOrderId}/approve")
             ->assertStatus(200)
             ->assertJsonPath('data.payment.status', 'paid')
             ->assertJsonPath('data.subscription.status', 'active');
 
+        $this->assertDatabaseHas('tenant_subscriptions', ['id' => $priorId, 'status' => 'cancelled']);
+        $this->assertDatabaseHas('tenant_subscriptions', ['id' => $subId, 'expires_at' => $trialEnd->copy()->addMonthNoOverflow()]);
+        $this->assertDatabaseHas('tenant_modules', ['tenant_id' => $tenant->id, 'module_id' => 'pos-core', 'created_at' => $created]);
+        $this->assertDatabaseHas('platform_promo_redemptions', ['subscription_payment_id' => $approveOrderId, 'status' => 'redeemed']);
+
         // Re-approving paid order must return 422
-        $this->postJson("/api/v1/super-admin/platform/orders/{$approveOrderId}/approve")
+        $this->stepUp()->postJson("/api/v1/super-admin/platform/orders/{$approveOrderId}/approve")
             ->assertStatus(422);
 
         // Module synced
@@ -413,15 +469,20 @@ class SuperAdminPlatformSuiteTest extends TestCase
         ]);
 
         // Reject pending order stores reason
-        $this->postJson("/api/v1/super-admin/platform/orders/{$rejectOrderId}/reject", [
+        $this->stepUp()->postJson("/api/v1/super-admin/platform/orders/{$rejectOrderId}/reject", [
             'reason' => 'Receipt mismatch',
         ])->assertStatus(200)
             ->assertJsonPath('data.status', 'rejected')
             ->assertJsonPath('data.notes', 'Receipt mismatch');
 
+        $this->assertDatabaseHas('platform_promo_redemptions', ['subscription_payment_id' => $rejectOrderId, 'status' => 'released']);
+        $this->assertDatabaseHas('platform_promo_codes', ['id' => $promo, 'times_used' => 1]);
+
         // Invoice HTML must escape script tags
         $invRes = $this->get("/api/v1/super-admin/platform/orders/{$approveOrderId}/invoice")
             ->assertStatus(200);
+        $invRes->assertHeader('Content-Security-Policy');
+        $this->assertStringContainsString('no-store', $invRes->headers->get('Cache-Control'));
         $this->assertStringNotContainsString('<script>alert("xss")</script>', $invRes->getContent());
         $this->assertStringContainsString('&lt;script&gt;', $invRes->getContent());
     }
@@ -430,12 +491,12 @@ class SuperAdminPlatformSuiteTest extends TestCase
     {
         $this->makeSuperAdmin();
 
-        $this->postJson('/api/v1/super-admin/feature-flags', [
+        $this->stepUp()->postJson('/api/v1/super-admin/feature-flags', [
             'key' => 'INVALID KEY!',
             'name' => 'Bad',
         ])->assertStatus(422);
 
-        $created = $this->postJson('/api/v1/super-admin/feature-flags', [
+        $created = $this->stepUp()->postJson('/api/v1/super-admin/feature-flags', [
             'key' => 'pos.offline_sync_v2',
             'name' => 'Offline Sync V2',
             'is_enabled' => true,
@@ -452,14 +513,14 @@ class SuperAdminPlatformSuiteTest extends TestCase
             ->assertStatus(200)
             ->assertJsonCount(1, 'data');
 
-        $this->putJson("/api/v1/super-admin/feature-flags/{$id}", [
+        $this->stepUp()->putJson("/api/v1/super-admin/feature-flags/{$id}", [
             'is_enabled' => false,
             'rollout_pct' => 100,
         ])->assertStatus(200)
             ->assertJsonPath('data.is_enabled', false)
             ->assertJsonPath('data.rollout_pct', 100);
 
-        $this->deleteJson("/api/v1/super-admin/feature-flags/{$id}")
+        $this->stepUp()->deleteJson("/api/v1/super-admin/feature-flags/{$id}")
             ->assertStatus(200);
 
         $this->assertDatabaseMissing('platform_feature_flags', ['id' => $id]);
@@ -474,7 +535,7 @@ class SuperAdminPlatformSuiteTest extends TestCase
         $exitCode = Artisan::call('backup:run-all-tenants', ['--type' => 'scheduled']);
         $this->assertSame(0, $exitCode);
 
-        $createRes = $this->postJson('/api/v1/super-admin/infrastructure/backups', [
+        $createRes = $this->stepUp()->postJson('/api/v1/super-admin/infrastructure/backups', [
             'service' => 'auth-service',
         ])->assertStatus(201)
             ->assertJsonPath('data.status', 'completed');
@@ -483,11 +544,17 @@ class SuperAdminPlatformSuiteTest extends TestCase
         $filePath = (string) $createRes->json('data.file_path');
         Storage::disk('local')->assertExists($filePath);
 
-        $this->get("/api/v1/super-admin/infrastructure/backups/{$backupId}/download")
+        $this->stepUp()->get("/api/v1/super-admin/infrastructure/backups/{$backupId}/download")
             ->assertStatus(200)
             ->assertHeader('X-Content-Type-Options', 'nosniff');
 
-        $exportRes = $this->postJson("/api/v1/super-admin/tenants/{$tenant->id}/export")
+        $this->assertDatabaseHas('audit_logs', ['action' => 'super_admin.backup_downloaded', 'tenant_id' => null]);
+        Storage::disk('local')->put($filePath, 'damaged');
+        $this->stepUp()->getJson("/api/v1/super-admin/infrastructure/backups/{$backupId}/download")->assertConflict();
+        DB::table('platform_backup_runs')->where('id', $backupId)->update(['status' => 'failed']);
+        $this->stepUp()->getJson("/api/v1/super-admin/infrastructure/backups/{$backupId}/download")->assertConflict();
+
+        $exportRes = $this->stepUp()->postJson("/api/v1/super-admin/tenants/{$tenant->id}/export")
             ->assertStatus(201)
             ->assertJsonPath('data.status', 'ready');
 
@@ -551,30 +618,114 @@ class SuperAdminPlatformSuiteTest extends TestCase
         $tenant = $this->makeTenant();
 
         // Reserved domain blocked
-        $this->postJson("/api/v1/super-admin/tenants/{$tenant->id}/domains", [
+        $this->stepUp()->postJson("/api/v1/super-admin/tenants/{$tenant->id}/domains", [
             'domain' => 'app.codebridges.cloud',
         ])->assertStatus(422);
 
-        $created = $this->postJson("/api/v1/super-admin/tenants/{$tenant->id}/domains", [
-            'domain' => 'portal.acme-example.test',
+        $created = $this->stepUp()->postJson("/api/v1/super-admin/tenants/{$tenant->id}/domains", [
+            'domain' => 'portal.acme-example.com',
         ])->assertStatus(201)
             ->assertJsonPath('data.ssl_status', 'pending')
             ->assertJsonPath('data.is_verified', 0);
 
         $domainId = $created->json('data.id');
 
+        $verifier = new TenantDomainVerifier;
+        $this->assertFalse($verifier->validAnswers([], ['proof'], 'proof'));
+        $this->assertFalse($verifier->validAnswers(['8.8.8.8', '::1'], ['proof'], 'proof'));
+        $this->assertFalse($verifier->validAnswers(['10.0.0.1'], ['proof'], 'proof'));
+        $this->assertFalse($verifier->validAnswers(['8.8.8.8'], ['proof-too-long'], 'proof'));
+        $this->assertTrue($verifier->validAnswers(['8.8.8.8'], ['proof'], 'proof'));
+        $dns = $this->mock(TenantDomainVerifier::class);
+        $dns->shouldReceive('matches')->twice()->andReturn(false, true);
+        $verify = "/api/v1/super-admin/tenants/{$tenant->id}/domains/$domainId/verify-dns";
+        $this->stepUp()->postJson($verify)->assertUnprocessable()->assertJsonPath('success', false);
+        DB::table('tenant_domains')->where('id', $domainId)->update(['ssl_status' => 'active']);
+        $this->stepUp()->postJson($verify)->assertOk()->assertJsonPath('data.ssl_status', 'active');
+        foreach (['-bad.example.com', 'bad-.example.com', 'dev.internal'] as $invalid) {
+            $this->stepUp()->postJson("/api/v1/super-admin/tenants/{$tenant->id}/domains", ['domain' => $invalid])->assertUnprocessable();
+        }
+
         // Duplicate blocked with 422
-        $this->postJson("/api/v1/super-admin/tenants/{$tenant->id}/domains", [
-            'domain' => 'portal.acme-example.test',
+        $this->stepUp()->postJson("/api/v1/super-admin/tenants/{$tenant->id}/domains", [
+            'domain' => 'portal.acme-example.com',
         ])->assertStatus(422);
 
         $this->getJson("/api/v1/super-admin/tenants/{$tenant->id}/domains")
             ->assertStatus(200)
             ->assertJsonCount(1, 'data');
 
-        $this->deleteJson("/api/v1/super-admin/tenants/{$tenant->id}/domains/{$domainId}")
+        $this->stepUp()->deleteJson("/api/v1/super-admin/tenants/{$tenant->id}/domains/{$domainId}")
             ->assertStatus(200);
 
         $this->assertDatabaseMissing('tenant_domains', ['id' => $domainId]);
+    }
+
+    public function test_one_time_platform_grant_and_trial_selection(): void
+    {
+        $this->makeSuperAdmin();
+        $tenant = $this->makeTenant(['status' => 'suspended']);
+        $url = "/api/v1/super-admin/tenants/$tenant->id/trial";
+        $payload = ['days' => 14, 'reason' => 'Extend trial for review'];
+        $this->putJson($url, $payload)->assertForbidden();
+        $this->stepUp()->putJson($url, ['trial_ends_at' => now()->addDays(181)->toIso8601String(), 'reason' => 'Requested trial'])->assertUnprocessable();
+        $this->putJson($url, $payload)->assertForbidden();
+        $id = DB::table('tenant_subscriptions')->insertGetId(['tenant_id' => $tenant->id, 'status' => 'suspended']);
+        DB::table('tenant_subscriptions')->insert(['tenant_id' => $tenant->id, 'status' => 'pending']);
+        $this->stepUp()->putJson($url, $payload)->assertOk()->assertJsonPath('data.subscription.id', $id);
+        $this->assertDatabaseHas('tenants', ['id' => $tenant->id, 'status' => 'trial']);
+        $this->getJson('/api/v1/super-admin/analytics/tenant-health')->assertJsonPath('data.items.0.subscription_status', 'trial');
+    }
+
+    public function test_revenue_separates_currency_and_excludes_switches_trials_and_unknown_cycles(): void
+    {
+        $this->makeSuperAdmin();
+        $org = $this->makeTenant();
+        foreach ([['USD', 'monthly', 25], ['KHR', 'yearly', 120000], ['USD', 'unknown', 900]] as [$code, $cycle, $price]) {
+            DB::table('tenant_subscriptions')->insert(['tenant_id' => $code === 'KHR' ? $org->id : $this->makeTenant()->id,
+                'status' => 'active', 'currency' => $code, 'price' => $price, 'billing_cycle' => $cycle]);
+        }
+        DB::table('tenant_subscriptions')->insert(['tenant_id' => $org->id, 'price' => 10, 'status' => 'cancelled', 'cancelled_at' => now()]);
+        DB::table('tenant_subscriptions')->insert(['tenant_id' => $this->makeTenant()->id, 'price' => 10, 'status' => 'expired', 'trial_ends_at' => now(), 'updated_at' => now()]);
+        $this->getJson('/api/v1/super-admin/analytics/revenue')->assertOk()->assertJsonPath('data.mrr', 25)
+            ->assertJsonPath('data.by_currency.KHR.mrr', 10000)->assertJsonPath('data.churned_subscribers', 0)
+            ->assertJsonPath('data.unknown_billing_cycles', 1);
+    }
+
+    // Isolate the encryption round trip from the full suite's accumulated framework state.
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_archives_include_all_subscriptions_past_both_previous_limits(): void
+    {
+        Storage::fake('local');
+        $this->makeSuperAdmin();
+        $tenant = $this->makeTenant();
+        foreach (array_chunk(range(1, 5001), 200) as $chunk) {
+            DB::table('tenant_subscriptions')->insert(array_fill(0, count($chunk), [
+                'tenant_id' => $tenant->id, 'status' => 'expired',
+            ]));
+        }
+        $backup = $this->stepUp()->postJson('/api/v1/super-admin/infrastructure/backups')->assertCreated();
+        $export = $this->stepUp()->postJson("/api/v1/super-admin/tenants/{$tenant->id}/export")->assertCreated();
+        $ids = DB::table('tenant_subscriptions')->where('tenant_id', $tenant->id)->orderBy('id')->pluck('id')->all();
+        foreach ([$backup, $export] as $response) {
+            $payload = Crypt::decryptString(Storage::disk('local')->get($response->json('data.file_path')));
+            $snapshot = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
+            $rows = ($snapshot['tables'] ?? $snapshot)['tenant_subscriptions'];
+            $this->assertSame($ids, array_column($rows, 'id'));
+            unset($payload, $snapshot, $rows);
+        }
+    }
+
+    public function test_failed_archive_writes_are_not_reported_as_complete(): void
+    {
+        $this->makeSuperAdmin();
+        $tenant = $this->makeTenant();
+        Storage::shouldReceive('disk')->with('local')->andReturnSelf();
+        Storage::shouldReceive('put')->twice()->andReturn(false);
+        $this->stepUp()->postJson("/api/v1/super-admin/tenants/$tenant->id/export")->assertStatus(500);
+        $this->assertDatabaseHas('tenant_data_exports', ['tenant_id' => $tenant->id, 'status' => 'failed', 'completed_at' => null]);
+        $this->stepUp()->postJson('/api/v1/super-admin/infrastructure/backups')->assertStatus(500);
+        $this->assertDatabaseHas('platform_backup_runs', ['status' => 'failed', 'file_path' => null]);
     }
 }

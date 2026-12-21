@@ -2,10 +2,9 @@
 
 namespace Tests\Feature\Security;
 
-use App\Models\Organization\Outlet;
-use App\Models\System\Role;
-use App\Models\Organization\Tenant;
 use App\Models\Auth\User;
+use App\Models\Organization\Outlet;
+use App\Models\Organization\Tenant;
 use App\Services\JwtService;
 use App\Services\TwoFactorService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -22,7 +21,7 @@ class AuditP1RemediationTest extends TestCase
     private function tenant(string $slug, string $status = 'active'): Tenant
     {
         return Tenant::create([
-            'name' => ucfirst($slug) . ' Org',
+            'name' => ucfirst($slug).' Org',
             'slug' => $slug,
             'status' => $status,
             'email' => "{$slug}@example.com",
@@ -36,7 +35,7 @@ class AuditP1RemediationTest extends TestCase
         return Outlet::create([
             'tenant_id' => $tenant->id,
             'name' => $name,
-            'code' => 'OUT-' . bin2hex(random_bytes(3)),
+            'code' => 'OUT-'.bin2hex(random_bytes(3)),
             'status' => 'active',
             'is_active' => true,
         ]);
@@ -87,7 +86,8 @@ class AuditP1RemediationTest extends TestCase
         Auth::forgetGuards();
         $this->app->forgetInstance('auth.driver');
         $token = app(JwtService::class)->generateTokenForUser($user);
-        return $this->withHeader('Authorization', 'Bearer ' . $token);
+
+        return $this->withHeader('Authorization', 'Bearer '.$token);
     }
 
     /**
@@ -187,7 +187,7 @@ class AuditP1RemediationTest extends TestCase
 
         // 1. Inactive user with Sanctum token
         $inactiveSanctumToken = $inactiveUser->createToken('test')->plainTextToken;
-        $res1 = $this->withHeader('Authorization', 'Bearer ' . $inactiveSanctumToken)
+        $res1 = $this->withHeader('Authorization', 'Bearer '.$inactiveSanctumToken)
             ->getJson('/api/v1/outlets');
         $res1->assertStatus(401);
 
@@ -305,8 +305,8 @@ class AuditP1RemediationTest extends TestCase
         $authRecovery->assertStatus(200);
         $this->assertNotEmpty($authRecovery->json('recovery_codes'));
 
-        \Illuminate\Support\Facades\RateLimiter::clear('2fa_attempts:' . $user->id);
-        \Illuminate\Support\Facades\RateLimiter::clear('2fa_challenge_attempts:' . sha1($challengeToken));
+        RateLimiter::clear('2fa_attempts:'.$user->id);
+        RateLimiter::clear('2fa_challenge_attempts:'.sha1($challengeToken));
     }
 
     /**
@@ -315,7 +315,9 @@ class AuditP1RemediationTest extends TestCase
     public function test_super_admin_tenants_list_is_strictly_read_only(): void
     {
         $superAdminTenant = $this->tenant('platform');
-        $superAdmin = $this->user($superAdminTenant, 'super_admin');
+        $scopedAdmin = $this->user($superAdminTenant, 'super_admin');
+        $this->bearer($scopedAdmin)->getJson('/api/v1/super-admin/tenants')->assertForbidden();
+        $superAdmin = User::factory()->create(['role' => 'super_admin', 'is_active' => true]);
 
         // Tenant without an owner
         $tenantWithoutOwner = Tenant::create([

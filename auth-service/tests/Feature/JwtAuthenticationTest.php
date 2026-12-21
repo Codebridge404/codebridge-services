@@ -55,7 +55,7 @@ class JwtAuthenticationTest extends TestCase
     public function test_jwt_ttl_respects_short_configured_ttl_without_1440_floor(): void
     {
         config(['jwt.ttl' => 15]);
-        $jwtService = new JwtService();
+        $jwtService = new JwtService;
         $user = User::factory()->create(['role' => 'cashier']);
 
         $token = $jwtService->generateTokenForUser($user);
@@ -146,7 +146,15 @@ class JwtAuthenticationTest extends TestCase
 
         $this->withHeaders(['Authorization' => "Bearer {$jwt}"])
             ->postJson('/api/v1/auth/verify-pin', ['pin_code' => '9753'])
-            ->assertStatus(200);
+            ->assertStatus(200)->assertJsonPath('data.tenant_id', (int) $admin->tenant_id);
+
+        $this->withHeader('X-Tenant-Id', (string) $admin->tenant_id)
+            ->getJson("/api/v1/auth/waitstaff/{$createdId}/active")->assertOk()->assertJsonPath('valid', true);
+        $outsider = User::factory()->inWorkspace()->create();
+        $this->getJson("/api/v1/auth/waitstaff/{$outsider->id}/active")->assertOk()->assertJsonPath('valid', false);
+        DB::table('users')->where('id', $createdId)->update(['is_active' => false]);
+        $this->getJson("/api/v1/auth/waitstaff/{$createdId}/active")->assertOk()->assertJsonPath('valid', false);
+        $this->postJson('/api/v1/auth/verify-pin', ['pin_code' => '9753'])->assertForbidden();
     }
 
     public function test_protected_routes_accept_jwt_bearer_token(): void
@@ -321,4 +329,3 @@ class JwtAuthenticationTest extends TestCase
             ]);
     }
 }
-

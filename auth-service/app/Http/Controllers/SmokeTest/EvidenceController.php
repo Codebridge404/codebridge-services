@@ -65,6 +65,7 @@ final class EvidenceController extends SmokeController
     public function download(SmokeRequest $request, int $attachment)
     {
         $record = SmokeAttachment::findOrFail($attachment);
+        abort_unless(preg_match('~\Asmoke-tests/([a-f0-9-]{36})\.webp\z~i', $record->path, $match) && Str::isUuid($match[1]), 404);
         $disk = Storage::disk('local');
         abort_unless($disk->exists($record->path), 404);
         $this->audit('attachment.downloaded', 'attachment', $attachment);

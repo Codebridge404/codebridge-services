@@ -10,8 +10,13 @@ namespace App\Http\Controllers\System;
 
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Security\AuditLogController;
+use App\Models\Auth\UserSession;
+use App\Models\Organization\TenantSubscription;
 use App\Models\Security\SecurityEvent;
 use App\Services\JwtService;
+use App\Services\ModuleEntitlementService;
+use App\Services\SharedSecurityStateService;
+use App\Services\TenantDomainVerifier;
 use Carbon\Carbon;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
@@ -64,7 +69,26 @@ class SuperAdminTenantOpsController extends Controller
         $ttlSeconds = 15 * 60;
         $expiresAt = $now + $ttlSeconds;
 
+        // The platform actor has no tenant membership. Bind the target in the session
+        // scope without granting a tenant_users membership or issuing a refresh token.
+        $session = UserSession::create([
+            'user_id' => $actor->id,
+            'api_client_id' => $request->attributes->get('api_client_id'),
+            'device_name' => 'Tenant support',
+            'ip_address' => $request->ip(),
+            'user_agent' => Str::limit((string) $request->userAgent(), 500),
+            'permissions' => ['support.read:'.$tenant->id],
+            'last_seen_at' => now(),
+            'expires_at' => Carbon::createFromTimestamp($expiresAt),
+        ]);
+
         $extraClaims = [
+            'aud' => JwtService::SUPPORT_AUDIENCE,
+            'sid' => $session->uuid,
+            'role' => 'viewer',
+            'permissions' => [],
+            'outlet_id' => null,
+            'department_id' => null,
             'token_use' => 'access',
             'impersonation' => true,
             'impersonated_by' => (int) $actor->id,
@@ -74,13 +98,11 @@ class SuperAdminTenantOpsController extends Controller
         if (! empty($tenant->uuid)) {
             $extraClaims['tenant_uuid'] = (string) $tenant->uuid;
         }
-        if ($reason !== null && $reason !== '') {
-            $extraClaims['impersonation_reason'] = $reason;
-        }
 
         $accessToken = $jwtService->generateTokenForUser($actor, $extraClaims);
 
         $auditPayload = [
+            'session_id' => $session->id,
             'tenant_id' => (int) $tenant->id,
             'tenant_uuid' => $tenant->uuid,
             'tenant_name' => $tenant->name,
@@ -149,7 +171,7 @@ class SuperAdminTenantOpsController extends Controller
         $actor = $request->user();
         $validated = $request->validate([
             'days' => ['required_without:trial_ends_at', 'nullable', 'integer', 'min:1', 'max:180'],
-            'trial_ends_at' => ['required_without:days', 'nullable', 'date', 'after:now'],
+            'trial_ends_at' => ['required_without:days', 'nullable', 'date', 'after:now', 'before_or_equal:'.now()->addDays(180)->toIso8601String()],
             'reason' => ['required', 'string', 'min:5', 'max:500'],
         ]);
 
@@ -166,31 +188,31 @@ class SuperAdminTenantOpsController extends Controller
             : now()->addDays((int) $validated['days'])->utc();
 
         $result = DB::transaction(function () use ($tenant, $newTrialEndsAt, $validated, $actor) {
-            $oldTenantTrial = $tenant->trial_ends_at ?? null;
-
-            if (Schema::hasColumn('tenants', 'trial_ends_at')) {
-                DB::table('tenants')
-                    ->where('id', (int) $tenant->id)
-                    ->update([
-                        'trial_ends_at' => $newTrialEndsAt,
-                        'updated_at' => now(),
-                    ]);
-            }
-
-            $subscription = DB::table('tenant_subscriptions')
-                ->where('tenant_id', (int) $tenant->id)
-                ->orderByDesc('id')
-                ->lockForUpdate()
-                ->first();
+            $tenant = DB::table('tenants')->where('id', $tenant->id)->lockForUpdate()->first();
+            $oldTenantTrial = $tenant->trial_ends_at;
+            $subscription = TenantSubscription::preferred()
+                ->where('tenant_id', $tenant->id)->lockForUpdate()->toBase()->first();
+            $status = ($subscription->status ?? null) === 'active' ? 'active' : 'trial';
+            $version = $tenant->status_version + 1;
+            DB::table('tenants')->where('id', $tenant->id)->update([
+                'trial_ends_at' => $newTrialEndsAt, 'status' => $status,
+                'status_version' => $version, 'updated_at' => now(),
+            ]);
+            DB::afterCommit(function () use ($tenant, $status, $version) {
+                SharedSecurityStateService::publishTenantStatus($tenant->id, $status, $version);
+                app(ModuleEntitlementService::class)->invalidateTenantCache($tenant->id);
+            });
 
             $updatedSubscription = null;
             if ($subscription) {
                 $oldStatus = (string) $subscription->status;
-                $newStatus = in_array($oldStatus, ['expired', 'trial', 'past_due'], true) ? 'trial' : $oldStatus;
+                $newStatus = $status;
 
                 $subUpdate = [
                     'status' => $newStatus,
-                    'expires_at' => $newTrialEndsAt,
+                    'cancelled_at' => null,
+                    'expires_at' => $status === 'active' && $subscription->expires_at
+                        ? Carbon::parse($subscription->expires_at)->max($newTrialEndsAt) : $newTrialEndsAt,
                     'updated_at' => now(),
                 ];
                 if (Schema::hasColumn('tenant_subscriptions', 'trial_ends_at')) {
@@ -218,7 +240,7 @@ class SuperAdminTenantOpsController extends Controller
                         ]),
                         'new_values' => json_encode([
                             'status' => $newStatus,
-                            'expires_at' => $newTrialEndsAt->toIso8601String(),
+                            'expires_at' => $subUpdate['expires_at']->toIso8601String(),
                             'tenant_trial_ends_at' => $newTrialEndsAt->toIso8601String(),
                             'reason' => $validated['reason'],
                         ]),
@@ -316,7 +338,7 @@ class SuperAdminTenantOpsController extends Controller
             if (Schema::hasTable($tbl) && Schema::hasColumn($tbl, 'tenant_id')) {
                 $existing = array_values(array_filter($cols, fn (string $c) => Schema::hasColumn($tbl, $c)));
                 if (! empty($existing)) {
-                    $snapshot[$tbl] = DB::table($tbl)->where('tenant_id', $tid)->select($existing)->limit(2000)->get();
+                    $snapshot[$tbl] = DB::table($tbl)->where('tenant_id', $tid)->select($existing)->orderBy('id')->get();
                 }
             }
         }
@@ -332,24 +354,27 @@ class SuperAdminTenantOpsController extends Controller
             'tenant_id' => $tid,
             'reference' => $ref,
             'format' => 'json',
-            'status' => 'ready',
+            'status' => 'pending',
             'record_count' => $recordCount,
             'requested_by' => $actor?->id,
-            'completed_at' => now(),
+            'completed_at' => null,
             'created_at' => now(),
             'updated_at' => now(),
         ]);
 
-        $json = json_encode($snapshot, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) ?: '{}';
-        $encrypted = Crypt::encryptString($json);
+        $export = DB::table('tenant_data_exports')->where('id', $exportId)->where('tenant_id', $tid);
         $filePath = "org-exports/tenant-{$tid}/export-{$exportId}.enc";
-        Storage::disk('local')->put($filePath, $encrypted);
+        try {
+            $json = json_encode($snapshot, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            unset($snapshot);
+            if (! Storage::disk('local')->put($filePath, Crypt::encryptString($json))) {
+                throw new \RuntimeException('Export write failed.');
+            }
+            $export->update(['file_path' => $filePath, 'status' => 'ready', 'completed_at' => now(), 'updated_at' => now()]);
+        } catch (\Throwable $e) {
+            $export->update(['status' => 'failed', 'updated_at' => now()]);
 
-        if (Schema::hasColumn('tenant_data_exports', 'file_path')) {
-            DB::table('tenant_data_exports')
-                ->where('id', $exportId)
-                ->where('tenant_id', $tid)
-                ->update(['file_path' => $filePath, 'updated_at' => now()]);
+            return response()->json(['success' => false, 'message' => 'Tenant export failed.'], 500);
         }
 
         AuditLogController::log(
@@ -415,7 +440,8 @@ class SuperAdminTenantOpsController extends Controller
         }
 
         $validated = $request->validate([
-            'domain' => ['required', 'string', 'max:253', 'regex:/^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$/'],
+            'domain' => ['required', 'string', 'max:253', 'regex:/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/iD',
+                'not_regex:/\.(localhost|local|internal|lan|corp|home|invalid|test|example|onion|arpa|private)$/iD'],
         ]);
 
         $domain = strtolower(trim((string) $validated['domain']));
@@ -491,23 +517,7 @@ class SuperAdminTenantOpsController extends Controller
             return response()->json(['success' => false, 'message' => 'Domain not found.'], 404);
         }
 
-        $expectedToken = (string) $row->verification_token;
-        $candidates = [$row->domain, '_codebridges.'.$row->domain];
-        $matched = false;
-
-        foreach ($candidates as $host) {
-            $records = @dns_get_record($host, DNS_TXT) ?: [];
-            foreach ($records as $rec) {
-                $txt = (string) ($rec['txt'] ?? '');
-                if ($txt === '' && ! empty($rec['entries']) && is_array($rec['entries'])) {
-                    $txt = implode('', $rec['entries']);
-                }
-                if ($txt !== '' && str_contains($txt, $expectedToken)) {
-                    $matched = true;
-                    break 2;
-                }
-            }
-        }
+        $matched = app(TenantDomainVerifier::class)->matches($row->domain, (string) $row->verification_token);
 
         if ($matched) {
             DB::table('tenant_domains')
@@ -515,7 +525,7 @@ class SuperAdminTenantOpsController extends Controller
                 ->where('tenant_id', $tid)
                 ->update([
                     'is_verified' => true,
-                    'ssl_status' => 'provisioning',
+                    'ssl_status' => DB::raw("CASE WHEN ssl_status = 'active' THEN 'active' ELSE 'provisioning' END"),
                     'verified_at' => now(),
                     'updated_at' => now(),
                 ]);
@@ -533,13 +543,11 @@ class SuperAdminTenantOpsController extends Controller
         );
 
         return response()->json([
-            'success' => true,
+            'success' => $matched,
             'verified' => $matched,
-            'message' => $matched
-                ? 'DNS TXT verification passed. SSL certificate is now provisioning.'
-                : "DNS TXT record containing {$expectedToken} was not found for {$row->domain}.",
+            'message' => $matched ? 'DNS ownership verified.' : 'Public DNS address and ownership verification failed.',
             'data' => DB::table('tenant_domains')->where('id', $domainId)->where('tenant_id', $tid)->first(),
-        ]);
+        ], $matched ? 200 : 422);
     }
 
     /**

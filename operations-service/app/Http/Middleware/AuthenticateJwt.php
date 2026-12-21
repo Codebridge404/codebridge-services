@@ -59,6 +59,11 @@ class AuthenticateJwt
             $payload = $this->jwtService->verify($token);
 
             if ($payload && ! empty($payload['sub'])) {
+                // Older auth releases issued impersonation tokens for the shared audience.
+                if (! empty($payload['impersonation'])) {
+                    return response()->json(['status' => 'error', 'message' => 'Tenant support access is restricted to auth-service.'], 403);
+                }
+
                 // 1. Strictly enforce Token Purpose: require explicit token_use=access
                 $tokenUse = $payload['token_use'] ?? null;
                 if ($tokenUse !== 'access') {

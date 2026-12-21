@@ -992,6 +992,16 @@ class TenantAuthorizationService
     /**
      * Verify a supervisor override PIN strictly within the verified tenant scope.
      */
+    public static function authorizedSupervisor(Request $request, string $pin, int $tenant): ?object
+    {
+        $context = self::resolveAuthorizationContext($request, $request->user(), $request->attributes->get('jwt_claims'), false);
+        if (empty($context['authorized']) || (int) ($context['tenant_id'] ?? 0) !== $tenant) {
+            return null;
+        }
+
+        return app(AuthServiceClient::class)->supervisorIdentity($pin, $request->bearerToken(), $request->header('X-App-Key'), (string) $tenant);
+    }
+
     public static function verifySupervisorPin(Request $request, string $pin, ?string $tenantId = null): bool
     {
         if (trim($pin) === '') {

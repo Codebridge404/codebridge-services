@@ -18,8 +18,8 @@ final class RunController extends SmokeController
         foreach ($request->safe()->only(['priority', 'module']) as $field => $value) {
             $query->where($field, $value);
         }
-        if ($search && ($term = $request->validated('search'))) {
-            $query->whereAny(['code', 'title', 'module'], 'like', "%$term%");
+        if ($search && ($term = $request->validated('search')) !== null) {
+            $this->searchColumns($query, ['code', 'title', 'module'], $term);
         }
         if ($filters = $request->safe()->only(['assignee_id', 'status'])) {
             $query->whereHas('latest', fn ($last) => $last->where($filters));
@@ -38,10 +38,10 @@ final class RunController extends SmokeController
         if ($request->hasAny(['module', 'priority', 'status', 'assignee_id'])) {
             $query->whereHas('items', fn ($items) => $this->filterItems($items, $request, false));
         }
-        if ($term = $request->validated('search')) {
+        if (($term = $request->validated('search')) !== null) {
             $query->where(function ($q) use ($term, $request) {
-                $q->whereAny(['branch', 'commit_sha', 'suite_name'], 'like', "%$term%")
-                    ->orWhereHas('items', fn ($items) => $this->filterItems($items, $request));
+                $this->searchColumns($q, ['branch', 'commit_sha', 'suite_name'], $term);
+                $q->orWhereHas('items', fn ($items) => $this->filterItems($items, $request));
                 if (ctype_digit($term)) {
                     $q->orWhere('id', (int) $term);
                 }

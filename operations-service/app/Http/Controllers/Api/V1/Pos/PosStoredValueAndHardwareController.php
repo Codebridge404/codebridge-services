@@ -9,12 +9,18 @@
 namespace App\Http\Controllers\Api\V1\Pos;
 
 use App\Http\Controllers\Controller;
+use App\Services\Pos\Redemption;
+use App\Services\Pos\Registers;
+use App\Services\Pos\SaleVoid;
+use App\Services\TenantAuthorizationService;
 use App\Traits\ResolvesTenantContext;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\ValidationException;
 
 class PosStoredValueAndHardwareController extends Controller
 {
@@ -24,11 +30,6 @@ class PosStoredValueAndHardwareController extends Controller
         'id', 'tenant_id', 'code', 'type', 'initial_balance', 'current_balance',
         'currency', 'customer_id', 'status', 'expires_at', 'issued_by', 'notes',
         'created_at', 'updated_at',
-    ];
-
-    private const SUPERVISOR_ROLES = [
-        'supervisor', 'outlet_manager', 'admin', 'tenant_admin',
-        'owner', 'organization', 'organization_owner', 'super_admin',
     ];
 
     private function tenantInt(Request $request): int
@@ -69,59 +70,6 @@ class PosStoredValueAndHardwareController extends Controller
         abort(500, 'Could not generate a unique gift card code.');
     }
 
-    private function verifySupervisorPin(int $tid, string $pin, ?Request $request = null): ?object
-    {
-        // 1. Verify against the authenticated supervisor user itself (already tenant-scoped by auth middleware)
-        $authUser = $request?->user();
-        if ($authUser) {
-            $authRole = strtolower((string) ($authUser->role ?? ''));
-            $authPin = (string) ($authUser->pin_code ?? '');
-            if ($authPin !== '' && in_array($authRole, self::SUPERVISOR_ROLES, true)) {
-                $matched = str_starts_with($authPin, '$')
-                    ? Hash::check($pin, $authPin)
-                    : hash_equals($authPin, $pin);
-                if ($matched) {
-                    return $authUser;
-                }
-            }
-        }
-
-        // 2. Verify against local users table strictly when tenant_id column exists (never unscoped across tenants)
-        if (! Schema::hasTable('users') || ! Schema::hasColumn('users', 'pin_code') || ! Schema::hasColumn('users', 'tenant_id')) {
-            return null;
-        }
-
-        $hasRole = Schema::hasColumn('users', 'role');
-        $candidates = DB::table('users')
-            ->where('tenant_id', $tid)
-            ->whereNotNull('pin_code')
-            ->get(array_values(array_filter([
-                'id', 'name', 'pin_code', $hasRole ? 'role' : null,
-            ])));
-
-        foreach ($candidates as $user) {
-            if ($hasRole && ! in_array(strtolower((string) ($user->role ?? '')), self::SUPERVISOR_ROLES, true)) {
-                continue;
-            }
-            $stored = (string) $user->pin_code;
-            if ($stored === '') {
-                continue;
-            }
-            $matched = str_starts_with($stored, '$')
-                ? Hash::check($pin, $stored)
-                : hash_equals($stored, $pin);
-            if ($matched) {
-                return $user;
-            }
-        }
-
-        return null;
-    }
-
-    // -------------------------------------------------------------------------
-    // BE #30: Gift Cards & Store Credit
-    // -------------------------------------------------------------------------
-
     public function listGiftCards(Request $request): JsonResponse
     {
         $tid = $this->tenantInt($request);
@@ -149,7 +97,7 @@ class PosStoredValueAndHardwareController extends Controller
             'code' => ['nullable', 'string', 'max:64'],
             'pin' => ['required', 'regex:/^\d{4,8}$/'],
             'type' => ['nullable', 'in:gift_card,store_credit'],
-            'initial_balance' => ['required', 'numeric', 'gt:0'],
+            'initial_balance' => ['required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:9999999999.99'],
             'currency' => ['nullable', 'string', 'max:10'],
             'customer_id' => ['nullable', 'integer'],
             'expires_at' => ['nullable', 'date'],
@@ -172,42 +120,46 @@ class PosStoredValueAndHardwareController extends Controller
         $pinHash = Hash::make($v['pin']);
         $userId = $request->user()?->id;
 
-        $cardId = DB::transaction(function () use ($tid, $code, $pinHash, $v, $amount, $userId) {
-            $now = now();
-            $id = DB::table('pos_gift_cards')->insertGetId([
-                'tenant_id' => $tid,
-                'code' => $code,
-                'pin_hash' => $pinHash,
-                'type' => $v['type'] ?? 'gift_card',
-                'initial_balance' => $amount,
-                'current_balance' => $amount,
-                'currency' => strtoupper(trim((string) ($v['currency'] ?? 'USD'))),
-                'customer_id' => $v['customer_id'] ?? null,
-                'status' => 'active',
-                'expires_at' => $v['expires_at'] ?? null,
-                'issued_by' => $userId,
-                'notes' => isset($v['notes']) ? trim($v['notes']) : null,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
+        try {
+            $cardId = DB::transaction(function () use ($tid, $code, $pinHash, $v, $amount, $userId) {
+                $now = now();
+                $id = DB::table('pos_gift_cards')->insertGetId([
+                    'tenant_id' => $tid,
+                    'code' => $code,
+                    'pin_hash' => $pinHash,
+                    'type' => $v['type'] ?? 'gift_card',
+                    'initial_balance' => $amount,
+                    'current_balance' => $amount,
+                    'currency' => strtoupper(trim((string) ($v['currency'] ?? 'USD'))),
+                    'customer_id' => $v['customer_id'] ?? null,
+                    'status' => 'active',
+                    'expires_at' => $v['expires_at'] ?? null,
+                    'issued_by' => $userId,
+                    'notes' => isset($v['notes']) ? trim($v['notes']) : null,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
 
-            DB::table('pos_gift_card_transactions')->insert([
-                'tenant_id' => $tid,
-                'gift_card_id' => $id,
-                'type' => 'issue',
-                'amount' => $amount,
-                'balance_before' => 0.00,
-                'balance_after' => $amount,
-                'reference' => 'ISSUE-'.$code,
-                'notes' => $v['notes'] ?? 'Initial card issuance',
-                'performed_by' => $userId,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
+                DB::table('pos_gift_card_transactions')->insert([
+                    'tenant_id' => $tid,
+                    'gift_card_id' => $id,
+                    'type' => 'issue',
+                    'amount' => $amount,
+                    'balance_before' => 0.00,
+                    'balance_after' => $amount,
+                    'reference' => 'ISSUE-'.$code,
+                    'notes' => $v['notes'] ?? 'Initial card issuance',
+                    'performed_by' => $userId,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
 
-            return $id;
-        });
+                return $id;
+            });
 
+        } catch (UniqueConstraintViolationException) {
+            throw ValidationException::withMessages(['code' => 'A matching record already exists.']);
+        }
         $card = DB::table('pos_gift_cards')
             ->where('id', $cardId)
             ->where('tenant_id', $tid)
@@ -255,9 +207,10 @@ class PosStoredValueAndHardwareController extends Controller
     {
         $tid = $this->tenantInt($request);
         $v = $request->validate([
+            'idempotency_key' => ['required', 'string', 'max:100'],
             'code' => ['required', 'string', 'max:64'],
             'pin' => ['required', 'string', 'max:16'],
-            'amount' => ['required', 'numeric', 'gt:0'],
+            'amount' => ['required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:9999999999.99'],
             'sale_id' => ['nullable', 'integer'],
             'reference' => ['nullable', 'string', 'max:100'],
             'notes' => ['nullable', 'string', 'max:300'],
@@ -271,7 +224,7 @@ class PosStoredValueAndHardwareController extends Controller
         $redeemAmount = round((float) $v['amount'], 2);
         $userId = $request->user()?->id;
 
-        $result = DB::transaction(function () use ($tid, $code, $v, $redeemAmount, $userId) {
+        $result = Redemption::apply($tid, $userId, 'gift_card', $v, function () use ($tid, $code, $v, $redeemAmount, $userId) {
             $card = DB::table('pos_gift_cards')
                 ->where('tenant_id', $tid)
                 ->where('code', $code)
@@ -400,26 +353,38 @@ class PosStoredValueAndHardwareController extends Controller
             $this->assertOwned('outlets', (int) $v['outlet_id'], $tid, 'Outlet');
         }
         if (! empty($v['register_id'])) {
-            $this->assertOwned('registers', (int) $v['register_id'], $tid, 'Register');
+            $register = Registers::scoped($tid)->where('r.id', $v['register_id'])->first(['r.outlet_id']);
+            abort_unless($register && (int) ($v['outlet_id'] ?? $register->outlet_id) === (int) $register->outlet_id, 422, 'Invalid register for this outlet.');
+            $v['outlet_id'] = $register->outlet_id;
         }
 
-        $now = now();
-        $id = DB::table('pos_printers')->insertGetId([
-            'tenant_id' => $tid,
-            'outlet_id' => $v['outlet_id'] ?? null,
-            'register_id' => $v['register_id'] ?? null,
-            'name' => trim($v['name']),
-            'role' => $v['role'] ?? 'receipt',
-            'connection_type' => $connType,
-            'ip_address' => $v['ip_address'] ?? null,
-            'port' => $v['port'] ?? 9100,
-            'paper_width' => $v['paper_width'] ?? '80mm',
-            'station_name' => isset($v['station_name']) ? strtolower(trim($v['station_name'])) : null,
-            'is_default' => (bool) ($v['is_default'] ?? false),
-            'is_active' => (bool) ($v['is_active'] ?? true),
-            'created_at' => $now,
-            'updated_at' => $now,
-        ]);
+        $id = DB::transaction(function () use ($tid, $v, $connType) {
+            if ($v['is_default'] ?? false) {
+                DB::table('pos_printers')->where('tenant_id', $tid)
+                    ->where('outlet_id', $v['outlet_id'] ?? null)->where('register_id', $v['register_id'] ?? null)
+                    ->where('role', $v['role'] ?? 'receipt')->where('is_default', true)
+                    ->update(['is_default' => false, 'updated_at' => now()]);
+            }
+            $now = now();
+
+            return DB::table('pos_printers')->insertGetId([
+                'tenant_id' => $tid,
+                'outlet_id' => $v['outlet_id'] ?? null,
+                'register_id' => $v['register_id'] ?? null,
+                'name' => trim($v['name']),
+                'role' => $v['role'] ?? 'receipt',
+                'connection_type' => $connType,
+                'ip_address' => $v['ip_address'] ?? null,
+                'port' => $v['port'] ?? 9100,
+                'paper_width' => $v['paper_width'] ?? '80mm',
+                'station_name' => isset($v['station_name']) ? strtolower(trim($v['station_name'])) : null,
+                'is_default' => (bool) ($v['is_default'] ?? false),
+                'is_active' => (bool) ($v['is_active'] ?? true),
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+
+        });
 
         return response()->json([
             'status' => 'success',
@@ -490,7 +455,7 @@ class PosStoredValueAndHardwareController extends Controller
             $this->assertOwned('outlets', (int) $v['outlet_id'], $tid, 'Outlet');
         }
 
-        $supervisor = $this->verifySupervisorPin($tid, $v['pin'], $request);
+        $supervisor = TenantAuthorizationService::authorizedSupervisor($request, $v['pin'], $tid);
         $approved = $supervisor !== null;
         $now = now();
 
@@ -532,7 +497,7 @@ class PosStoredValueAndHardwareController extends Controller
             'reason' => ['required', 'string', 'max:400'],
         ]);
 
-        $supervisor = $this->verifySupervisorPin($tid, $v['pin'], $request);
+        $supervisor = TenantAuthorizationService::authorizedSupervisor($request, $v['pin'], $tid);
         if (! $supervisor) {
             DB::table('pos_supervisor_overrides')->insert([
                 'tenant_id' => $tid,
@@ -564,10 +529,11 @@ class PosStoredValueAndHardwareController extends Controller
                 return ['error' => 'Sale not found.', 'status' => 404];
             }
 
-            if ($sale->status === 'voided') {
-                return ['error' => 'Sale is already voided.', 'status' => 422];
+            if ($sale->status !== 'completed') {
+                return ['error' => 'Only completed sales can be voided.', 'status' => 422];
             }
 
+            app(SaleVoid::class)->reverse($sale, $request->user(), $v['reason']);
             $now = now();
             DB::table('sales')
                 ->where('id', $id)
@@ -721,6 +687,7 @@ class PosStoredValueAndHardwareController extends Controller
     {
         $tid = $this->tenantInt($request);
         $v = $request->validate([
+            'idempotency_key' => ['required', 'string', 'max:100'],
             'customer_id' => ['required', 'integer'],
             'points' => ['required', 'integer', 'min:1'],
             'sale_id' => ['nullable', 'integer'],
@@ -732,6 +699,7 @@ class PosStoredValueAndHardwareController extends Controller
         }
 
         $settings = $this->getLoyaltySettings($tid);
+        abort_unless($settings->is_active, 422, 'Loyalty redemption is disabled.');
         $pointsToRedeem = (int) $v['points'];
         if ($pointsToRedeem < (int) $settings->min_redeem_points) {
             return response()->json([
@@ -742,7 +710,7 @@ class PosStoredValueAndHardwareController extends Controller
 
         $userId = $request->user()?->id;
 
-        $result = DB::transaction(function () use ($tid, $v, $pointsToRedeem, $settings, $userId) {
+        $result = Redemption::apply($tid, $userId, 'loyalty', $v, function () use ($tid, $v, $pointsToRedeem, $settings, $userId) {
             $customer = DB::table('customers')
                 ->where('id', (int) $v['customer_id'])
                 ->where('tenant_id', $tid)
@@ -753,6 +721,9 @@ class PosStoredValueAndHardwareController extends Controller
                 return ['error' => 'Customer not found.', 'status' => 404];
             }
 
+            if (! $customer->is_active) {
+                return ['error' => 'Customer is inactive.', 'status' => 422];
+            }
             $currentPoints = (int) ($customer->loyalty_points ?? 0);
             if ($pointsToRedeem > $currentPoints) {
                 return ['error' => 'Insufficient loyalty points.', 'status' => 422];
