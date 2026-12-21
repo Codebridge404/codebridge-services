@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-21
+ * Task: QA-CONSOLIDATE-DUPLICATES - Remove unused duplicate /receipts/* and /refunds/process aliases
+ */
+
 use App\Http\Controllers\Api\V1\CartController;
 use App\Http\Controllers\Api\V1\CheckoutController;
 use App\Http\Controllers\Api\V1\KdsController;
@@ -34,12 +40,9 @@ Route::middleware(['auth:sanctum', 'module:pos'])->group(function () {
         Route::get('/sales/{id}/receipt', [ReceiptController::class, 'show']);
         Route::get('/sales/{id}/receipt/html', [ReceiptController::class, 'html']);
         Route::post('/sales/{id}/send-receipt', [ReceiptController::class, 'sendDigitalReceipt']);
-        Route::get('/receipts/{id}', [ReceiptController::class, 'show']);
-        Route::post('/receipts/{id}/digital', [ReceiptController::class, 'sendDigitalReceipt']);
         Route::post('/sales/{id}/return-quote', [RefundController::class, 'returnQuote']);
         Route::post('/sales/{id}/refund', [RefundController::class, 'refund']);
         Route::post('/refunds', [RefundController::class, 'store']);
-        Route::post('/refunds/process', [RefundController::class, 'store']);
         Route::get('/refunds', [RefundController::class, 'index']);
 
         Route::get('/kds/tickets', [KdsController::class, 'index']);

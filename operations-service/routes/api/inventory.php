@@ -2,8 +2,8 @@
 
 /**
  * Author: Antigravity Team
- * Date: 2026-12-18
- * Task: Inventory-Phases-1-5 - Complete Inventory & Supply Chain Routes with Tiered RBAC
+ * Date: 2026-12-21
+ * Task: QA-CONSOLIDATE-DUPLICATES - Remove unused /inventory/nearby-outlets alias
  */
 
 use App\Http\Controllers\Api\V1\Inventory\InventoryAnalyticsCostingController;
@@ -24,7 +24,6 @@ Route::middleware(['auth:sanctum', 'module:inventory'])->group(function () use (
     // Existing + New Read-Tier Routes
     Route::middleware($readRoles)->group(function () {
         Route::get('/inventory/balances', [InventoryController::class, 'balances']);
-        Route::get('/inventory/nearby-outlets', [InventoryController::class, 'crossOutletStock']);
         Route::get('/inventory/cross-outlet-stock', [InventoryController::class, 'crossOutletStock']);
         Route::get('/inventory/movements', [InventoryController::class, 'movements']);
         Route::get('/inventory/expired', [InventoryController::class, 'expired']);

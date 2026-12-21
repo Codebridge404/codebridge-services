@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-21
+ * Task: QA-CONSOLIDATE-DUPLICATES - Remove unused KHQR webhook alias routes
+ */
+
 use App\Http\Controllers\Api\V1\PaymentController;
 use App\Http\Controllers\Api\V1\ReconciliationController;
 use Illuminate\Support\Facades\Route;
@@ -10,8 +16,6 @@ use Illuminate\Support\Facades\Route;
 |--------------------------------------------------------------------------
 */
 Route::post('/payments/khqr-webhook', [PaymentController::class, 'khqrWebhook'])->middleware('throttle:60,1');
-Route::post('/payments/callback', [PaymentController::class, 'khqrWebhook'])->middleware('throttle:60,1');
-Route::post('/pos/payments/khqr-webhook', [PaymentController::class, 'khqrWebhook'])->middleware('throttle:60,1');
 Route::post('/payment-callbacks/bakong', [PaymentController::class, 'khqrWebhook'])->middleware('throttle:60,1');
 Route::post('/payment-callbacks/aba', [PaymentController::class, 'abaCallback'])->middleware('throttle:60,1');
 
