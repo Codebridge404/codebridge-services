@@ -726,6 +726,17 @@ class UserController extends Controller
         return response()->json(['status' => 'success', 'message' => 'User password reset successfully.']);
     }
 
+    public function verifyWaitstaff(Request $request, int $id)
+    {
+        $tenantId = $request->user()->tenant_id;
+        abort_unless($tenantId && (string) $tenantId === $request->header('X-Tenant-Id'), 403);
+        $active = DB::table('tenant_users as tu')->join('users as u', 'tu.user_id', '=', 'u.id')
+            ->where('tu.tenant_id', $tenantId)->where('tu.status', 'active')
+            ->where('u.id', $id)->where('u.is_active', true)->exists();
+
+        return response()->json(['valid' => $active]);
+    }
+
     public function verifyPin(VerifyPinRequest $request)
     {
         $validated = $request->validated();
@@ -766,7 +777,7 @@ class UserController extends Controller
         return response()->json([
             'status' => 'success',
             'message' => 'PIN authorized successfully.',
-            'data' => ['user_id' => $supervisor->id, 'user_name' => $supervisor->name, 'role' => $supervisor->role],
+            'data' => ['tenant_id' => $callerTenantId, 'user_id' => $supervisor->id, 'user_name' => $supervisor->name, 'role' => $supervisor->role],
         ]);
     }
 

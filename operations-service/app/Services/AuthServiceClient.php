@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -16,12 +17,18 @@ use Illuminate\Support\Facades\Log;
  * [BD-0107] Inter-Service HTTP Client & Tenant Token Validator Service
  *
  * @ticket BD-0107
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Services/AuthServiceClient.php
+ *
  * @related-model Illuminate\Support\Facades\Http, auth-service endpoints
+ *
  * @entry-point AuthServiceClient::validateToken(), getTenantQuota(), verifyUser()
+ *
  * @routes
  *  - Service Layer: App\Services\AuthServiceClient
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -34,7 +41,9 @@ use Illuminate\Support\Facades\Log;
 class AuthServiceClient
 {
     protected string $baseUrl;
+
     protected int $timeout;
+
     protected ?string $appKey;
 
     public function __construct()
@@ -77,15 +86,16 @@ class AuthServiceClient
 
         $tenantKey = $tenantScope !== null ? sha1($tenantScope) : 'default';
         $appKeyFp = $effectiveAppKey !== null ? substr(hash('sha256', $effectiveAppKey), 0, 16) : 'none';
-        $cacheKey = 'authz_ctx:' . hash('sha256', $token) . ':' . $tenantKey . ':' . $appKeyFp;
+        $cacheKey = 'authz_ctx:'.hash('sha256', $token).':'.$tenantKey.':'.$appKeyFp;
 
         if ($effectiveTtl > 0) {
             $cached = Cache::get($cacheKey);
-            if (is_array($cached) && !empty($cached['authorized'])) {
+            if (is_array($cached) && ! empty($cached['authorized'])) {
                 if ($jwtPayload !== null && isset($jwtPayload['exp']) && (int) $jwtPayload['exp'] <= time()) {
                     Cache::forget($cacheKey);
                 } elseif ($revocationFailure = $this->checkLocalRevocation($jwtPayload)) {
                     Cache::forget($cacheKey);
+
                     return $revocationFailure;
                 } else {
                     return $cached;
@@ -115,6 +125,7 @@ class AuthServiceClient
             if ($response->successful() && $response->json('authorized') === true) {
                 if ($revocationFailure = $this->checkLocalRevocation($jwtPayload)) {
                     Cache::forget($cacheKey);
+
                     return $revocationFailure;
                 }
 
@@ -144,10 +155,12 @@ class AuthServiceClient
             }
 
             Log::warning("AuthServiceClient: authorize-context returned server status {$response->status()}");
+
             return null;
         } catch (\Throwable $e) {
             Cache::forget($cacheKey);
             Log::warning("AuthServiceClient: authorize-context request failed: {$e->getMessage()}");
+
             return null;
         }
     }
@@ -180,6 +193,7 @@ class AuthServiceClient
         }
 
         $payload = json_decode($decoded, true);
+
         return is_array($payload) ? $payload : null;
     }
 
@@ -257,7 +271,7 @@ class AuthServiceClient
         return null;
     }
 
-    protected function safeRevocationGet(\Illuminate\Contracts\Cache\Repository $store, string $key): mixed
+    protected function safeRevocationGet(Repository $store, string $key): mixed
     {
         try {
             return $store->get($key);
@@ -266,7 +280,7 @@ class AuthServiceClient
         }
     }
 
-    protected function getMaxNumericRevocationValue(string $key, ?\Illuminate\Contracts\Cache\Repository $revocationCache): ?int
+    protected function getMaxNumericRevocationValue(string $key, ?Repository $revocationCache): ?int
     {
         $local = Cache::get($key);
         $remote = $revocationCache ? $this->safeRevocationGet($revocationCache, $key) : null;
@@ -298,7 +312,7 @@ class AuthServiceClient
         // Fast-path: Stateless cryptographic JWT verification
         if (substr_count($token, '.') === 2) {
             $claims = app(JwtService::class)->verify($token);
-            if ($claims && !empty($claims['sub'])) {
+            if ($claims && ! empty($claims['sub'])) {
                 return [
                     'id' => (int) $claims['sub'],
                     'name' => $claims['name'] ?? 'User',
@@ -313,7 +327,7 @@ class AuthServiceClient
 
         // Fallback: HTTP call to Auth Service authorize-context
         $contract = $this->authorizeContext($token, $requestedTenantId, $appKey);
-        if ($contract !== null && !empty($contract['authorized'])) {
+        if ($contract !== null && ! empty($contract['authorized'])) {
             return $contract['data'] ?? null;
         }
 
@@ -323,37 +337,43 @@ class AuthServiceClient
     /**
      * Verify a 4-digit supervisor PIN for high-risk POS operations
      */
-    public function verifySupervisorPin(
-        string $pin,
-        ?string $token = null,
-        ?string $appKey = null,
-        ?string $tenantId = null
-    ): bool {
+    public function verifySupervisorPin(string $pin, ?string $token = null, ?string $appKey = null, ?string $tenantId = null): bool
+    {
+        return $this->supervisorIdentity($pin, $token, $appKey, $tenantId) !== null;
+    }
+
+    public function supervisorIdentity(string $pin, ?string $token, ?string $appKey, ?string $tenantId): ?object
+    {
+        if (! $token || ! $tenantId) {
+            return null;
+        }
         try {
-            $request = Http::timeout($this->timeout)->acceptJson();
-
-            if ($token) {
-                $request = $request->withToken($token);
+            $response = Http::timeout($this->timeout)->acceptJson()->withToken($token)
+                ->withHeaders(['X-App-Key' => $appKey ?: $this->appKey, 'X-Tenant-Id' => $tenantId])
+                ->post("{$this->baseUrl}/auth/verify-pin", ['pin_code' => $pin]);
+            if ($response->successful() && $response->json('status') === 'success'
+                && (string) $response->json('data.tenant_id') === $tenantId && $response->json('data.user_id')) {
+                return (object) ['id' => (int) $response->json('data.user_id'), 'name' => $response->json('data.user_name')];
             }
+        } catch (\Throwable) {
+            Log::warning('Supervisor verification unavailable.');
+        }
 
-            $effectiveAppKey = ($appKey !== null && trim($appKey) !== '')
-                ? trim($appKey)
-                : $this->appKey;
-            if ($effectiveAppKey !== null) {
-                $request = $request->withHeaders(['X-App-Key' => $effectiveAppKey]);
-            }
+        return null;
+    }
 
-            if ($tenantId !== null && trim($tenantId) !== '') {
-                $request = $request->withHeaders(['X-Tenant-Id' => trim($tenantId)]);
-            }
+    public function activeWaitstaff(int $id, int $tenant, ?string $token, ?string $appKey): bool
+    {
+        if (! $token) {
+            return false;
+        }
+        try {
+            $response = Http::timeout($this->timeout)->acceptJson()->withToken($token)
+                ->withHeaders(['X-App-Key' => $appKey ?: $this->appKey, 'X-Tenant-Id' => (string) $tenant])
+                ->get("{$this->baseUrl}/auth/waitstaff/{$id}/active");
 
-            $response = $request->post("{$this->baseUrl}/auth/verify-pin", [
-                'pin_code' => $pin,
-            ]);
-
-            return $response->successful() && ($response->json('status') === 'success' || $response->json('valid') === true);
-        } catch (\Throwable $e) {
-            Log::error("AuthServiceClient: supervisor PIN verification error: {$e->getMessage()}");
+            return $response->successful() && $response->json('valid') === true;
+        } catch (\Throwable) {
             return false;
         }
     }
@@ -374,6 +394,7 @@ class AuthServiceClient
             return $response->successful() ? ($response->json('data') ?? $response->json()) : null;
         } catch (\Throwable $e) {
             Log::warning("AuthServiceClient: failed to fetch outlet {$outletId}: {$e->getMessage()}");
+
             return null;
         }
     }
@@ -398,6 +419,7 @@ class AuthServiceClient
             return $response->successful();
         } catch (\Throwable $e) {
             Log::info("AuthServiceClient: event {$eventName} dispatched asynchronously / logged: {$e->getMessage()}");
+
             return false;
         }
     }

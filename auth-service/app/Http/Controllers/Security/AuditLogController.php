@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Security;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\AuditLog\AuditLogResource;
+use App\Models\Security\AuditLog;
+use App\Services\UserAuthorizationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -11,14 +13,20 @@ use Illuminate\Support\Facades\DB;
  * [BD-0061] Security & Audit Trail Log Inspection Engine
  *
  * @ticket BD-0061
+ *
  * @component auth-service
+ *
  * @file codebridge-services/auth-service/app/Http/Controllers/Api/V1/AuditLogController.php
+ *
  * @related-model DB table audit_logs, App\Models\Auth\User
+ *
  * @entry-point AuditLogController::index(), show(), export()
+ *
  * @routes
  *  - GET  /api/v1/audit-logs
  *  - GET  /api/v1/audit-logs/{id}
  *  - GET  /api/v1/audit-logs/export
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -41,11 +49,11 @@ class AuditLogController extends Controller
         $query = DB::table('audit_logs as a')
             ->leftJoin('users as u', 'a.user_id', '=', 'u.id');
 
-        if ($user && !\App\Services\UserAuthorizationService::hasPlatformSuperAdminRole($user) && !empty($user->tenant_id)) {
+        if ($user && ! UserAuthorizationService::hasPlatformSuperAdminRole($user) && ! empty($user->tenant_id)) {
             $query->where('a.tenant_id', $user->tenant_id);
         }
 
-        if (!empty($module) && $module !== 'all') {
+        if (! empty($module) && $module !== 'all') {
             $query->where('a.module', $module);
         }
 
@@ -63,16 +71,17 @@ class AuditLogController extends Controller
     /**
      * Static Helper method to record audit events across services
      */
-    public static function log($userId, string $userName, string $action, string $module = 'system', ?string $ipAddress = null, $payload = null, ?int $tenantId = null)
+    public static function log($userId, string $userName, string $action, string $module = 'system', ?string $ipAddress = null, $payload = null, ?int $tenantId = null, bool $platform = false)
     {
-        return \App\Models\Security\AuditLog::record(
+        return AuditLog::record(
             action: $action,
             module: $module,
             userId: $userId,
             userName: $userName,
             tenantId: $tenantId,
             payload: is_array($payload) ? $payload : (is_string($payload) ? json_decode($payload, true) : null),
-            ipAddress: $ipAddress
+            ipAddress: $ipAddress,
+            platform: $platform
         );
     }
 }

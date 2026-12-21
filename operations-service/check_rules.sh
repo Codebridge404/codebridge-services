@@ -24,56 +24,53 @@ FAILED_RULES=0
 run_rule_check() {
     local RULE_NUM="$1"
     local RULE_NAME="$2"
-    local CMD="$3"
+    shift 2
 
     echo -e "${YELLOW}[Rule ${RULE_NUM}] Checking: ${RULE_NAME}...${NC}"
-    
-    if eval "${CMD}" > /dev/null 2>&1; then
+
+    if "$@"; then
         echo -e "  ${GREEN}✔ PASS${NC} - ${RULE_NAME}\n"
     else
         echo -e "  ${RED}✘ FAIL${NC} - ${RULE_NAME}\n"
-        echo -e "${RED}Detailed error output:${NC}"
-        eval "${CMD}" || true
-        echo ""
         FAILED_RULES=$((FAILED_RULES + 1))
     fi
 }
 
 # 1. Unit Testing
 run_rule_check "1" "Unit Testing (Currency Math, Logic & Domain Models)" \
-    "php artisan test --filter=ExchangeRateUnitTest,ExampleTest"
+    php artisan test --fail-on-empty-test-suite --testsuite=Unit
 
 # 2. Functional & API Testing
 run_rule_check "2" "Functional & API Testing (Catalog, Sales, Finance & Inventory)" \
-    "php artisan test --filter=CatalogAndOperationsApiTest,CatalogTest,SalesTest,FinanceTest,InventoryTest"
+    php artisan test --fail-on-empty-test-suite --filter='CatalogAndOperationsApiTest|PosEnterpriseSuiteTest|CatalogTest|SalesTest|FinanceTest|InventoryTest'
 
 # 3. Validation Testing
 run_rule_check "3" "Input Validation Testing (Rejection of Malformed / Missing Inputs)" \
-    "php artisan test --filter=OperationsInputValidationTest,InputValidationSecurityTest"
+    php artisan test --fail-on-empty-test-suite --filter='OperationsInputValidationTest|InputValidationSecurityTest'
 
 # 4. Authentication Testing
 run_rule_check "4" "Authentication Testing (Stateless JWT Verification & Forgery Defense)" \
-    "php artisan test --filter=OperationsAuthenticationTest,JwtAuthenticationTest"
+    php artisan test --fail-on-empty-test-suite --filter='OperationsAuthenticationTest|JwtAuthenticationTest'
 
 # 5. Shift & Operational Workflow Testing
 run_rule_check "5" "Operational Testing (Full Shift Lifecycle, Movements, PIN & Variance Alerts)" \
-    "php artisan test --filter=ShiftWorkflowTest,ShiftsTest,ShiftVarianceNotificationTest,PaymentsTest"
+    php artisan test --fail-on-empty-test-suite --filter='ShiftWorkflowTest|ShiftsTest|ShiftVarianceNotificationTest|PaymentsTest'
 
 # 6. Offline POS Conflict & Idempotency Testing
 run_rule_check "6" "Offline POS Sync Testing (Stock Collision Resolution & Idempotency)" \
-    "php artisan test --filter=OfflineSyncConflictTest"
+    php artisan test --fail-on-empty-test-suite --filter='OfflineSyncConflictTest'
 
 # 7. Exchange Rate & Financial Integration Testing
 run_rule_check "7" "Financial Integration Testing (NBC Exchange Rates & Currency Conversion)" \
-    "php artisan test --filter=ExchangeRateTest"
+    php artisan test --fail-on-empty-test-suite --filter='ExchangeRateTest'
 
 # 8. Dependency Security Audit
 run_rule_check "8" "Dependency Security Audit (composer audit = 0 vulnerabilities)" \
-    "composer audit"
+    composer audit
 
 # 9. Full Test Suite Regression Gate
 run_rule_check "9" "Complete Regression Suite (All Feature & Unit Tests)" \
-    "php artisan test"
+    php artisan test --fail-on-empty-test-suite
 
 # Summary
 echo -e "${BLUE}${BOLD}==============================================================================${NC}"

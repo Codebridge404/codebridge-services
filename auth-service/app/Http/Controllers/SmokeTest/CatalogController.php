@@ -40,8 +40,8 @@ final class CatalogController extends SmokeController
         if ($env = $request->validated('environment')) {
             $query->whereJsonContains('environments', $env);
         }
-        if ($search = $request->validated('search')) {
-            $query->whereAny(['title', 'module', 'code'], 'like', "%$search%");
+        if (($search = $request->validated('search')) !== null) {
+            $this->searchColumns($query, ['title', 'module', 'code'], $search);
         }
 
         return $this->respond($query->paginate($request->integer('per_page', 25)));
@@ -50,8 +50,8 @@ final class CatalogController extends SmokeController
     public function suites(SmokeRequest $request)
     {
         $query = SmokeSuite::with('cases:id')->orderBy('name');
-        if ($search = $request->validated('search')) {
-            $query->where('name', 'like', "%$search%");
+        if (($search = $request->validated('search')) !== null) {
+            $this->searchColumns($query, ['name'], $search);
         }
 
         return $this->respond($query->paginate($request->integer('per_page', 25))->through(
@@ -111,11 +111,17 @@ final class CatalogController extends SmokeController
             $suite = $id ? SmokeSuite::lockForUpdate()->findOrFail($id) : new SmokeSuite;
             if ($id) {
                 $this->workflow->checkVersion($suite, $request->integer('version'));
-                $suite->version++;
             }
             $suite->fill($request->safe()->only('name'));
+            $ids = $request->validated('case_ids');
+            if ($id) {
+                $changed = $ids && collect($ids)->map(fn ($value) => (int) $value)->sort()->values()->all()
+                    !== $suite->cases()->withTrashed()->orderBy('smoke_test_cases.id')->pluck('smoke_test_cases.id')->all();
+                abort_unless($suite->isDirty() || $changed, 409, 'No suite change to save.');
+                $suite->version++;
+            }
             $suite->save();
-            if ($ids = $request->validated('case_ids')) {
+            if ($ids) {
                 if (SmokeCase::whereKey($ids)->lockForUpdate()->get(['id'])->count() !== count($ids)) {
                     throw ValidationException::withMessages(['case_ids' => 'Use only active cases.']);
                 }

@@ -12,6 +12,10 @@ use App\Console\Commands\RunAllTenantsBackupCommand;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Security\AuditLogController;
 use App\Models\Billing\PaymentProviderAccount;
+use App\Models\Billing\SubscriptionPayment;
+use App\Models\Organization\TenantSubscription;
+use App\Services\Billing\PlatformSubscriptionPaymentService;
+use App\Support\SchemaGuard;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,6 +26,8 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class SuperAdminPlatformController extends Controller
 {
@@ -36,6 +42,21 @@ class SuperAdminPlatformController extends Controller
     // BE #14: Platform Payment Gateway Integration (payment_provider_accounts)
     // -------------------------------------------------------------------------
 
+    private function validateGatewayUrl(string $provider, string $url): void
+    {
+        $hosts = match ($provider) {
+            'stripe' => ['api.stripe.com'],
+            'bakong_khqr' => ['api-bakong.nbc.gov.kh', 'sit-api-bakong.nbc.gov.kh'],
+            default => [],
+        };
+        $parts = parse_url($url);
+        if (($parts['scheme'] ?? '') !== 'https' || ! in_array(strtolower($parts['host'] ?? ''), $hosts, true)
+            || ($parts['port'] ?? 443) !== 443 || isset($parts['user']) || isset($parts['pass'])
+            || isset($parts['fragment']) || isset($parts['query']) || str_contains($url, '\\')) {
+            throw ValidationException::withMessages(['api_base_url' => 'Use the HTTPS API host for this provider.']);
+        }
+    }
+
     private function formatMaskedGateway(PaymentProviderAccount $account): array
     {
         return [
@@ -49,8 +70,8 @@ class SuperAdminPlatformController extends Controller
             'is_active' => (bool) $account->is_active,
             'has_api_key' => filled($account->api_key_encrypted),
             'api_key_masked' => filled($account->api_key_encrypted) ? '••••••••' : null,
-            'has_webhook_secret' => filled($account->rsa_private_key_encrypted),
-            'webhook_secret_masked' => filled($account->rsa_private_key_encrypted) ? '••••••••' : null,
+            'has_webhook_secret' => filled($account->webhook_secret_encrypted),
+            'webhook_secret_masked' => filled($account->webhook_secret_encrypted) ? '••••••••' : null,
             'has_rsa_public_key' => filled($account->rsa_public_key),
             'created_at' => $account->created_at?->toIso8601String(),
             'updated_at' => $account->updated_at?->toIso8601String(),
@@ -91,6 +112,7 @@ class SuperAdminPlatformController extends Controller
             'is_active' => ['sometimes', 'boolean'],
         ]);
 
+        $this->validateGatewayUrl($validated['provider'], $validated['api_base_url']);
         $account = PaymentProviderAccount::create([
             'uuid' => (string) Str::uuid(),
             'name' => $validated['name'],
@@ -100,7 +122,7 @@ class SuperAdminPlatformController extends Controller
             'api_base_url' => $validated['api_base_url'],
             'api_key_encrypted' => Crypt::encryptString($validated['api_key']),
             'rsa_public_key' => $validated['rsa_public_key'] ?? null,
-            'rsa_private_key_encrypted' => ! empty($validated['webhook_secret'])
+            'webhook_secret_encrypted' => ! empty($validated['webhook_secret'])
                 ? Crypt::encryptString($validated['webhook_secret'])
                 : null,
             'is_active' => (bool) ($validated['is_active'] ?? true),
@@ -118,7 +140,8 @@ class SuperAdminPlatformController extends Controller
                 'gateway_uuid' => $account->uuid,
                 'provider' => $account->provider,
                 'environment' => $account->environment,
-            ]
+            ],
+            platform: true
         );
 
         return response()->json([
@@ -131,20 +154,11 @@ class SuperAdminPlatformController extends Controller
     /**
      * PUT /api/v1/super-admin/gateways[/{id}]
      */
-    public function updateGateway(Request $request, ?string $id = null): JsonResponse
+    public function updateGateway(Request $request, string $id): JsonResponse
     {
-        $identifier = $id ?? (string) ($request->input('id') ?? $request->input('uuid') ?? '');
-        $account = null;
-
-        if ($identifier !== '') {
-            $account = ctype_digit($identifier)
-                ? PaymentProviderAccount::find((int) $identifier)
-                : PaymentProviderAccount::where('uuid', $identifier)->first();
-        } elseif ($request->filled('provider')) {
-            $account = PaymentProviderAccount::where('provider', strtolower((string) $request->input('provider')))
-                ->orderByDesc('id')
-                ->first();
-        }
+        $account = ctype_digit($id)
+            ? PaymentProviderAccount::find((int) $id)
+            : PaymentProviderAccount::where('uuid', $id)->first();
 
         if (! $account) {
             return response()->json([
@@ -165,6 +179,7 @@ class SuperAdminPlatformController extends Controller
             'is_active' => ['sometimes', 'boolean'],
         ]);
 
+        $this->validateGatewayUrl($validated['provider'] ?? $account->provider, $validated['api_base_url'] ?? $account->api_base_url);
         $changedFields = array_keys($validated);
         $updates = [];
 
@@ -180,7 +195,7 @@ class SuperAdminPlatformController extends Controller
             $updates['api_key_encrypted'] = Crypt::encryptString($validated['api_key']);
         }
         if (array_key_exists('webhook_secret', $validated) && ! empty($validated['webhook_secret'])) {
-            $updates['rsa_private_key_encrypted'] = Crypt::encryptString($validated['webhook_secret']);
+            $updates['webhook_secret_encrypted'] = Crypt::encryptString($validated['webhook_secret']);
         }
 
         $account->update($updates);
@@ -197,7 +212,8 @@ class SuperAdminPlatformController extends Controller
                 'gateway_uuid' => $account->uuid,
                 'provider' => $account->provider,
                 'fields' => $changedFields,
-            ]
+            ],
+            platform: true
         );
 
         return response()->json([
@@ -218,76 +234,80 @@ class SuperAdminPlatformController extends Controller
     {
         $cutoff = now()->subDays(30);
 
-        $activeSubs = DB::table('tenant_subscriptions')
-            ->where('status', 'active')
-            ->select(['id', 'agreed_price', 'price', 'billing_cycle', 'currency'])
-            ->get();
-
-        $mrr = 0.0;
-        foreach ($activeSubs as $sub) {
-            $baseAmount = (float) ($sub->agreed_price !== null ? $sub->agreed_price : ($sub->price ?? 0));
-            $cycle = strtolower((string) ($sub->billing_cycle ?? 'monthly'));
-            $monthly = match ($cycle) {
-                'yearly', 'annual' => $baseAmount / 12.0,
-                'quarterly' => $baseAmount / 3.0,
-                'weekly' => $baseAmount * 4.3333,
-                default => $baseAmount,
+        // Keep currencies separate. No authoritative platform exchange rate is available.
+        $amounts = [];
+        $subscribers = [];
+        $unknownCycles = 0;
+        foreach (DB::table('tenant_subscriptions')->where('status', 'active')->cursor() as $sub) {
+            $ccy = strtoupper($sub->currency);
+            $amounts[$ccy] ??= [];
+            $subscribers[$ccy][$sub->tenant_id] = true;
+            $price = (float) $sub->agreed_price ?: (float) $sub->price;
+            $monthly = match (strtolower($sub->billing_cycle)) {
+                'monthly' => $price,
+                'yearly', 'annual' => $price / 12,
+                'quarterly' => $price / 3,
+                'weekly' => $price * 52 / 12,
+                default => null,
             };
-            $mrr += $monthly;
+            if ($monthly === null) {
+                $unknownCycles++;
+
+                continue;
+            }
+            $amounts[$ccy]['mrr'] = ($amounts[$ccy]['mrr'] ?? 0) + $monthly;
         }
-
-        $mrr = round($mrr, 2);
-        $activeSubscribers = $activeSubs->count();
-        $arr = round($mrr * 12.0, 2);
-        $arpu = $activeSubscribers > 0 ? round($mrr / $activeSubscribers, 2) : 0.0;
-
-        $trialSubscribers = DB::table('tenant_subscriptions')
-            ->where('status', 'trial')
-            ->count();
-
-        $churnedSubscribers = DB::table('tenant_subscriptions')
-            ->whereIn('status', ['cancelled', 'expired'])
-            ->where(function ($query) use ($cutoff) {
-                $query->where('cancelled_at', '>=', $cutoff)
-                    ->orWhere(function ($inner) use ($cutoff) {
-                        $inner->whereNull('cancelled_at')
-                            ->where('updated_at', '>=', $cutoff);
-                    });
-            })
-            ->count();
-
+        foreach (DB::table('subscription_payments')->whereIn('status', ['paid', 'completed'])->where('paid_at', '>=', $cutoff)
+            ->selectRaw('COALESCE(paid_currency, expected_currency) AS currency, SUM(COALESCE(paid_amount, expected_amount)) AS amount')
+            ->groupByRaw('COALESCE(paid_currency, expected_currency)')->get() as $payment) {
+            $amounts[strtoupper($payment->currency)]['total_collected_30d'] = round($payment->amount, 2);
+        }
+        foreach (DB::table('subscription_payments')->whereIn('status', self::REVIEWABLE_PAYMENT_STATUSES)
+            ->groupBy('expected_currency')->selectRaw('expected_currency, SUM(expected_amount) AS amount')->get() as $payment) {
+            $amounts[strtoupper($payment->expected_currency)]['pending_orders_amount'] = round($payment->amount, 2);
+        }
+        $currency = isset($amounts['USD']) ? 'USD' : (array_key_first($amounts) ?? 'USD');
+        $amounts[$currency] ??= [];
+        foreach ($amounts as $code => $values) {
+            $mrr = $values['mrr'] ?? 0;
+            $count = count($subscribers[$code] ?? []);
+            $amounts[$code] = ['mrr' => round($mrr, 2), 'arr' => round($mrr * 12, 2),
+                'arpu' => $count ? round($mrr / $count, 2) : 0, 'active_subscribers' => $count]
+                + $values + ['pending_orders_amount' => 0, 'total_collected_30d' => 0];
+        }
+        $activeSubscribers = DB::table('tenant_subscriptions')->where('status', 'active')->distinct()->count('tenant_id');
+        $trialSubscribers = DB::table('tenant_subscriptions')->where('status', 'trial')->distinct()->count('tenant_id');
+        $churnedSubscribers = DB::table('tenant_subscriptions as old')
+            ->whereIn('old.status', ['cancelled', 'expired'])
+            ->whereRaw('COALESCE(old.cancelled_at, old.expires_at, old.updated_at) BETWEEN ? AND ?', [$cutoff, now()])
+            ->whereNotExists(fn ($q) => $q->from('tenant_subscriptions as current_sub')
+                ->whereColumn('current_sub.tenant_id', 'old.tenant_id')
+                ->whereIn('current_sub.status', ['active', 'trial', 'past_due']))
+            ->where(function ($q) {
+                $q->whereExists(fn ($paid) => $paid->from('subscription_payments as p')
+                    ->whereColumn('p.tenant_subscription_id', 'old.id')->whereIn('p.status', ['paid', 'completed']))
+                    ->orWhere(fn ($legacy) => $legacy->whereNull('old.trial_ends_at')
+                        ->whereRaw('COALESCE(NULLIF(old.agreed_price, 0), old.price, 0) > 0'));
+            })->distinct()->count('old.tenant_id');
         $denominator = $activeSubscribers + $churnedSubscribers;
-        $churnRatePct = $denominator > 0 ? round(($churnedSubscribers / $denominator) * 100.0, 2) : 0.0;
-
-        $paidRows = DB::table('subscription_payments')
-            ->whereIn('status', ['paid', 'completed'])
-            ->where('paid_at', '>=', $cutoff)
-            ->select(['paid_amount', 'expected_amount'])
-            ->get();
-
-        $totalCollected30d = 0.0;
-        foreach ($paidRows as $row) {
-            $totalCollected30d += (float) ($row->paid_amount !== null ? $row->paid_amount : ($row->expected_amount ?? 0));
-        }
-        $totalCollected30d = round($totalCollected30d, 2);
-
-        $pendingOrdersAmount = round((float) DB::table('subscription_payments')
-            ->whereIn('status', self::REVIEWABLE_PAYMENT_STATUSES)
-            ->sum('expected_amount'), 2);
+        $churnRatePct = $denominator ? round(100 * $churnedSubscribers / $denominator, 2) : 0;
+        $totals = $amounts[$currency];
 
         return response()->json([
             'success' => true,
             'data' => [
-                'mrr' => $mrr,
-                'arr' => $arr,
-                'arpu' => $arpu,
+                'mrr' => $totals['mrr'],
+                'arr' => $totals['arr'],
+                'arpu' => $totals['arpu'],
                 'active_subscribers' => $activeSubscribers,
                 'trial_subscribers' => $trialSubscribers,
                 'churned_subscribers' => $churnedSubscribers,
                 'churn_rate_pct' => $churnRatePct,
-                'total_collected_30d' => $totalCollected30d,
-                'pending_orders_amount' => $pendingOrdersAmount,
-                'currency' => 'USD',
+                'total_collected_30d' => $totals['total_collected_30d'],
+                'pending_orders_amount' => $totals['pending_orders_amount'],
+                'currency' => $currency,
+                'by_currency' => $amounts,
+                'unknown_billing_cycles' => $unknownCycles,
             ],
         ]);
     }
@@ -331,6 +351,15 @@ class SuperAdminPlatformController extends Controller
                 ->pluck('last_login', 'tenant_id')
             : collect();
 
+        // A personal token without a tenant binding cannot prove workspace activity.
+        if (Schema::hasColumn('personal_access_tokens', 'tenant_id') && Schema::hasTable('tenant_users')) {
+            $fallback = DB::table('personal_access_tokens as pat')
+                ->join('tenant_users as tu', fn ($join) => $join->on('pat.tokenable_id', 'tu.user_id')->on('pat.tenant_id', 'tu.tenant_id'))
+                ->where('tu.status', 'active')->whereIn('pat.tokenable_type', ['App\\Models\\Auth\\User', 'App\\Models\\User', 'user'])
+                ->groupBy('tu.tenant_id')->selectRaw('tu.tenant_id, MAX(pat.last_used_at) as last_login')->pluck('last_login', 'tenant_id');
+            $lastLoginByTenant = $lastLoginByTenant->union($fallback);
+        }
+
         $failedPaymentsByTenant = (Schema::hasTable('subscription_payments') && Schema::hasTable('tenant_subscriptions'))
             ? DB::table('subscription_payments as sp')
                 ->join('tenant_subscriptions as ts', 'sp.tenant_subscription_id', '=', 'ts.id')
@@ -342,9 +371,8 @@ class SuperAdminPlatformController extends Controller
             : collect();
 
         $latestSubsByTenant = Schema::hasTable('tenant_subscriptions')
-            ? DB::table('tenant_subscriptions')
-                ->select(['id', 'tenant_id', 'plan_name', 'status', 'expires_at', 'billing_cycle'])
-                ->orderByDesc('id')
+            ? TenantSubscription::preferred()
+                ->select(['id', 'tenant_id', 'plan_name', 'status', 'expires_at', 'billing_cycle'])->toBase()
                 ->get()
                 ->unique('tenant_id')
                 ->keyBy('tenant_id')
@@ -364,13 +392,6 @@ class SuperAdminPlatformController extends Controller
             $sub = $latestSubsByTenant[$tid] ?? null;
 
             $lastLoginRaw = $lastLoginByTenant[$tid] ?? null;
-            if (! $lastLoginRaw && Schema::hasTable('personal_access_tokens') && Schema::hasTable('tenant_users')) {
-                $lastLoginRaw = DB::table('personal_access_tokens as pat')
-                    ->join('tenant_users as tu', 'pat.tokenable_id', '=', 'tu.user_id')
-                    ->where('tu.tenant_id', $tid)
-                    ->whereIn('pat.tokenable_type', ['App\\Models\\Auth\\User', 'App\\Models\\User', 'user'])
-                    ->max('pat.last_used_at');
-            }
             $lastLoginAt = $lastLoginRaw ? Carbon::parse($lastLoginRaw) : null;
 
             $score = 100;
@@ -483,7 +504,7 @@ class SuperAdminPlatformController extends Controller
 
     private function findOrderByIdentifier(string $identifier, bool $lock = false): ?object
     {
-        $query = DB::table('subscription_payments');
+        $query = SubscriptionPayment::query();
         if (ctype_digit($identifier)) {
             $query->where('id', (int) $identifier);
         } elseif (Str::isUuid($identifier)) {
@@ -593,85 +614,8 @@ class SuperAdminPlatformController extends Controller
                 ];
             }
 
-            $now = now();
-            DB::table('subscription_payments')
-                ->where('id', (int) $payment->id)
-                ->update([
-                    'status' => 'paid',
-                    'paid_amount' => $payment->paid_amount ?? $payment->expected_amount,
-                    'paid_currency' => $payment->paid_currency ?? $payment->expected_currency,
-                    'paid_at' => $now,
-                    'verified_at' => $now,
-                    'applied_at' => $now,
-                    'updated_at' => $now,
-                ]);
-
-            $sub = DB::table('tenant_subscriptions')
-                ->where('id', (int) $payment->tenant_subscription_id)
-                ->lockForUpdate()
-                ->first();
-
-            if ($sub) {
-                $existingExp = $sub->expires_at ? Carbon::parse($sub->expires_at) : null;
-                $cycle = strtolower((string) ($sub->billing_cycle ?? 'monthly'));
-                if (! $existingExp || $existingExp->isPast()) {
-                    $newExp = match ($cycle) {
-                        'yearly', 'annual' => $now->copy()->addYear(),
-                        'quarterly' => $now->copy()->addMonths(3),
-                        'weekly' => $now->copy()->addWeek(),
-                        default => $now->copy()->addMonth(),
-                    };
-                } else {
-                    $newExp = $existingExp;
-                }
-
-                DB::table('tenant_subscriptions')
-                    ->where('id', (int) $sub->id)
-                    ->update([
-                        'status' => 'active',
-                        'starts_at' => $sub->starts_at ?? $now,
-                        'expires_at' => $newExp,
-                        'updated_at' => $now,
-                    ]);
-
-                if (
-                    ! empty($sub->plan_id)
-                    && Schema::hasTable('subscription_plan_modules')
-                    && Schema::hasTable('tenant_modules')
-                ) {
-                    $moduleIds = DB::table('subscription_plan_modules')
-                        ->where('plan_id', (int) $sub->plan_id)
-                        ->pluck('module_id');
-
-                    foreach ($moduleIds as $moduleId) {
-                        DB::table('tenant_modules')->updateOrInsert(
-                            [
-                                'tenant_id' => (int) $sub->tenant_id,
-                                'module_id' => (string) $moduleId,
-                            ],
-                            [
-                                'is_active' => true,
-                                'activated_by' => $actor?->id,
-                                'activated_at' => $now,
-                                'updated_at' => $now,
-                                'created_at' => $now,
-                            ]
-                        );
-                    }
-                }
-
-                if (Schema::hasTable('subscription_billing_events')) {
-                    DB::table('subscription_billing_events')->insert([
-                        'tenant_subscription_id' => (int) $sub->id,
-                        'subscription_payment_id' => Schema::hasColumn('subscription_billing_events', 'subscription_payment_id') ? (int) $payment->id : null,
-                        'event_type' => 'manual_payment_approved',
-                        'old_values' => json_encode(['payment_status' => $currentStatus, 'subscription_status' => $sub->status]),
-                        'new_values' => json_encode(['payment_status' => 'paid', 'subscription_status' => 'active', 'expires_at' => $newExp->toIso8601String()]),
-                        'triggered_by' => $actor?->id,
-                        'created_at' => $now,
-                    ]);
-                }
-            }
+            $sub = app(PlatformSubscriptionPaymentService::class)
+                ->reviewOrder($payment, true, null, $actor->id);
 
             return [
                 'status' => 200,
@@ -733,34 +677,8 @@ class SuperAdminPlatformController extends Controller
                 ];
             }
 
-            $now = now();
-            $updateData = [
-                'status' => 'rejected',
-                'updated_at' => $now,
-            ];
-            if (Schema::hasColumn('subscription_payments', 'notes')) {
-                $updateData['notes'] = $validated['reason'];
-            }
-
-            DB::table('subscription_payments')
-                ->where('id', (int) $payment->id)
-                ->update($updateData);
-
-            $sub = DB::table('tenant_subscriptions')
-                ->where('id', (int) $payment->tenant_subscription_id)
-                ->first();
-
-            if ($sub && Schema::hasTable('subscription_billing_events')) {
-                DB::table('subscription_billing_events')->insert([
-                    'tenant_subscription_id' => (int) $sub->id,
-                    'subscription_payment_id' => Schema::hasColumn('subscription_billing_events', 'subscription_payment_id') ? (int) $payment->id : null,
-                    'event_type' => 'manual_payment_rejected',
-                    'old_values' => json_encode(['payment_status' => $currentStatus]),
-                    'new_values' => json_encode(['payment_status' => 'rejected', 'reason' => $validated['reason']]),
-                    'triggered_by' => $actor?->id,
-                    'created_at' => $now,
-                ]);
-            }
+            $sub = app(PlatformSubscriptionPaymentService::class)
+                ->reviewOrder($payment, false, $validated['reason'], $actor->id);
 
             return [
                 'status' => 200,
@@ -900,6 +818,8 @@ HTML;
 
         return response($html, 200, [
             'Content-Type' => 'text/html; charset=UTF-8',
+            'Cache-Control' => 'private, no-store',
+            'Content-Security-Policy' => "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             'X-Content-Type-Options' => 'nosniff',
         ]);
     }
@@ -981,7 +901,8 @@ HTML;
             'super_admin.feature_flag_created',
             'system',
             $request->ip(),
-            ['flag_id' => $id, 'key' => $flag['key'], 'is_enabled' => $flag['is_enabled']]
+            ['flag_id' => $id, 'key' => $flag['key'], 'is_enabled' => $flag['is_enabled']],
+            platform: true
         );
 
         return response()->json([
@@ -1036,7 +957,8 @@ HTML;
             'super_admin.feature_flag_updated',
             'system',
             $request->ip(),
-            ['flag_id' => $id, 'key' => $flag['key'], 'is_enabled' => $flag['is_enabled'], 'rollout_pct' => $flag['rollout_pct']]
+            ['flag_id' => $id, 'key' => $flag['key'], 'is_enabled' => $flag['is_enabled'], 'rollout_pct' => $flag['rollout_pct']],
+            platform: true
         );
 
         return response()->json([
@@ -1065,7 +987,8 @@ HTML;
             'super_admin.feature_flag_deleted',
             'system',
             $request->ip(),
-            ['flag_id' => $id, 'key' => $existing->key]
+            ['flag_id' => $id, 'key' => $existing->key],
+            platform: true
         );
 
         return response()->json([
@@ -1122,7 +1045,8 @@ HTML;
                 'status' => $run->status,
                 'service' => $run->service,
                 'size_bytes' => $run->size_bytes,
-            ]
+            ],
+            platform: true
         );
 
         $httpStatus = $run->status === 'completed' ? 201 : 500;
@@ -1137,7 +1061,7 @@ HTML;
     /**
      * GET /api/v1/super-admin/infrastructure/backups/{id}/download
      */
-    public function downloadBackup(string $id): Response|JsonResponse
+    public function downloadBackup(string $id): StreamedResponse|JsonResponse
     {
         $run = ctype_digit($id)
             ? DB::table('platform_backup_runs')->where('id', (int) $id)->first()
@@ -1147,6 +1071,9 @@ HTML;
             return response()->json(['success' => false, 'message' => 'Backup run not found.'], 404);
         }
 
+        if ($run->status !== 'completed') {
+            return response()->json(['success' => false, 'message' => 'Backup is not complete.'], 409);
+        }
         $filePath = (string) ($run->file_path ?? '');
         $normalized = str_replace('\\', '/', $filePath);
         if (
@@ -1162,59 +1089,46 @@ HTML;
             return response()->json(['success' => false, 'message' => 'Backup archive file is unavailable.'], 404);
         }
 
-        $contents = (string) Storage::disk('local')->get($normalized);
-        $downloadName = preg_replace('/[^a-zA-Z0-9._-]/', '_', basename($normalized)) ?: "backup_{$run->id}.json.enc";
+        $stream = Storage::disk('local')->readStream($normalized);
+        abort_unless(is_resource($stream), 404);
+        $hash = hash_init('sha256');
+        hash_update_stream($hash, $stream);
+        if (! hash_equals((string) $run->sha256, hash_final($hash)) || ! rewind($stream)) {
+            fclose($stream);
 
-        return response($contents, 200, [
+            return response()->json(['success' => false, 'message' => 'Backup integrity check failed.'], 409);
+        }
+        abort_unless($this->recordAuditLog('super_admin.backup_downloaded', 'infrastructure', 'backup', (string) $run->id, platform: true), 500);
+
+        return response()->streamDownload(function () use ($stream) {
+            try {
+                fpassthru($stream);
+            } finally {
+                fclose($stream);
+            }
+        }, basename($normalized), [
             'Content-Type' => 'application/octet-stream',
-            'Content-Disposition' => "attachment; filename=\"{$downloadName}\"",
+            'Cache-Control' => 'private, no-store',
             'X-Content-Type-Options' => 'nosniff',
-            'X-Backup-Sha256' => (string) ($run->sha256 ?? ''),
+            'X-Backup-Sha256' => $run->sha256,
         ]);
     }
 
-    // -------------------------------------------------------------------------
-    // BE #40: Slow Queries & API Error Logs Telemetry
-    // -------------------------------------------------------------------------
-
-    private function aggregateByRoute($items): array
+    private function aggregateByRoute($query): array
     {
-        $grouped = [];
-        foreach ($items as $item) {
-            $routeKey = strtoupper((string) $item->method).' '.((string) ($item->route_name ?: $item->path));
-            if (! isset($grouped[$routeKey])) {
-                $grouped[$routeKey] = [
-                    'route' => $routeKey,
-                    'method' => strtoupper((string) $item->method),
-                    'path' => (string) ($item->route_name ?: $item->path),
-                    'count' => 0,
-                    'total_duration_ms' => 0,
-                    'max_duration_ms' => 0,
-                ];
-            }
-            $dur = (int) ($item->duration_ms ?? 0);
-            $grouped[$routeKey]['count']++;
-            $grouped[$routeKey]['total_duration_ms'] += $dur;
-            if ($dur > $grouped[$routeKey]['max_duration_ms']) {
-                $grouped[$routeKey]['max_duration_ms'] = $dur;
-            }
-        }
+        $path = "COALESCE(NULLIF(route_name, ''), path)";
 
-        $byRoute = [];
-        foreach ($grouped as $row) {
-            $byRoute[] = [
-                'route' => $row['route'],
-                'method' => $row['method'],
-                'path' => $row['path'],
-                'count' => $row['count'],
-                'avg_duration_ms' => $row['count'] > 0 ? round($row['total_duration_ms'] / $row['count'], 1) : 0.0,
-                'max_duration_ms' => $row['max_duration_ms'],
-            ];
-        }
-
-        usort($byRoute, fn (array $a, array $b) => $b['max_duration_ms'] <=> $a['max_duration_ms']);
-
-        return $byRoute;
+        return (clone $query)->select('method')
+            ->selectRaw("$path as display_path, COUNT(*) as total, AVG(duration_ms) as avg_ms, MAX(duration_ms) as max_ms")
+            ->groupBy('method')->groupByRaw($path)->orderByDesc('max_ms')->get()
+            ->map(fn ($row) => [
+                'route' => strtoupper($row->method).' '.$row->display_path,
+                'method' => strtoupper($row->method),
+                'path' => $row->display_path,
+                'count' => (int) $row->total,
+                'avg_duration_ms' => round($row->avg_ms, 1),
+                'max_duration_ms' => (int) $row->max_ms,
+            ])->all();
     }
 
     /**
@@ -1225,7 +1139,7 @@ HTML;
         $thresholdMs = max(50, min(60000, (int) $request->query('threshold_ms', 500)));
         $limit = max(1, min(200, (int) $request->query('limit', 50)));
 
-        $query = DB::table('api_request_logs')
+        $query = DB::table('api_request_logs')->where('created_at', '>=', now()->subDays(7))
             ->where('duration_ms', '>=', $thresholdMs)
             ->select([
                 'id',
@@ -1247,16 +1161,16 @@ HTML;
             $query->where('tenant_id', (int) $request->query('tenant_id'));
         }
         if ($request->filled('path')) {
-            $query->where('path', 'like', '%'.trim((string) $request->query('path')).'%');
+            $query->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [SchemaGuard::containsLikePattern((string) $request->query('path'))]);
         }
 
-        $items = $query->orderByDesc('duration_ms')->orderByDesc('id')->limit($limit)->get();
+        $items = (clone $query)->orderByDesc('duration_ms')->orderByDesc('id')->limit($limit)->get();
 
         return response()->json([
             'success' => true,
             'data' => [
                 'items' => $items,
-                'by_route' => $this->aggregateByRoute($items),
+                'by_route' => $this->aggregateByRoute($query),
                 'threshold_ms' => $thresholdMs,
             ],
         ]);
@@ -1270,7 +1184,7 @@ HTML;
         $minStatus = max(400, min(599, (int) $request->query('min_status', 400)));
         $limit = max(1, min(200, (int) $request->query('limit', 50)));
 
-        $query = DB::table('api_request_logs')
+        $query = DB::table('api_request_logs')->where('created_at', '>=', now()->subDays(7))
             ->where('status_code', '>=', $minStatus)
             ->select([
                 'id',
@@ -1285,7 +1199,7 @@ HTML;
                 'status_code',
                 'duration_ms',
                 'error_code',
-                'error_message',
+                DB::raw('NULL as error_message'),
                 'created_at',
             ]);
 
@@ -1296,16 +1210,16 @@ HTML;
             $query->where('status_code', (int) $request->query('status_code'));
         }
         if ($request->filled('path')) {
-            $query->where('path', 'like', '%'.trim((string) $request->query('path')).'%');
+            $query->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [SchemaGuard::containsLikePattern((string) $request->query('path'))]);
         }
 
-        $items = $query->orderByDesc('id')->limit($limit)->get();
+        $items = (clone $query)->orderByDesc('id')->limit($limit)->get();
 
         return response()->json([
             'success' => true,
             'data' => [
                 'items' => $items,
-                'by_route' => $this->aggregateByRoute($items),
+                'by_route' => $this->aggregateByRoute($query),
                 'threshold_ms' => null,
             ],
         ]);

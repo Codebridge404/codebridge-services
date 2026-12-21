@@ -70,6 +70,9 @@ class OutletController extends Controller
         $search = $request->query('q');
 
         $query = DB::table('outlets as o');
+        if ($supportTenant = $request->attributes->get('support_tenant_id')) {
+            $query->where('o.tenant_id', $supportTenant);
+        }
 
         // Multi-tenant scoping: Non-super-admin users only see outlets belonging to their tenant/workspace
         if ($user && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)) {

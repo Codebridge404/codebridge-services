@@ -7,21 +7,27 @@ use App\Http\Requests\Product\BulkStoreProductRequest;
 use App\Http\Requests\Product\StoreProductRequest;
 use App\Http\Requests\Product\UpdateProductRequest;
 use App\Http\Requests\Product\UploadProductImageRequest;
+use App\Services\CloudinaryService;
 use App\Services\TenantAuthorizationService;
 use App\Support\TenantCatalogCache;
 use App\Traits\ResolvesTenantContext;
 use Illuminate\Http\Request;
-use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 /**
  * [BD-0010] Enterprise Product Catalog, Pricing & Barcode SKU Controller.
  *
  * @ticket BD-0010
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Http/Controllers/Api/V1/ProductController.php
+ *
  * @related-model App\Models\Product, App\Models\Category, App\Models\Brand
+ *
  * @entry-point GET /api/v1/products, POST /api/v1/products, POST /api/v1/products/bulk
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -47,7 +53,7 @@ class ProductController extends Controller
     private function isValidRelatedResourceTenant(string $table, $id, ?string $tenantId): bool
     {
         $row = DB::table($table)->where('id', $id)->first();
-        if (!$row) {
+        if (! $row) {
             return false;
         }
         if ($tenantId === null || $row->tenant_id === null) {
@@ -59,7 +65,7 @@ class ProductController extends Controller
 
     private function hasForbiddenDataUri($url): bool
     {
-        if (!is_string($url) || trim($url) === '') {
+        if (! is_string($url) || trim($url) === '') {
             return false;
         }
         $trimmed = trim($url);
@@ -67,10 +73,11 @@ class ProductController extends Controller
             return true;
         }
         if (stripos($trimmed, 'data:') === 0) {
-            return !preg_match('/^data:image\/(jpeg|jpg|png|gif|webp);base64,/i', $trimmed);
+            return ! preg_match('/^data:image\/(jpeg|jpg|png|gif|webp);base64,/i', $trimmed);
         }
 
         $path = parse_url($trimmed, PHP_URL_PATH) ?: $trimmed;
+
         return (bool) preg_match('/\.svgz?(?:$|[?#])/i', $path);
     }
 
@@ -98,17 +105,19 @@ class ProductController extends Controller
                     )
                     ->first();
                 if ($existing) {
-                    $errors[] = "Row #" . ($index + 1) . ": SKU '{$item['sku']}' already exists.";
+                    $errors[] = 'Row #'.($index + 1).": SKU '{$item['sku']}' already exists.";
+
                     continue;
                 }
 
                 $categoryId = $item['category_id'] ?? null;
-                if ($categoryId !== null && !$this->isValidRelatedResourceTenant('categories', $categoryId, $writeTenantId)) {
-                    $errors[] = "Row #" . ($index + 1) . ": Category ID '{$categoryId}' does not belong to your organization.";
+                if ($categoryId !== null && ! $this->isValidRelatedResourceTenant('categories', $categoryId, $writeTenantId)) {
+                    $errors[] = 'Row #'.($index + 1).": Category ID '{$categoryId}' does not belong to your organization.";
+
                     continue;
                 }
 
-                if (!$categoryId && !empty($item['category_name'])) {
+                if (! $categoryId && ! empty($item['category_name'])) {
                     $cat = DB::table('categories')
                         ->where('name', $item['category_name'])
                         ->where(function ($q) use ($writeTenantId) {
@@ -126,7 +135,7 @@ class ProductController extends Controller
                         $categoryId = DB::table('categories')->insertGetId([
                             'tenant_id' => $writeTenantId,
                             'name' => $item['category_name'],
-                            'slug' => Str::slug($item['category_name']) . '-' . rand(100, 999),
+                            'slug' => Str::slug($item['category_name']).'-'.rand(100, 999),
                             'created_at' => now(),
                             'updated_at' => now(),
                         ]);
@@ -142,7 +151,7 @@ class ProductController extends Controller
                     'description' => $item['description'] ?? null,
                     'cost_price' => $item['cost_price'] ?? 0.00,
                     'selling_price' => $item['selling_price'],
-                    'min_reorder_point' => isset($item['min_reorder_point']) ? (int)$item['min_reorder_point'] : 0,
+                    'min_reorder_point' => isset($item['min_reorder_point']) ? (int) $item['min_reorder_point'] : 0,
                     'is_active' => true,
                     'created_at' => now(),
                     'updated_at' => now(),
@@ -213,17 +222,17 @@ class ProductController extends Controller
                     ->leftJoin('inventory_balances as ib', function ($join) use ($outletId, $tenantId) {
                         $join->on('p.id', '=', 'ib.product_id')
                             ->where('ib.outlet_id', '=', $outletId);
-                        if (!empty($tenantId) && $tenantId !== 'all') {
+                        if (! empty($tenantId) && $tenantId !== 'all') {
                             $join->where(function ($j) use ($tenantId) {
                                 $j->where('ib.tenant_id', '=', $tenantId)
-                                  ->orWhereNull('ib.tenant_id');
+                                    ->orWhereNull('ib.tenant_id');
                             });
                         }
                     })
                     ->where('p.is_active', true);
 
                 // Scope to tenant organization strictly
-                if (!empty($tenantId) && $tenantId !== 'all') {
+                if (! empty($tenantId) && $tenantId !== 'all') {
                     $hasTenantProducts = DB::table('products')
                         ->where('tenant_id', $tenantId)
                         ->where('is_active', true)
@@ -235,7 +244,7 @@ class ProductController extends Controller
                         // If tenant hasn't added products yet, allow shared defaults so catalog is not blank
                         $query->where(function ($q) use ($tenantId) {
                             $q->where('p.tenant_id', $tenantId)
-                              ->orWhereNull('p.tenant_id');
+                                ->orWhereNull('p.tenant_id');
                         });
                     }
                 } elseif ($tenantId === 'all' && $isPlatformSuperAdmin) {
@@ -245,16 +254,16 @@ class ProductController extends Controller
                     $query->whereNull('p.tenant_id');
                 }
 
-                if (!empty($categoryId)) {
+                if (! empty($categoryId)) {
                     $query->where('p.category_id', $categoryId);
                 }
 
-                if (!empty($search)) {
+                if (! empty($search)) {
                     $searchTerm = $this->escapeLike(trim((string) $search));
                     $query->where(function ($q) use ($searchTerm) {
                         $q->where('p.name', 'like', "%{$searchTerm}%")
-                          ->orWhere('p.sku', 'like', "%{$searchTerm}%")
-                          ->orWhere('p.barcode', 'like', "%{$searchTerm}%");
+                            ->orWhere('p.sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('p.barcode', 'like', "%{$searchTerm}%");
                     });
                 }
 
@@ -262,8 +271,8 @@ class ProductController extends Controller
                     $query->where(DB::raw('COALESCE(ib.on_hand, 0)'), '>', 0);
                 } elseif ($stockStatus === 'low_stock') {
                     $query->whereRaw('COALESCE(p.min_reorder_point, 0) > 0')
-                          ->whereRaw('COALESCE(ib.on_hand, 0) <= p.min_reorder_point')
-                          ->whereRaw('COALESCE(ib.on_hand, 0) > 0');
+                        ->whereRaw('COALESCE(ib.on_hand, 0) <= p.min_reorder_point')
+                        ->whereRaw('COALESCE(ib.on_hand, 0) > 0');
                 } elseif ($stockStatus === 'out_of_stock') {
                     $query->where(DB::raw('COALESCE(ib.on_hand, 0)'), '<=', 0);
                 }
@@ -297,7 +306,7 @@ class ProductController extends Controller
                     'b.name as brand_name',
                     'p.expiry_date',
                     'p.is_active',
-                    DB::raw('COALESCE(ib.on_hand, 0) as stock_on_hand')
+                    DB::raw('COALESCE(ib.on_hand, 0) as stock_on_hand'),
                 ];
 
                 // Cost price is an internal accounting metric: only reveal to authenticated staff
@@ -334,20 +343,20 @@ class ProductController extends Controller
             ->select('p.*', 'c.name as category_name')
             ->first();
 
-        if (!$product) {
+        if (! $product) {
             return response()->json(['status' => 'error', 'message' => 'Product not found'], 404);
         }
 
         $tenantId = $this->getTenantId($request, false);
         $isPlatformSuperAdmin = $request->user() && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user());
-        if ($product->tenant_id !== null && !$isPlatformSuperAdmin) {
+        if ($product->tenant_id !== null && ! $isPlatformSuperAdmin) {
             if (empty($tenantId) || ($tenantId !== 'all' && (string) $product->tenant_id !== (string) $tenantId)) {
                 return response()->json(['status' => 'error', 'message' => 'Product not found'], 404);
             }
         }
 
         // Prevent leaking internal costs to unauthenticated visitors
-        if (!$request->user()) {
+        if (! $request->user()) {
             unset($product->cost_price);
         }
 
@@ -362,13 +371,12 @@ class ProductController extends Controller
         $tenantId = $this->getTenantId($request, false);
         $isPlatformSuperAdmin = $request->user() && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user());
 
-        $barcodeQuery = DB::table('barcodes as b')
-            ->join('products as p', 'b.product_id', '=', 'p.id')
+        $barcodeQuery = DB::table('products as p')
             ->leftJoin('categories as c', 'p.category_id', '=', 'c.id')
-            ->where('b.barcode', $code)
+            ->where('p.barcode', $code)
             ->where('p.is_active', true);
 
-        if (!empty($tenantId) && $tenantId !== 'all') {
+        if (! empty($tenantId) && $tenantId !== 'all') {
             $barcodeQuery->where(function ($q) use ($tenantId) {
                 $q->where('p.tenant_id', $tenantId)->orWhereNull('p.tenant_id');
             });
@@ -378,17 +386,17 @@ class ProductController extends Controller
             $barcodeQuery->whereNull('p.tenant_id');
         }
 
-        $product = $barcodeQuery->select('p.id', 'p.tenant_id', 'p.name', 'p.sku', 'p.selling_price as price', 'c.name as category', 'b.barcode', 'p.image_url')
+        $product = $barcodeQuery->select('p.id', 'p.tenant_id', 'p.name', 'p.sku', 'p.selling_price as price', 'c.name as category', 'p.barcode', 'p.image_url')
             ->first();
 
-        if (!$product) {
+        if (! $product) {
             // Fallback: Check if code matches product SKU
             $skuQuery = DB::table('products as p')
                 ->leftJoin('categories as c', 'p.category_id', '=', 'c.id')
                 ->where('p.sku', $code)
                 ->where('p.is_active', true);
 
-            if (!empty($tenantId) && $tenantId !== 'all') {
+            if (! empty($tenantId) && $tenantId !== 'all') {
                 $skuQuery->where(function ($q) use ($tenantId) {
                     $q->where('p.tenant_id', $tenantId)->orWhereNull('p.tenant_id');
                 });
@@ -402,8 +410,8 @@ class ProductController extends Controller
                 ->first();
         }
 
-        if (!$product) {
-            return response()->json(['status' => 'error', 'message' => 'No product found matching barcode ' . $code], 404);
+        if (! $product) {
+            return response()->json(['status' => 'error', 'message' => 'No product found matching barcode '.$code], 404);
         }
 
         return response()->json([
@@ -418,15 +426,15 @@ class ProductController extends Controller
         $writeTenantId = $this->resolveWriteTenantId($tenantId);
         $validated = $request->validated();
 
-        if (!empty($validated['image_url']) && $this->hasForbiddenDataUri($validated['image_url'])) {
+        if (! empty($validated['image_url']) && $this->hasForbiddenDataUri($validated['image_url'])) {
             return response()->json(['status' => 'error', 'message' => 'Unsupported or unsafe image data URI format.'], 422);
         }
 
-        if (!empty($validated['category_id']) && !$this->isValidRelatedResourceTenant('categories', $validated['category_id'], $writeTenantId)) {
+        if (! empty($validated['category_id']) && ! $this->isValidRelatedResourceTenant('categories', $validated['category_id'], $writeTenantId)) {
             return response()->json(['status' => 'error', 'message' => 'Selected category does not belong to your organization.'], 422);
         }
 
-        if (!empty($validated['brand_id']) && !$this->isValidRelatedResourceTenant('brands', $validated['brand_id'], $writeTenantId)) {
+        if (! empty($validated['brand_id']) && ! $this->isValidRelatedResourceTenant('brands', $validated['brand_id'], $writeTenantId)) {
             return response()->json(['status' => 'error', 'message' => 'Selected brand does not belong to your organization.'], 422);
         }
 
@@ -450,13 +458,13 @@ class ProductController extends Controller
         $imageUrl = $validated['image_url'] ?? null;
         try {
             if ($request->hasFile('image')) {
-                $cloudinary = new \App\Services\CloudinaryService();
+                $cloudinary = new CloudinaryService;
                 $uploadedUrl = $cloudinary->upload($request->file('image'), 'products');
                 if ($uploadedUrl) {
                     $imageUrl = $uploadedUrl;
                 }
-            } elseif (!empty($imageUrl) && stripos($imageUrl, 'data:image/') === 0) {
-                $cloudinary = new \App\Services\CloudinaryService();
+            } elseif (! empty($imageUrl) && stripos($imageUrl, 'data:image/') === 0) {
+                $cloudinary = new CloudinaryService;
                 $uploadedUrl = $cloudinary->upload($imageUrl, 'products');
                 if ($uploadedUrl) {
                     $imageUrl = $uploadedUrl;
@@ -485,7 +493,7 @@ class ProductController extends Controller
                 'category_id' => $validated['category_id'] ?? null,
                 'brand_id' => $validated['brand_id'] ?? null,
                 'expiry_date' => $validated['expiry_date'] ?? null,
-                'min_reorder_point' => isset($validated['min_reorder_point']) ? (int)$validated['min_reorder_point'] : 0,
+                'min_reorder_point' => isset($validated['min_reorder_point']) ? (int) $validated['min_reorder_point'] : 0,
                 'description' => $validated['description'] ?? null,
                 'image_url' => $imageUrl,
                 'is_active' => true,
@@ -493,7 +501,7 @@ class ProductController extends Controller
                 'updated_at' => now(),
             ]);
 
-            $initialStock = isset($validated['initial_stock']) ? (float)$validated['initial_stock'] : 0;
+            $initialStock = isset($validated['initial_stock']) ? (float) $validated['initial_stock'] : 0;
             DB::table('inventory_balances')->insert([
                 'tenant_id' => $writeTenantId,
                 'outlet_id' => $outletId,
@@ -537,7 +545,7 @@ class ProductController extends Controller
         $this->getTenantId($request, true);
 
         $product = DB::table('products')->where('id', $id)->first();
-        if (!$product) {
+        if (! $product) {
             return response()->json(['status' => 'error', 'message' => 'Product not found'], 404);
         }
 
@@ -549,28 +557,27 @@ class ProductController extends Controller
                 ->where('id', '!=', $id)->exists(), 422, 'The SKU is already in use.');
         }
 
-
-        if (!empty($validated['image_url']) && $this->hasForbiddenDataUri($validated['image_url'])) {
+        if (! empty($validated['image_url']) && $this->hasForbiddenDataUri($validated['image_url'])) {
             return response()->json(['status' => 'error', 'message' => 'Unsupported or unsafe image data URI format.'], 422);
         }
 
-        if (!empty($validated['category_id']) && !$this->isValidRelatedResourceTenant('categories', $validated['category_id'], $product->tenant_id !== null ? (string) $product->tenant_id : null)) {
+        if (! empty($validated['category_id']) && ! $this->isValidRelatedResourceTenant('categories', $validated['category_id'], $product->tenant_id !== null ? (string) $product->tenant_id : null)) {
             return response()->json(['status' => 'error', 'message' => 'Selected category does not belong to your organization.'], 422);
         }
 
-        if (!empty($validated['brand_id']) && !$this->isValidRelatedResourceTenant('brands', $validated['brand_id'], $product->tenant_id !== null ? (string) $product->tenant_id : null)) {
+        if (! empty($validated['brand_id']) && ! $this->isValidRelatedResourceTenant('brands', $validated['brand_id'], $product->tenant_id !== null ? (string) $product->tenant_id : null)) {
             return response()->json(['status' => 'error', 'message' => 'Selected brand does not belong to your organization.'], 422);
         }
 
         try {
             if ($request->hasFile('image')) {
-                $cloudinary = new \App\Services\CloudinaryService();
+                $cloudinary = new CloudinaryService;
                 $uploadedUrl = $cloudinary->upload($request->file('image'), 'products');
                 if ($uploadedUrl) {
                     $validated['image_url'] = $uploadedUrl;
                 }
             } elseif (isset($validated['image_url']) && stripos($validated['image_url'], 'data:image/') === 0) {
-                $cloudinary = new \App\Services\CloudinaryService();
+                $cloudinary = new CloudinaryService;
                 $uploadedUrl = $cloudinary->upload($validated['image_url'], 'products');
                 if ($uploadedUrl) {
                     $validated['image_url'] = $uploadedUrl;
@@ -605,19 +612,19 @@ class ProductController extends Controller
         $this->getTenantId($request, true);
         $validated = $request->validated();
 
-        if (!empty($validated['image_url']) && $this->hasForbiddenDataUri($validated['image_url'])) {
+        if (! empty($validated['image_url']) && $this->hasForbiddenDataUri($validated['image_url'])) {
             return response()->json(['status' => 'error', 'message' => 'Unsupported or unsafe image data URI format.'], 422);
         }
 
         $product = DB::table('products')->where('id', $id)->first();
-        if (!$product) {
+        if (! $product) {
             return response()->json(['status' => 'error', 'message' => 'Product not found'], 404);
         }
 
         $this->authorizeTenantResource($product->tenant_id, $request, 'Product');
 
         $imageUrl = null;
-        $cloudinary = new \App\Services\CloudinaryService();
+        $cloudinary = new CloudinaryService;
         try {
             if ($request->hasFile('image')) {
                 $imageUrl = $cloudinary->upload($request->file('image'), 'products');
@@ -628,7 +635,7 @@ class ProductController extends Controller
             return response()->json(['status' => 'error', 'message' => $e->getMessage()], 422);
         }
 
-        if (!$imageUrl) {
+        if (! $imageUrl) {
             return response()->json(['status' => 'error', 'message' => 'Image upload failed'], 500);
         }
 
@@ -661,7 +668,7 @@ class ProductController extends Controller
         $this->getTenantId($request, true);
 
         $product = DB::table('products')->where('id', $id)->first();
-        if (!$product) {
+        if (! $product) {
             return response()->json(['status' => 'error', 'message' => 'Product not found'], 404);
         }
 

@@ -18,6 +18,7 @@ use Carbon\Carbon;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -76,7 +77,7 @@ class PlatformSubscriptionPaymentService
         }
 
         try {
-            $secret = Crypt::decryptString($account->api_key_encrypted);
+            $secret = Crypt::decryptString($account->webhook_secret_encrypted ?? $account->api_key_encrypted);
         } catch (\Throwable) {
             return false;
         }
@@ -899,12 +900,73 @@ class PlatformSubscriptionPaymentService
             ]);
     }
 
-    private function activateSubscriptionAndEntitlements(object $sub, Carbon $now): void
+    public function reviewOrder(SubscriptionPayment $payment, bool $approve, ?string $reason, int $actorId): object
+    {
+        // The caller holds the payment lock throughout the review transaction.
+        if ($payment->applied_at !== null) {
+            throw ValidationException::withMessages(['status' => 'This order was already applied.']);
+        }
+        $now = now();
+        $sub = DB::table('tenant_subscriptions')->where('id', $payment->tenant_subscription_id)->lockForUpdate()->first();
+        abort_unless($sub, 422, 'Missing subscription.');
+        $old = ['payment_status' => $payment->status, 'subscription_status' => $sub->status];
+        if ($approve) {
+            if (! $this->redeemPromo($payment, $now)) {
+                throw ValidationException::withMessages(['status' => 'Promo reservation is no longer available.']);
+            }
+            $payment->update(['status' => 'paid', 'paid_at' => $now, 'verified_at' => $now, 'applied_at' => $now,
+                'paid_amount' => $payment->paid_amount ?? $payment->expected_amount,
+                'paid_currency' => $payment->paid_currency ?? $payment->expected_currency]);
+            $this->activateSubscriptionAndEntitlements($sub, $now, $actorId);
+            DB::afterCommit(fn () => app(ModuleEntitlementService::class)->invalidateTenantCache($sub->tenant_id));
+        } else {
+            $this->releasePromo($payment);
+            $payment->status = 'rejected';
+            if (Schema::hasColumn('subscription_payments', 'notes')) {
+                $payment->notes = $reason;
+            }
+            $payment->save();
+        }
+        $sub = DB::table('tenant_subscriptions')->find($sub->id);
+        if (Schema::hasTable('subscription_billing_events')) {
+            $event = [
+                'tenant_subscription_id' => $sub->id,
+                'event_type' => $approve ? 'manual_payment_approved' : 'manual_payment_rejected',
+                'old_values' => json_encode($old, JSON_THROW_ON_ERROR),
+                'new_values' => json_encode(['payment_status' => $payment->status, 'subscription_status' => $sub->status,
+                    'expires_at' => $sub->expires_at, 'reason' => $reason], JSON_THROW_ON_ERROR),
+                'triggered_by' => $actorId, 'created_at' => $now,
+            ];
+            if (Schema::hasColumn('subscription_billing_events', 'subscription_payment_id')) {
+                $event['subscription_payment_id'] = $payment->id;
+            }
+            DB::table('subscription_billing_events')->insert($event);
+        }
+
+        return $sub;
+    }
+
+    private function activateSubscriptionAndEntitlements(object $sub, Carbon $now, ?int $actorId = null): void
     {
         $tenant = DB::table('tenants')->where('id', $sub->tenant_id)->lockForUpdate()->first();
-        $endsAt = ($sub->billing_cycle === 'annual' || $sub->billing_cycle === 'yearly')
-            ? $now->copy()->addYear()
-            : $now->copy()->addMonth();
+        $base = $now->copy();
+        if ($actorId !== null) {
+            $previous = DB::table('tenant_subscriptions')->where('tenant_id', $sub->tenant_id)
+                ->whereIn('status', ['active', 'trial'])
+                ->selectRaw("MAX(expires_at) AS paid_until, MAX(CASE WHEN status = 'trial' THEN trial_ends_at END) AS trial_until")
+                ->first();
+            foreach ([$previous->paid_until, $previous->trial_until, $sub->expires_at, $sub->trial_ends_at] as $expiry) {
+                if ($expiry && Carbon::parse($expiry)->gt($base)) {
+                    $base = Carbon::parse($expiry);
+                }
+            }
+        }
+        $endsAt = match (strtolower($sub->billing_cycle)) {
+            'yearly', 'annual' => $base->addYearNoOverflow(),
+            'quarterly' => $base->addMonthsNoOverflow(3),
+            'weekly' => $base->addWeek(),
+            default => $base->addMonthNoOverflow(),
+        };
 
         // Supersede any prior active/trial/past_due subscriptions for this tenant when switching plans
         DB::table('tenant_subscriptions')
@@ -921,7 +983,8 @@ class PlatformSubscriptionPaymentService
             ->where('id', $sub->id)
             ->update([
                 'status' => 'active',
-                'starts_at' => $now,
+                'starts_at' => $sub->starts_at ?? $now,
+                'cancelled_at' => null,
                 'expires_at' => $endsAt,
                 'updated_at' => $now,
             ]);
@@ -929,6 +992,9 @@ class PlatformSubscriptionPaymentService
         $entitlements = is_string($sub->entitlements_json ?? null)
             ? (json_decode($sub->entitlements_json, true) ?: [])
             : [];
+        if ($sub->entitlements_json === null && $sub->plan_id) {
+            $entitlements = DB::table('subscription_plan_modules')->where('plan_id', $sub->plan_id)->pluck('module_id')->all();
+        }
         $entitlements = array_values(array_unique(array_map('strtolower', $entitlements)));
 
         $planRow = ! empty($sub->plan_id)
@@ -964,7 +1030,8 @@ class PlatformSubscriptionPaymentService
         foreach ($entitlements as $moduleId) {
             DB::table('tenant_modules')->updateOrInsert(
                 ['tenant_id' => $sub->tenant_id, 'module_id' => $moduleId],
-                ['is_active' => true, 'activated_at' => $now, 'updated_at' => $now, 'created_at' => $now]
+                fn (bool $exists) => ['is_active' => true, 'activated_at' => $now, 'updated_at' => $now]
+                    + ($exists ? [] : ['created_at' => $now]) + ($actorId ? ['activated_by' => $actorId] : [])
             );
         }
     }

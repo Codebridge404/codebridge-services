@@ -91,7 +91,8 @@ class AuditLog extends Model
         ?array $payload = null,
         ?string $details = null,
         ?string $ipAddress = null,
-        ?string $userAgent = null
+        ?string $userAgent = null,
+        bool $platform = false
     ): ?self {
         try {
             if (! SchemaGuard::hasTable('audit_logs')) {
@@ -103,7 +104,7 @@ class AuditLog extends Model
 
             $logData = [
                 'uuid' => (string) Str::uuid(),
-                'tenant_id' => LogContext::positiveId($tenantId) ?? $context['tenant_id'],
+                'tenant_id' => $platform ? null : (LogContext::positiveId($tenantId) ?? $context['tenant_id']),
                 'user_id' => LogContext::positiveId($userId) ?? $context['user_id'],
                 'action' => $action,
                 'module' => $module,
