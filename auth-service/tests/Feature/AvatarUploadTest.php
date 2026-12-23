@@ -311,7 +311,7 @@ class AvatarUploadTest extends TestCase
         $comSegment = "\xFF\xFE".pack('n', strlen($comment) + 2).$comment;
         $jpegWithMetadata = substr($jpeg, 0, 2).$comSegment.substr($jpeg, 2);
 
-        $tempPath = tempnam(sys_get_temp_dir(), 'meta_jpg_').'.jpg';
+        $tempPath = tempnam(sys_get_temp_dir(), 'meta_jpg_');
         file_put_contents($tempPath, $jpegWithMetadata);
 
         try {

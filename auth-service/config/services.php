@@ -43,6 +43,7 @@ return [
 
     'internal' => [
         'token' => env('INTERNAL_SERVICE_TOKEN', env('JWT_SECRET')),
+        'operations_app_key' => env('OPERATIONS_SERVICE_APP_KEY', env('APP_CLIENT_KEY')),
         'operations_url' => rtrim((string) env('OPERATIONS_SERVICE_URL', 'http://operations-service/api/v1'), '/'),
         'timeout_ms' => max(200, (int) env('INTERNAL_SERVICE_TIMEOUT_MS', 1500)),
     ],

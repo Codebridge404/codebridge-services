@@ -41,3 +41,5 @@ Schedule::command('horizon:snapshot')->everyFiveMinutes()->withoutOverlapping();
 
 // Retry pending transactional security state outbox events to shared Redis
 Schedule::command('security:reconcile-outbox')->everyMinute()->withoutOverlapping();
+
+Schedule::command('organization:send-reports')->everyMinute()->withoutOverlapping(5);

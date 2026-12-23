@@ -9,6 +9,7 @@
 namespace App\Http\Controllers\Api\V1\Pos;
 
 use App\Http\Controllers\Controller;
+use App\Services\OperationApproval;
 use App\Services\Pos\Redemption;
 use App\Services\Pos\Registers;
 use App\Services\Pos\SaleVoid;
@@ -518,7 +519,19 @@ class PosStoredValueAndHardwareController extends Controller
             ], 403);
         }
 
-        $result = DB::transaction(function () use ($tid, $id, $v, $supervisor, $request) {
+        $sale = DB::table('sales')->where('id', $id)->where('tenant_id', $tid)->first();
+        if (! $sale || $sale->status !== 'completed') {
+            return response()->json(['status' => 'error', 'message' => $sale ? 'Only completed sales can be voided.' : 'Sale not found.'], $sale ? 422 : 404);
+        }
+
+        return app(OperationApproval::class)->run($request, $tid, 'pos_voids', $sale->grand_total,
+            ['void', $id, $v['reason'], $sale->currency],
+            fn () => $this->commitVoid($request, $tid, $id, $v['reason'], $supervisor, $sale->grand_total), $supervisor);
+    }
+
+    private function commitVoid(Request $request, int $tid, int $id, string $reason, object $supervisor, string $amount): JsonResponse
+    {
+        $result = DB::transaction(function () use ($tid, $id, $reason, $request, $supervisor, $amount) {
             $sale = DB::table('sales')
                 ->where('id', $id)
                 ->where('tenant_id', $tid)
@@ -533,7 +546,8 @@ class PosStoredValueAndHardwareController extends Controller
                 return ['error' => 'Only completed sales can be voided.', 'status' => 422];
             }
 
-            app(SaleVoid::class)->reverse($sale, $request->user(), $v['reason']);
+            abort_if((string) $sale->grand_total !== $amount, 409, 'Sale total changed. Review the sale again.');
+            app(SaleVoid::class)->reverse($sale, $request->user(), $reason);
             $now = now();
             DB::table('sales')
                 ->where('id', $id)
@@ -552,7 +566,7 @@ class PosStoredValueAndHardwareController extends Controller
                 'action' => 'void_sale',
                 'target_type' => 'sale',
                 'target_id' => (string) $id,
-                'reason' => trim($v['reason']),
+                'reason' => trim($reason),
                 'metadata' => json_encode([
                     'receipt_number' => $sale->receipt_number ?? null,
                     'previous_status' => $sale->status,

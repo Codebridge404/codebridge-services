@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Finance\StoreBankAccountRequest;
 use App\Http\Requests\Finance\StoreExpenseRequest;
 use App\Http\Requests\Finance\StoreIncomeRequest;
+use App\Services\OperationApproval;
+use App\Traits\ResolvesTenantContext;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -13,14 +15,20 @@ use Illuminate\Support\Facades\DB;
  * [BD-0096] Cash Flow, Revenue Accounts & Financial Ledger Management Controller
  *
  * @ticket BD-0096
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Http/Controllers/Api/V1/FinanceController.php
+ *
  * @related-model DB table ledger_entries, App\Models\Shift
+ *
  * @entry-point FinanceController::index(), recordCashMovement(), dailySummary()
+ *
  * @routes
  *  - GET  /api/v1/finance/ledger
  *  - POST /api/v1/finance/cash-movement
  *  - GET  /api/v1/finance/daily-summary
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -32,7 +40,7 @@ use Illuminate\Support\Facades\DB;
  */
 class FinanceController extends Controller
 {
-    use \App\Traits\ResolvesTenantContext;
+    use ResolvesTenantContext;
 
     public function expenses(Request $request)
     {
@@ -65,10 +73,16 @@ class FinanceController extends Controller
         $tenantId = $this->getTenantId($request, true);
         $validated = $request->validated();
 
-        $ref = $validated['expense_ref'] ?? ('EXP-' . strtoupper(substr(uniqid(), -6)));
+        return app(OperationApproval::class)->run($request, (int) $tenantId, 'expenses', $validated['amount'],
+            $validated, fn () => $this->recordExpense($tenantId, $validated));
+    }
+
+    private function recordExpense(string $tenantId, array $validated)
+    {
+        $ref = $validated['expense_ref'] ?? ('EXP-'.strtoupper(substr(uniqid(), -6)));
 
         $id = DB::table('expenses')->insertGetId([
-            'tenant_id' => $tenantId === 'all' ? null : $tenantId,
+            'tenant_id' => $tenantId,
             'expense_ref' => $ref,
             'category' => $validated['category'],
             'description' => $validated['description'],
@@ -118,7 +132,7 @@ class FinanceController extends Controller
         $tenantId = $this->getTenantId($request, true);
         $validated = $request->validated();
 
-        $ref = $validated['income_ref'] ?? ('INC-' . strtoupper(substr(uniqid(), -6)));
+        $ref = $validated['income_ref'] ?? ('INC-'.strtoupper(substr(uniqid(), -6)));
 
         $id = DB::table('incomes')->insertGetId([
             'tenant_id' => $tenantId === 'all' ? null : $tenantId,

@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use Illuminate\Contracts\Cache\Repository;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -353,13 +354,39 @@ class AuthServiceClient
                 ->post("{$this->baseUrl}/auth/verify-pin", ['pin_code' => $pin]);
             if ($response->successful() && $response->json('status') === 'success'
                 && (string) $response->json('data.tenant_id') === $tenantId && $response->json('data.user_id')) {
-                return (object) ['id' => (int) $response->json('data.user_id'), 'name' => $response->json('data.user_name')];
+                return (object) ['id' => (int) $response->json('data.user_id'), 'name' => $response->json('data.user_name'), 'roles' => $response->json('data.roles', [])];
             }
         } catch (\Throwable) {
             Log::warning('Supervisor verification unavailable.');
         }
 
         return null;
+    }
+
+    public function approvalRule(int $tenant, string $domain, float $amount, ?string $appKey): ?array
+    {
+        $token = config('services.auth.internal_token');
+        abort_unless($token, 503, 'Approval service is unavailable.');
+        try {
+            $response = Http::timeout($this->timeout)->acceptJson()->withoutRedirecting()
+                ->withHeaders(['X-Internal-Service-Token' => $token, 'X-App-Key' => $this->appKey ?: $appKey])
+                ->post("{$this->baseUrl}/internal/approval-rule", [
+                    'tenant_id' => $tenant, 'domain' => $domain, 'amount' => $amount,
+                ]);
+        } catch (ConnectionException) {
+            abort(503, 'Approval service is unavailable.');
+        }
+        $data = $response->json('data');
+        abort_unless($response->ok() && $response->json('status') === 'success'
+            && is_array($data) && ($data['tenant_id'] ?? null) === $tenant
+            && ($data['domain'] ?? null) === $domain && array_key_exists('rule', $data),
+            503, 'Unable to verify organization approval rules.');
+        $rule = $data['rule'];
+        abort_unless($rule === null || (is_array($rule) && ($rule['domain'] ?? null) === $domain
+            && is_string($rule['required_role'] ?? null) && is_bool($rule['require_dual_approval'] ?? null)),
+            503, 'Invalid approval rule.');
+
+        return $rule;
     }
 
     public function activeWaitstaff(int $id, int $tenant, ?string $token, ?string $appKey): bool

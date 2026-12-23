@@ -9,6 +9,9 @@
 namespace App\Http\Controllers\Organization;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Organization\UpdateApprovalRulesRequest;
+use App\Models\Organization\Outlet;
+use App\Services\OrganizationApprovalRules;
 use App\Services\UserAuthorizationService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
@@ -56,7 +59,7 @@ class OrganizationSuiteController extends Controller
     private function requireTenantId(Request $request): int
     {
         $user = $request->user();
-        abort_unless($user, 401);
+        abort_unless($user !== null, 401);
         $tid = (int) ($user->tenant_id ?? 0);
         abort_if($tid <= 0, 403, 'A specific tenant workspace is required.');
 
@@ -88,7 +91,7 @@ class OrganizationSuiteController extends Controller
         ]);
 
         $plan = DB::table('subscription_plans')->where('id', (int) $v['plan_id'])->where('is_active', true)->first();
-        abort_unless($plan, 404, 'Active subscription plan not found.');
+        abort_unless($plan !== null, 404, 'Active subscription plan not found.');
 
         $actor = $request->user();
         $price = round((float) ($plan->price ?? 0), 2);
@@ -163,7 +166,7 @@ class OrganizationSuiteController extends Controller
             ->where('tenant_id', $tid)
             ->where('is_active', true)
             ->first();
-        abort_unless($outlet, 404, 'Active outlet not found in your organization.');
+        abort_unless($outlet !== null, 404, 'Active outlet not found in your organization.');
 
         $user = $request->user();
         $isSuperAdmin = UserAuthorizationService::isSuperAdmin($user);
@@ -173,7 +176,7 @@ class OrganizationSuiteController extends Controller
             ->where('status', 'active')
             ->first();
         if (! $isSuperAdmin) {
-            abort_unless($tenantUser, 403, 'Active workspace membership required.');
+            abort_unless($tenantUser !== null, 403, 'Active workspace membership required.');
         }
 
         $isAdmin = $isSuperAdmin
@@ -261,7 +264,7 @@ class OrganizationSuiteController extends Controller
     {
         $tid = $this->requireTenantId($request);
         $row = DB::table('tenant_domains')->where('id', $id)->where('tenant_id', $tid)->first();
-        abort_unless($row, 404, 'Domain not found.');
+        abort_unless($row !== null, 404, 'Domain not found.');
 
         $records = @dns_get_record($row->domain, DNS_CNAME) ?: [];
         $matched = false;
@@ -332,7 +335,7 @@ class OrganizationSuiteController extends Controller
         ]);
 
         $targetOutlet = DB::table('outlets')->where('id', $id)->where('tenant_id', $tid)->where('is_active', true)->first();
-        abort_unless($targetOutlet, 404, 'Target outlet not found in your organization.');
+        abort_unless($targetOutlet !== null, 404, 'Target outlet not found in your organization.');
 
         $tenantUser = DB::table('tenant_users as tu')
             ->join('users as u', 'tu.user_id', '=', 'u.id')
@@ -340,7 +343,7 @@ class OrganizationSuiteController extends Controller
             ->where('tu.user_id', (int) $v['user_id'])
             ->select(['tu.id as tenant_user_id', 'u.id as user_id', 'u.email'])
             ->first();
-        abort_unless($tenantUser, 404, 'Staff member not found in your organization.');
+        abort_unless($tenantUser !== null, 404, 'Staff member not found in your organization.');
 
         $retain = (bool) ($v['retain_role'] ?? true);
         $allowedRoles = ['employee', 'cashier', 'inventory_clerk', 'accountant', 'supervisor', 'meeting_organizer'];
@@ -775,7 +778,7 @@ class OrganizationSuiteController extends Controller
     {
         $tid = $this->requireTenantId($request);
         $row = DB::table('tenant_data_exports')->where('id', $id)->where('tenant_id', $tid)->first();
-        abort_unless($row, 404, 'Export archive not found.');
+        abort_unless($row !== null, 404, 'Export archive not found.');
 
         $filePath = $row->file_path ?? null;
         if (! is_string($filePath) || $filePath === '' || ! Storage::disk('local')->exists($filePath)) {
@@ -793,5 +796,328 @@ class OrganizationSuiteController extends Controller
             'Content-Disposition' => "attachment; filename=\"{$row->reference}.json\"",
             'X-Content-Type-Options' => 'nosniff',
         ]);
+    }
+
+    // -------------------------------------------------------------------------
+    // #17 Organization Onboarding Progress Checklist
+    // -------------------------------------------------------------------------
+
+    public function onboardingStatus(Request $request): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $tenant = DB::table('tenants')->where('id', $tid)->first();
+        abort_unless($tenant !== null, 404, 'Tenant not found.');
+
+        $outletsCount = DB::table('outlets')->where('tenant_id', $tid)->count();
+        $staffCount = DB::table('tenant_users')->where('tenant_id', $tid)->where('status', 'active')->count();
+        $hasInvitation = DB::table('user_invitations')->where('tenant_id', $tid)
+            ->whereNull('accepted_at')->where('expires_at', '>', now())->exists();
+        $modulesCount = DB::table('tenant_modules')->where('tenant_id', $tid)->where('is_active', true)->count();
+        $hoursConfigured = Schema::hasTable('outlet_operating_hours')
+            && DB::table('outlet_operating_hours')->where('tenant_id', $tid)->exists();
+        $profileComplete = ! empty($tenant->name) && ! empty($tenant->currency) && (! empty($tenant->email) || ! empty($tenant->phone));
+
+        $steps = [
+            ['key' => 'company_profile', 'label' => 'Complete company profile & currency', 'completed' => $profileComplete, 'href' => '/organization/profile'],
+            ['key' => 'first_outlet', 'label' => 'Create at least one branch/outlet', 'completed' => $outletsCount > 0, 'href' => '/organization/outlets'],
+            ['key' => 'enable_modules', 'label' => 'Activate subscribed modules', 'completed' => $modulesCount > 0, 'href' => '/organization/modules'],
+            ['key' => 'invite_staff', 'label' => 'Add or invite workspace staff', 'completed' => $staffCount > 1 || $hasInvitation, 'href' => '/organization/staff'],
+            ['key' => 'operating_hours', 'label' => 'Configure branch operating hours', 'completed' => $hoursConfigured, 'href' => '/organization/outlets'],
+        ];
+
+        $completedCount = count(array_filter($steps, fn (array $s) => $s['completed']));
+        $totalCount = count($steps);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => [
+                'completed_count' => $completedCount,
+                'total_count' => $totalCount,
+                'completion_pct' => (int) round(($completedCount / $totalCount) * 100),
+                'is_complete' => $completedCount === $totalCount,
+                'steps' => $steps,
+            ],
+        ]);
+    }
+
+    // -------------------------------------------------------------------------
+    // #18 Multi-Branch Operating Hours & Holiday Closure Calendar
+    // -------------------------------------------------------------------------
+
+    public function getOutletHours(Request $request, string $id): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $outlet = $this->findOwnedOutlet($tid, $id);
+
+        $record = DB::table('outlet_operating_hours')
+            ->where('tenant_id', $tid)
+            ->where('outlet_id', $outlet->id)
+            ->first();
+
+        $defaultHours = [
+            'mon' => ['is_open' => true, 'open_time' => '08:00', 'close_time' => '21:00'],
+            'tue' => ['is_open' => true, 'open_time' => '08:00', 'close_time' => '21:00'],
+            'wed' => ['is_open' => true, 'open_time' => '08:00', 'close_time' => '21:00'],
+            'thu' => ['is_open' => true, 'open_time' => '08:00', 'close_time' => '21:00'],
+            'fri' => ['is_open' => true, 'open_time' => '08:00', 'close_time' => '21:00'],
+            'sat' => ['is_open' => true, 'open_time' => '08:00', 'close_time' => '21:00'],
+            'sun' => ['is_open' => true, 'open_time' => '09:00', 'close_time' => '20:00'],
+        ];
+
+        return response()->json([
+            'status' => 'success',
+            'data' => [
+                'outlet_id' => (int) $outlet->id,
+                'outlet_uuid' => $outlet->uuid,
+                'timezone' => $record?->timezone ?? 'Asia/Phnom_Penh',
+                'weekly_hours' => $record ? (json_decode((string) $record->weekly_hours, true) ?: $defaultHours) : $defaultHours,
+                'holiday_closures' => $record && $record->holiday_closures ? (json_decode((string) $record->holiday_closures, true) ?: []) : [],
+            ],
+        ]);
+    }
+
+    public function updateOutletHours(Request $request, string $id): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $outlet = $this->findOwnedOutlet($tid, $id);
+        $this->authorize('update', $outlet);
+
+        $validated = $request->validate([
+            'timezone' => ['required', 'string', 'timezone', 'max:64'],
+            'weekly_hours' => ['required', 'array'],
+            'weekly_hours.*.is_open' => ['required', 'boolean'],
+            'weekly_hours.*.open_time' => ['nullable', 'date_format:H:i'],
+            'weekly_hours.*.close_time' => ['nullable', 'date_format:H:i'],
+            'holiday_closures' => ['nullable', 'array', 'max:100'],
+            'holiday_closures.*.date' => ['required', 'date_format:Y-m-d'],
+            'holiday_closures.*.name' => ['required', 'string', 'max:120'],
+            'holiday_closures.*.is_closed' => ['nullable', 'boolean'],
+        ]);
+
+        $days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+        $weeklyHours = [];
+        foreach ($days as $day) {
+            if (! isset($validated['weekly_hours'][$day])) {
+                return response()->json(['status' => 'error', 'message' => "Missing weekly_hours entry for {$day}."], 422);
+            }
+            $weeklyHours[$day] = [
+                'is_open' => (bool) $validated['weekly_hours'][$day]['is_open'],
+                'open_time' => $validated['weekly_hours'][$day]['open_time'] ?? '08:00',
+                'close_time' => $validated['weekly_hours'][$day]['close_time'] ?? '21:00',
+            ];
+        }
+
+        $actor = $request->user();
+        DB::table('outlet_operating_hours')->updateOrInsert(
+            ['tenant_id' => $tid, 'outlet_id' => $outlet->id],
+            [
+                'timezone' => $validated['timezone'],
+                'weekly_hours' => json_encode($weeklyHours),
+                'holiday_closures' => json_encode($validated['holiday_closures'] ?? []),
+                'updated_by' => $actor?->id,
+                'updated_at' => now(),
+                'created_at' => now(),
+            ]
+        );
+
+        $this->recordAuditLog('org.outlet_hours.updated', 'organization', 'outlet_operating_hours', (string) $outlet->id, ['timezone' => $validated['timezone']], null, $actor?->id, $actor?->name, $tid);
+
+        return $this->getOutletHours($request, $id);
+    }
+
+    // -------------------------------------------------------------------------
+    // #19 Unified Multi-Step Approval Workflow Rules Matrix
+    // -------------------------------------------------------------------------
+
+    public function getApprovalRules(Request $request): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $rules = app(OrganizationApprovalRules::class)->saved($tid);
+
+        return response()->json([
+            'status' => 'success',
+            'configured' => $rules !== [],
+            'data' => $rules ?: OrganizationApprovalRules::SUGGESTED,
+        ]);
+    }
+
+    public function updateApprovalRules(UpdateApprovalRulesRequest $request): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $validated = $request->validated();
+
+        $rules = array_map(fn (array $r) => [
+            'domain' => $r['domain'],
+            'min_amount' => round((float) $r['min_amount'], 2),
+            'required_role' => $r['required_role'],
+            'require_dual_approval' => (bool) ($r['require_dual_approval'] ?? false),
+        ], $validated['rules']);
+
+        $actor = $request->user();
+        DB::table('organization_approval_rules')->updateOrInsert(
+            ['tenant_id' => $tid],
+            [
+                'rules_json' => json_encode($rules),
+                'updated_by' => $actor?->id,
+                'updated_at' => now(),
+                'created_at' => now(),
+            ]
+        );
+
+        $this->recordAuditLog('org.approval_rules.updated', 'organization', 'organization_approval_rules', (string) $tid, ['count' => count($rules)], null, $actor?->id, $actor?->name, $tid);
+
+        return response()->json(['status' => 'success', 'data' => $rules]);
+    }
+
+    // -------------------------------------------------------------------------
+    // #20 Branded Document Template Builder
+    // -------------------------------------------------------------------------
+
+    public function getDocumentTemplates(Request $request): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $record = DB::table('organization_document_templates')->where('tenant_id', $tid)->first();
+
+        $defaults = [
+            'letterhead_title' => null,
+            'footer_text' => 'Thank you for your business!',
+            'tax_id_label' => 'VAT TIN',
+            'language' => 'bilingual',
+            'paper_size' => '80mm',
+            'show_logo' => true,
+            'show_qr_code' => true,
+        ];
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $record ? array_merge($defaults, json_decode((string) $record->templates_json, true) ?: []) : $defaults,
+        ]);
+    }
+
+    public function updateDocumentTemplates(Request $request): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $validated = $request->validate([
+            'letterhead_title' => ['nullable', 'string', 'max:160'],
+            'footer_text' => ['nullable', 'string', 'max:500'],
+            'tax_id_label' => ['nullable', 'string', 'max:60'],
+            'language' => ['required', 'in:en,km,bilingual'],
+            'paper_size' => ['required', 'in:58mm,80mm,a4'],
+            'show_logo' => ['nullable', 'boolean'],
+            'show_qr_code' => ['nullable', 'boolean'],
+        ]);
+
+        $actor = $request->user();
+        DB::table('organization_document_templates')->updateOrInsert(
+            ['tenant_id' => $tid],
+            [
+                'templates_json' => json_encode($validated),
+                'updated_by' => $actor?->id,
+                'updated_at' => now(),
+                'created_at' => now(),
+            ]
+        );
+
+        $this->recordAuditLog('org.document_templates.updated', 'organization', 'organization_document_templates', (string) $tid, ['language' => $validated['language'], 'paper_size' => $validated['paper_size']], null, $actor?->id, $actor?->name, $tid);
+
+        return response()->json(['status' => 'success', 'data' => $validated]);
+    }
+
+    // -------------------------------------------------------------------------
+    // #21 Automated Scheduled Executive Reports & Email Digest
+    // -------------------------------------------------------------------------
+
+    public function listScheduledReports(Request $request): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $rows = DB::table('organization_scheduled_reports')
+            ->where('tenant_id', $tid)
+            ->orderByDesc('id')
+            ->get()
+            ->map(function ($row) {
+                $row->recipients = json_decode((string) $row->recipients, true) ?: [];
+                $row->outlet_ids = $row->outlet_ids ? (json_decode((string) $row->outlet_ids, true) ?: []) : [];
+                $row->is_active = (bool) $row->is_active;
+
+                return $row;
+            });
+
+        return response()->json(['status' => 'success', 'data' => $rows]);
+    }
+
+    public function storeScheduledReport(Request $request): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $validated = $request->validate([
+            'name' => ['required', 'string', 'min:2', 'max:160', 'not_regex:/[\r\n]/'],
+            'report_type' => ['required', 'in:executive_kpi,sales_summary,inventory_alerts,staff_attendance'],
+            'frequency' => ['required', 'in:daily,weekly,monthly'],
+            'day_of_week' => ['nullable', 'integer', 'min:0', 'max:6'],
+            'send_time' => ['nullable', 'date_format:H:i'],
+            'recipients' => ['required', 'array', 'list', 'min:1', 'max:20'],
+            'recipients.*' => ['required', 'email:rfc'],
+            'outlet_ids' => ['nullable', 'array', 'list'],
+            'outlet_ids.*' => ['integer', 'min:1', 'distinct'],
+            'is_active' => ['nullable', 'boolean'],
+        ]);
+
+        if (! empty($validated['outlet_ids'])) {
+            $ownedCount = DB::table('outlets')->where('tenant_id', $tid)->whereIn('id', $validated['outlet_ids'])->count();
+            if ($ownedCount !== count(array_unique($validated['outlet_ids']))) {
+                return response()->json(['status' => 'error', 'message' => 'One or more outlets do not belong to this workspace.'], 422);
+            }
+        }
+
+        $actor = $request->user();
+        $id = DB::table('organization_scheduled_reports')->insertGetId([
+            'uuid' => (string) Str::uuid(),
+            'tenant_id' => $tid,
+            'name' => $validated['name'],
+            'report_type' => $validated['report_type'],
+            'frequency' => $validated['frequency'],
+            'day_of_week' => $validated['frequency'] === 'weekly' ? ($validated['day_of_week'] ?? 1) : null,
+            'send_time' => $validated['send_time'] ?? '08:00',
+            'recipients' => json_encode(array_values(array_unique($validated['recipients']))),
+            'outlet_ids' => ! empty($validated['outlet_ids']) ? json_encode(array_map('intval', $validated['outlet_ids'])) : null,
+            'is_active' => (bool) ($validated['is_active'] ?? true),
+            'created_by' => $actor?->id,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $this->recordAuditLog('org.scheduled_report.created', 'organization', 'organization_scheduled_reports', (string) $id, ['report_type' => $validated['report_type']], null, $actor?->id, $actor?->name, $tid);
+
+        $row = DB::table('organization_scheduled_reports')->where('tenant_id', $tid)->where('id', $id)->first();
+        $row->recipients = json_decode((string) $row->recipients, true) ?: [];
+        $row->outlet_ids = $row->outlet_ids ? (json_decode((string) $row->outlet_ids, true) ?: []) : [];
+        $row->is_active = (bool) $row->is_active;
+
+        return response()->json(['status' => 'success', 'data' => $row], 201);
+    }
+
+    public function destroyScheduledReport(Request $request, string $id): JsonResponse
+    {
+        $tid = $this->requireTenantId($request);
+        $query = DB::table('organization_scheduled_reports')->where('tenant_id', $tid);
+        $row = ctype_digit($id) ? $query->where('id', (int) $id)->first() : $query->where('uuid', $id)->first();
+        abort_unless($row !== null, 404, 'Scheduled report not found.');
+
+        DB::table('organization_scheduled_reports')->where('tenant_id', $tid)->where('id', $row->id)->delete();
+
+        $actor = $request->user();
+        $this->recordAuditLog('org.scheduled_report.deleted', 'organization', 'organization_scheduled_reports', (string) $row->id, ['name' => $row->name], null, $actor?->id, $actor?->name, $tid);
+
+        return response()->json(['status' => 'success', 'message' => 'Scheduled report deleted.']);
+    }
+
+    private function findOwnedOutlet(int $tenantId, string $identifier): Outlet
+    {
+        $query = Outlet::query()->where('tenant_id', $tenantId);
+        $outlet = ctype_digit($identifier)
+            ? $query->where('id', (int) $identifier)->first()
+            : $query->where('uuid', $identifier)->first();
+        abort_unless($outlet !== null, 404, 'Outlet not found in this workspace.');
+
+        return $outlet;
     }
 }

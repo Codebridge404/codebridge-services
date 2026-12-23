@@ -10,6 +10,7 @@ use App\Http\Controllers\HealthController;
 use App\Http\Controllers\Internal\InternalDiagnosticsController;
 use App\Http\Controllers\Internal\InternalHrmSyncController;
 use App\Http\Controllers\Internal\InternalOperationsSyncController;
+use App\Http\Controllers\Internal\OrganizationReportController;
 use App\Http\Middleware\InternalServiceAuthMiddleware;
 use Illuminate\Support\Facades\Route;
 
@@ -23,6 +24,7 @@ Route::prefix('v1')->group(function () {
     Route::middleware([InternalServiceAuthMiddleware::class, 'throttle:120,1'])
         ->prefix('internal')
         ->group(function () {
+            Route::post('/organization-report', OrganizationReportController::class);
             Route::get('/diagnostics/metrics', [InternalDiagnosticsController::class, 'metrics']);
             Route::get('/search', [InternalOperationsSyncController::class, 'search']);
             Route::get('/deliveries', [InternalOperationsSyncController::class, 'deliveries']);

@@ -14,6 +14,7 @@ use App\Policies\SaasSubscriptionPolicy;
 use App\Policies\SecurityEventPolicy;
 use App\Policies\TenantPolicy;
 use App\Policies\UserPolicy;
+use App\Services\ImageService;
 use App\Support\TelemetryEmitter;
 use Dedoc\Scramble\Configuration\OperationTransformers;
 use Dedoc\Scramble\Scramble;
@@ -41,7 +42,7 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->scoped(ImageService::class);
     }
 
     /**

@@ -212,7 +212,7 @@ class UserController extends Controller
                 ->first();
         }
 
-        abort_unless($record, 422, 'The selected role does not exist.');
+        abort_unless($record !== null, 422, 'The selected role does not exist.');
         if (! $isSuperAdmin) {
             abort_if($record->slug === 'super_admin', 403, 'Only a super administrator may assign this role.');
         }
@@ -777,7 +777,7 @@ class UserController extends Controller
         return response()->json([
             'status' => 'success',
             'message' => 'PIN authorized successfully.',
-            'data' => ['tenant_id' => $callerTenantId, 'user_id' => $supervisor->id, 'user_name' => $supervisor->name, 'role' => $supervisor->role],
+            'data' => ['tenant_id' => $callerTenantId, 'user_id' => $supervisor->id, 'user_name' => $supervisor->name, 'role' => $supervisor->role, 'roles' => $context['roles']],
         ]);
     }
 

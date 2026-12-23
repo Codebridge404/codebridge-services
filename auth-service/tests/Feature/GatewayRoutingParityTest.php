@@ -23,6 +23,14 @@ class GatewayRoutingParityTest extends TestCase
         $this->assertIsString($opsConf);
         $this->assertIsString($k8sConfigMap);
 
+        foreach ([$authConf.$opsConf, $k8sConfigMap] as $config) {
+            foreach (['/api/v1/organization/', '/api/v1/hrm/leaves/'] as $route) {
+                $this->assertMatchesRegularExpression('~location '.preg_quote($route, '~').'\s*\{[^}]*fastcgi_pass auth_service;~', $config);
+            }
+            $this->assertMatchesRegularExpression('~location = /api/v1/internal/organization-report\s*\{[^}]*fastcgi_pass operations_service;~', $config);
+            $this->assertMatchesRegularExpression('~location (?:= /api/v1/internal/approval-rule|/api/v1/internal)\s*\{[^}]*fastcgi_pass auth_service;~', $config);
+        }
+
         foreach (['/api/v1/security-events', '/api/v1/request-logs', '/api/v1/refresh-tokens', '/api/v1/user-sessions', '/api/v1/telegram-alerts'] as $route) {
             $this->assertStringContainsString($route, $authConf);
             $this->assertStringContainsString($route, $k8sConfigMap);

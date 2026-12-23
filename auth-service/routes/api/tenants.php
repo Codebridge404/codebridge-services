@@ -45,4 +45,14 @@ Route::middleware(['role:organization,organization_owner,owner,admin,tenant_admi
     Route::get('/tenants/export-data', [OrganizationSuiteController::class, 'listExports']);
     Route::post('/tenants/export-data', [OrganizationSuiteController::class, 'createExport']);
     Route::get('/tenants/export-data/{id}/download', [OrganizationSuiteController::class, 'downloadExport'])->whereNumber('id');
+
+    // Organization Enhancement Suite (#17, #19, #20, #21)
+    Route::get('/organization/onboarding-status', [OrganizationSuiteController::class, 'onboardingStatus']);
+    Route::get('/organization/approval-rules', [OrganizationSuiteController::class, 'getApprovalRules']);
+    Route::put('/organization/approval-rules', [OrganizationSuiteController::class, 'updateApprovalRules']);
+    Route::get('/organization/templates', [OrganizationSuiteController::class, 'getDocumentTemplates']);
+    Route::put('/organization/templates', [OrganizationSuiteController::class, 'updateDocumentTemplates']);
+    Route::get('/organization/scheduled-reports', [OrganizationSuiteController::class, 'listScheduledReports']);
+    Route::post('/organization/scheduled-reports', [OrganizationSuiteController::class, 'storeScheduledReport']);
+    Route::delete('/organization/scheduled-reports/{id}', [OrganizationSuiteController::class, 'destroyScheduledReport']);
 });

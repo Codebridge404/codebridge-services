@@ -1,14 +1,15 @@
 <?php
 
-use App\Http\Controllers\Security\AuditLogController;
 use App\Http\Controllers\Crm\CustomerController;
 use App\Http\Controllers\Crm\CustomerLoyaltyController;
+use App\Http\Controllers\Crm\GiftCardController;
+use App\Http\Controllers\Crm\StoreCreditInvoiceController;
 use App\Http\Controllers\Organization\DepartmentController;
 use App\Http\Controllers\Organization\EmployeeController;
-use App\Http\Controllers\Crm\GiftCardController;
+use App\Http\Controllers\Organization\OrganizationSuiteController;
 use App\Http\Controllers\Organization\OutletController;
-use App\Http\Controllers\Crm\StoreCreditInvoiceController;
 use App\Http\Controllers\Organization\SupplierController;
+use App\Http\Controllers\Security\AuditLogController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -35,7 +36,7 @@ Route::middleware('role:organization,admin,super_admin,outlet_manager')->group(f
 
     // Outlets CRUD & POS Business Profiles
     Route::get('/outlets/business-profiles', [OutletController::class, 'listBusinessProfiles']);
-    Route::get('/outlets/staff-transfers', [\App\Http\Controllers\Organization\OrganizationSuiteController::class, 'listStaffTransfers']);
+    Route::get('/outlets/staff-transfers', [OrganizationSuiteController::class, 'listStaffTransfers']);
     Route::post('/outlets', [OutletController::class, 'store'])->middleware('quota:outlets');
     Route::put('/outlets/{id}', [OutletController::class, 'update']);
     Route::delete('/outlets/{id}', [OutletController::class, 'destroy']);
@@ -88,6 +89,11 @@ Route::middleware('role:organization,admin,super_admin,outlet_manager')->group(f
 Route::get('/audit-logs', [AuditLogController::class, 'index'])
     ->middleware('role:organization,organization_owner,owner,admin,tenant_admin');
 
-Route::post('/outlets/{id}/transfer-staff', [\App\Http\Controllers\Organization\OrganizationSuiteController::class, 'transferStaff'])
+Route::middleware('role:organization,organization_owner,owner,admin,tenant_admin,super_admin,outlet_manager')->group(function () {
+    Route::get('/outlets/{id}/hours', [OrganizationSuiteController::class, 'getOutletHours']);
+    Route::put('/outlets/{id}/hours', [OrganizationSuiteController::class, 'updateOutletHours']);
+});
+
+Route::post('/outlets/{id}/transfer-staff', [OrganizationSuiteController::class, 'transferStaff'])
     ->whereNumber('id')
     ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,super_admin');

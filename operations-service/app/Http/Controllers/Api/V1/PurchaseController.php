@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Services\OperationApproval;
 use App\Services\TenantAuthorizationService;
 use App\Support\TenantCatalogCache;
 use App\Traits\ResolvesTenantContext;
@@ -13,16 +14,22 @@ use Illuminate\Support\Facades\DB;
  * [BD-0100] Supplier Purchase Orders, Goods Receipt & Cost Tracking Controller
  *
  * @ticket BD-0100
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Http/Controllers/Api/V1/PurchaseController.php
+ *
  * @related-model DB table purchase_orders, DB table purchase_order_items
+ *
  * @entry-point PurchaseController::index(), store(), show(), receiveGoods(), cancel()
+ *
  * @routes
  *  - GET  /api/v1/purchases
  *  - POST /api/v1/purchases
  *  - GET  /api/v1/purchases/{id}
  *  - POST /api/v1/purchases/{id}/receive
  *  - POST /api/v1/purchases/{id}/cancel
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -75,11 +82,12 @@ class PurchaseController extends Controller
         $perPage = min(100, max(1, (int) $request->query('per_page', 30)));
         $query = DB::table('purchases');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $query->where('tenant_id', $tenantId);
         }
 
         $paginator = $query->orderBy('created_at', 'desc')->paginate($perPage);
+
         return response()->json([
             'status' => 'success',
             'data' => $paginator->items(),
@@ -99,11 +107,12 @@ class PurchaseController extends Controller
         $perPage = min(100, max(1, (int) $request->query('per_page', 30)));
         $query = DB::table('purchase_orders');
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $query->where('tenant_id', $tenantId);
         }
 
         $paginator = $query->orderBy('created_at', 'desc')->paginate($perPage);
+
         return response()->json([
             'status' => 'success',
             'data' => $paginator->items(),
@@ -124,12 +133,23 @@ class PurchaseController extends Controller
             'supplier' => 'required|string|max:255',
             'po_number' => 'nullable|string|max:100',
             'items_count' => 'nullable|integer|min:1',
-            'est_total' => 'required|numeric|min:0',
+            'est_total' => 'required|numeric|decimal:0,2|min:0|max:9999999999.99',
             'order_date' => 'nullable|date',
             'status' => 'nullable|string|in:pending,ordered,approved,received,cancelled',
         ]);
 
-        $poNumber = $validated['po_number'] ?? ('PO-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4)));
+        $save = fn () => $this->createOrder($writeTenantId, $validated);
+        if (in_array($validated['status'] ?? 'ordered', ['pending', 'cancelled'], true)) {
+            return $save();
+        }
+
+        return app(OperationApproval::class)->run($request, (int) $writeTenantId, 'purchase_orders',
+            $validated['est_total'], ['create', $validated], $save);
+    }
+
+    private function createOrder(?string $writeTenantId, array $validated)
+    {
+        $poNumber = $validated['po_number'] ?? ('PO-'.date('Ymd').'-'.strtoupper(substr(uniqid(), -4)));
 
         $id = DB::table('purchase_orders')->insertGetId([
             'tenant_id' => $writeTenantId,
@@ -144,6 +164,7 @@ class PurchaseController extends Controller
         ]);
 
         $po = DB::table('purchase_orders')->where('id', $id)->first();
+
         return response()->json(['status' => 'success', 'data' => $po], 201);
     }
 
@@ -152,7 +173,7 @@ class PurchaseController extends Controller
         $this->getTenantId($request, true);
 
         $po = DB::table('purchase_orders')->where('id', $id)->first();
-        if (!$po) {
+        if (! $po) {
             return response()->json(['status' => 'error', 'message' => 'PO not found'], 404);
         }
 
@@ -162,13 +183,24 @@ class PurchaseController extends Controller
             'status' => 'required|string|in:pending,ordered,approved,received,cancelled',
         ]);
 
-        DB::table('purchase_orders')->where('id', $id)->update([
-            'status' => $validated['status'],
-            'updated_at' => now(),
-        ]);
+        $save = function () use ($po, $validated) {
+            $query = DB::table('purchase_orders')->where('tenant_id', $po->tenant_id)->where('id', $po->id);
 
-        $po = DB::table('purchase_orders')->where('id', $id)->first();
-        return response()->json(['status' => 'success', 'data' => $po]);
+            return DB::transaction(function () use ($query, $po, $validated) {
+                $current = $query->lockForUpdate()->first();
+                abort_unless($current && $current->status === $po->status && $current->est_total === $po->est_total,
+                    409, 'Purchase order changed. Review it again.');
+                $query->update(['status' => $validated['status'], 'updated_at' => now()]);
+
+                return response()->json(['status' => 'success', 'data' => $query->first()]);
+            });
+        };
+        if (in_array($validated['status'], ['pending', 'cancelled'], true)) {
+            return $save();
+        }
+
+        return app(OperationApproval::class)->run($request, (int) $po->tenant_id, 'purchase_orders',
+            $po->est_total, ['status', $po->id, $po->status, $validated['status']], $save);
     }
 
     public function receive(Request $request, $id)
@@ -178,7 +210,7 @@ class PurchaseController extends Controller
 
         $po = DB::table('purchase_orders')->where('id', $id)->first();
 
-        if (!$po) {
+        if (! $po) {
             return response()->json(['status' => 'error', 'message' => 'PO not found'], 404);
         }
 
@@ -212,8 +244,18 @@ class PurchaseController extends Controller
             $this->assertProductBelongsToTenant($item['product_id'], $writeTenantId, $isSuperAdminAll);
         }
 
+        $itemTotal = array_sum(array_map(fn ($item) => $item['quantity'] * ($item['unit_cost'] ?? 0), $items));
+
+        return app(OperationApproval::class)->run($request, (int) $writeTenantId, 'purchase_orders',
+            max($itemTotal, $po->est_total), ['receive', $po->id, $outletId, $items],
+            fn () => $this->receiveOrder($po, $id, $writeTenantId, $userId, $outletId, $items));
+    }
+
+    private function receiveOrder(object $po, $id, $writeTenantId, $userId, $outletId, array $items)
+    {
         DB::transaction(function () use ($po, $id, $writeTenantId, $userId, $outletId, $items) {
-            $locked = DB::table('purchase_orders')->where('id', $id)->lockForUpdate()->first();
+            $locked = DB::table('purchase_orders')->where('tenant_id', $writeTenantId)->where('id', $id)->lockForUpdate()->first();
+            abort_unless($locked && $locked->est_total === $po->est_total, 409, 'Purchase order changed. Review it again.');
             abort_unless($locked && in_array($locked->status, ['pending', 'ordered', 'approved'], true), 409, 'This purchase order is no longer receivable.');
             DB::table('outlets')->where('id', $outletId)->lockForUpdate()->first();
             DB::table('purchase_orders')->where('id', $id)->update([
@@ -225,7 +267,7 @@ class PurchaseController extends Controller
                 'tenant_id' => $writeTenantId,
                 'purchase_ref' => $po->po_number,
                 'supplier' => $po->supplier,
-                'invoice_no' => 'INV-' . strtoupper(substr(uniqid(), -6)),
+                'invoice_no' => 'INV-'.strtoupper(substr(uniqid(), -6)),
                 'total_amount' => $po->est_total,
                 'status' => 'received',
                 'received_date' => now()->toDateString(),
@@ -278,11 +320,12 @@ class PurchaseController extends Controller
             }
         });
 
-        if (!empty($items)) {
+        if (! empty($items)) {
             TenantCatalogCache::invalidate($writeTenantId, 'products');
         }
 
         $updated = DB::table('purchase_orders')->where('id', $id)->first();
+
         return response()->json(['status' => 'success', 'data' => $updated, 'message' => 'PO received and stock updated.']);
     }
 
@@ -305,7 +348,7 @@ class PurchaseController extends Controller
             ->where('p.is_active', true)
             ->where('p.min_reorder_point', '>', 0);
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $productsQuery->where('p.tenant_id', $resolvedTenantId);
         }
 
@@ -324,17 +367,17 @@ class PurchaseController extends Controller
 
         $defaultSupplier = DB::table('suppliers')
             ->where('is_active', true)
-            ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $resolvedTenantId))
+            ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $resolvedTenantId))
             ->first();
         $defaultSupplierName = $defaultSupplier?->name ?? 'Standard Distribution Co.';
 
         $productIds = $products->pluck('id')->all();
         $balancesByProduct = [];
-        if (!empty($productIds)) {
+        if (! empty($productIds)) {
             $balancesByProduct = DB::table('inventory_balances')
                 ->whereIn('product_id', $productIds)
-                ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $resolvedTenantId))
-                ->when(!empty($outletId), fn ($q) => $q->where('outlet_id', $outletId))
+                ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $resolvedTenantId))
+                ->when(! empty($outletId), fn ($q) => $q->where('outlet_id', $outletId))
                 ->select('product_id', DB::raw('COALESCE(SUM(on_hand), 0) as total_on_hand'))
                 ->groupBy('product_id')
                 ->pluck('total_on_hand', 'product_id')
@@ -360,7 +403,7 @@ class PurchaseController extends Controller
 
                 $supplierName = $product->brand_name ? "{$product->brand_name} Supplies" : $defaultSupplierName;
 
-                if (!isset($suggestionsBySupplier[$supplierName])) {
+                if (! isset($suggestionsBySupplier[$supplierName])) {
                     $suggestionsBySupplier[$supplierName] = [
                         'supplier' => $supplierName,
                         'items' => [],
@@ -426,11 +469,11 @@ class PurchaseController extends Controller
             foreach ($suppliersData as $suppData) {
                 $supplierName = $suppData['supplier'];
 
-                if (!empty($selectedSuppliers) && !in_array($supplierName, $selectedSuppliers)) {
+                if (! empty($selectedSuppliers) && ! in_array($supplierName, $selectedSuppliers)) {
                     continue;
                 }
 
-                $poNumber = 'PO-AUTO-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4));
+                $poNumber = 'PO-AUTO-'.date('Ymd').'-'.strtoupper(substr(uniqid(), -4));
 
                 $id = DB::table('purchase_orders')->insertGetId([
                     'tenant_id' => $writeTenantId,
@@ -452,7 +495,7 @@ class PurchaseController extends Controller
 
         return response()->json([
             'status' => 'success',
-            'message' => count($createdPOs) . ' automated Purchase Orders generated successfully.',
+            'message' => count($createdPOs).' automated Purchase Orders generated successfully.',
             'data' => $createdPOs,
         ], 201);
     }

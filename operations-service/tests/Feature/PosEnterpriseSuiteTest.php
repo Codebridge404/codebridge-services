@@ -38,6 +38,7 @@ class PosEnterpriseSuiteTest extends TestCase
         config(['services.auth.verify_via_http' => true]);
         $this->withToken('pos-fixture-'.$user->id);
         $auth = $this->mock(AuthServiceClient::class);
+        $auth->shouldReceive('approvalRule')->andReturn(null)->byDefault();
         $auth->shouldReceive('authorizeContext')->andReturn([
             'authorized' => true,
             'data' => [
@@ -318,6 +319,30 @@ class PosEnterpriseSuiteTest extends TestCase
         $this->assertNotNull($found);
         $this->assertSame($shiftId, $found['active_shift_id']);
         $this->assertSame($user->id, $found['active_cashier_id']);
+    }
+
+    public function test_void_approval_depends_on_verified_supervisor_identity(): void
+    {
+        $manager = $this->actingUser(10, 'outlet_manager');
+        $auth = app(AuthServiceClient::class);
+        $auth->shouldReceive('approvalRule')->with(10, 'pos_voids', 100.0, \Mockery::any())->andReturn([
+            'required_role' => 'supervisor', 'require_dual_approval' => true,
+        ]);
+        $auth->shouldReceive('supervisorIdentity')->andReturnUsing(fn ($pin) => (object) [
+            'id' => $pin === '1100' ? 111 : 112, 'name' => 'Reviewer',
+            'roles' => [$pin === '3300' ? 'outlet_manager' : 'supervisor'],
+        ]);
+        $sale = DB::table('sales')->insertGetId(['tenant_id' => 10, 'outlet_id' => $this->seedOutlet(10),
+            'register_id' => 1, 'user_id' => $manager->id, 'receipt_number' => 'T001', 'idempotency_key' => 'void-test',
+            'subtotal' => 100, 'grand_total' => 100, 'created_at' => now()]);
+        $path = "/api/v1/pos/sales/$sale/void";
+        $payload = ['reason' => 'Customer cancelled order'];
+        $this->postJson($path, ['pin' => '3300'] + $payload)->assertForbidden();
+        $payload['approval_id'] = $this->postJson($path, ['pin' => '1100'] + $payload)->assertStatus(202)->json('data.approval_id');
+        $this->postJson($path, ['pin' => '1100'] + $payload)->assertForbidden();
+        $this->assertDatabaseHas('sales', ['id' => $sale, 'status' => 'completed']);
+        $this->postJson($path, ['pin' => '2200'] + $payload)->assertOk();
+        $this->assertDatabaseHas('sales', ['id' => $sale, 'status' => 'voided']);
     }
 
     public function test_supervisor_pin_override_and_sale_void(): void

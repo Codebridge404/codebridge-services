@@ -10,6 +10,7 @@ namespace App\Http\Controllers\Hrm;
 
 use App\Http\Controllers\Controller;
 use App\Services\NotificationInboxService;
+use App\Services\OrganizationApprovalRules;
 use App\Services\UserAuthorizationService;
 use Carbon\Carbon;
 use Carbon\CarbonPeriod;
@@ -595,6 +596,24 @@ class HrmPolicyHolidayLeaveController extends Controller
             }
 
             if ($targetStatus === 'approved') {
+                $rule = app(OrganizationApprovalRules::class)->matching($tenantId, 'leave_requests', 0);
+                if ($rule) {
+                    $context = UserAuthorizationService::resolveAuthorizationContext($actor, null, $tenantId, true);
+                    $role = $rule['required_role'];
+                    abort_unless($context['authorized'] && in_array($role, $context['roles'], true), 403, 'Required leave approval role is missing.');
+                    if ($rule['require_dual_approval']) {
+                        if (! $req->first_approved_by || $req->first_approval_role !== $role
+                            || ! $req->first_approved_at || Carbon::parse($req->first_approved_at)->lte(now()->subMinutes(30))) {
+                            DB::table('hrm_leave_requests')->where('tenant_id', $tenantId)->where('id', $id)->update([
+                                'first_approved_by' => $actor->id, 'first_approved_at' => now(),
+                                'first_approval_role' => $role, 'updated_at' => now(),
+                            ]);
+
+                            return ['code' => 202, 'body' => ['status' => 'pending', 'message' => 'A second leave approver is required within 30 minutes.']];
+                        }
+                        abort_if((int) $req->first_approved_by === (int) $actor->id, 403, 'A different leave approver is required.');
+                    }
+                }
                 $year = Carbon::parse($req->start_date)->year;
                 self::ensureBalance($tenantId, (int) $req->employee_id, (int) $req->leave_type_id, $year);
                 $bal = DB::table('hrm_leave_balances')

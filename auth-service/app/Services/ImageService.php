@@ -22,6 +22,8 @@ use Illuminate\Support\Str;
  */
 class ImageService
 {
+    private ?string $verifiedDigest = null;
+
     public const ALLOWED_RASTER_EXTENSIONS = ['jpeg', 'jpg', 'png', 'gif', 'webp'];
 
     public const ALLOWED_RASTER_MIMES = [
@@ -169,12 +171,15 @@ class ImageService
             return false;
         }
 
-        $image = @imagecreatefromstring($rawBytes);
-        if ($image === false) {
+        // Reuse the result only for identical bytes checked earlier in this request.
+        $digest = hash('sha256', $rawBytes);
+        if ($this->verifiedDigest === $digest) {
+            return true;
+        }
+        if (@imagecreatefromstring($rawBytes) === false) {
             return false;
         }
-
-        imagedestroy($image);
+        $this->verifiedDigest = $digest;
 
         return true;
     }
@@ -272,7 +277,6 @@ class ImageService
      */
     public function storeAvatar(mixed $file, int|string $userId, ?string $oldAvatarUrl = null): string
     {
-        $this->assertSafeRasterSource($file);
         $webpBytes = $this->convertToWebp($file);
 
         if ($webpBytes !== null) {
@@ -298,7 +302,6 @@ class ImageService
      */
     public function storeLogo(mixed $file, int|string $tenantId, ?string $oldLogoUrl = null): string
     {
-        $this->assertSafeRasterSource($file);
         $webpBytes = $this->convertToWebp($file, 85);
 
         if ($webpBytes !== null) {
