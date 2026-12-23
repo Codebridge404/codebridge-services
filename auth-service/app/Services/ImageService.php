@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-21
+ * Task: Fix false-positive SVG/script rejection on valid raster uploads with metadata/binary matches
+ */
+
 namespace App\Services;
 
 use Illuminate\Http\UploadedFile;
@@ -42,7 +48,7 @@ class ImageService
         }
 
         if (stripos($trimmed, 'data:') === 0) {
-            if (!preg_match('/^data:image\/(jpeg|jpg|png|gif|webp);base64,(.+)$/is', $trimmed, $matches)) {
+            if (! preg_match('/^data:image\/(jpeg|jpg|png|gif|webp);base64,(.+)$/is', $trimmed, $matches)) {
                 return false;
             }
 
@@ -51,7 +57,7 @@ class ImageService
                 return false;
             }
 
-            return !self::containsDangerousMarkup($decoded);
+            return ! self::containsDangerousMarkup($decoded);
         }
 
         $path = parse_url($trimmed, PHP_URL_PATH) ?: $trimmed;
@@ -81,18 +87,18 @@ class ImageService
                 }
             }
 
-            if ($ext !== '' && !in_array($ext, self::ALLOWED_RASTER_EXTENSIONS, true)) {
+            if ($ext !== '' && ! in_array($ext, self::ALLOWED_RASTER_EXTENSIONS, true)) {
                 throw new \InvalidArgumentException('Only raster image formats (jpeg, jpg, png, gif, webp) are permitted.');
             }
 
-            if ($guessed !== '' && $guessed !== 'bin' && !in_array($guessed, self::ALLOWED_RASTER_EXTENSIONS, true)) {
+            if ($guessed !== '' && $guessed !== 'bin' && ! in_array($guessed, self::ALLOWED_RASTER_EXTENSIONS, true)) {
                 throw new \InvalidArgumentException('Uploaded file content is not a supported raster image format.');
             }
 
             $realPath = $source->getRealPath();
             if ($realPath && is_readable($realPath)) {
                 $head = @file_get_contents($realPath, false, null, 0, 8192);
-                if (is_string($head) && self::containsDangerousMarkup($head)) {
+                if (is_string($head) && self::containsDangerousMarkup($head) && ! $this->isReencodableRasterFile($realPath)) {
                     throw new \InvalidArgumentException('SVG or script markup inside uploaded file is not permitted.');
                 }
             }
@@ -107,16 +113,18 @@ class ImageService
             }
 
             if (stripos($trimmed, 'data:') === 0) {
-                if (!self::isSafeImageUrlOrDataUri($trimmed)) {
+                if (! self::isSafeImageUrlOrDataUri($trimmed)) {
                     throw new \InvalidArgumentException('Unsupported or unsafe image data URI format (SVGs are not permitted).');
                 }
+
                 return;
             }
 
             if (preg_match('#^https?://#i', $trimmed) || str_starts_with($trimmed, '/storage/')) {
-                if (!self::isSafeImageUrlOrDataUri($trimmed)) {
+                if (! self::isSafeImageUrlOrDataUri($trimmed)) {
                     throw new \InvalidArgumentException('SVG image URLs are not permitted.');
                 }
+
                 return;
             }
 
@@ -132,10 +140,59 @@ class ImageService
     }
 
     /**
+     * Confirm a file is a genuine raster image (valid magic bytes, dimensions, and GD-decodable)
+     * so legitimate photos containing EXIF/XMP metadata or random compressed bytes matching
+     * markup heuristics are accepted and safely re-encoded to clean WebP pixels.
+     */
+    protected function isReencodableRasterFile(string $realPath): bool
+    {
+        if (! function_exists('imagecreatefromstring')) {
+            return false;
+        }
+
+        $rawBytes = @file_get_contents($realPath);
+        if (! is_string($rawBytes) || strlen($rawBytes) < 12) {
+            return false;
+        }
+
+        if (! $this->hasRasterMagicBytes($rawBytes)) {
+            return false;
+        }
+
+        $info = @getimagesize($realPath);
+        if (! is_array($info) || ($info[0] ?? 0) <= 0 || ($info[1] ?? 0) <= 0) {
+            return false;
+        }
+
+        $detectedMime = strtolower((string) ($info['mime'] ?? ''));
+        if (! in_array($detectedMime, self::ALLOWED_RASTER_MIMES, true)) {
+            return false;
+        }
+
+        $image = @imagecreatefromstring($rawBytes);
+        if ($image === false) {
+            return false;
+        }
+
+        imagedestroy($image);
+
+        return true;
+    }
+
+    protected function hasRasterMagicBytes(string $bytes): bool
+    {
+        return str_starts_with($bytes, "\xFF\xD8\xFF") // JPEG
+            || str_starts_with($bytes, "\x89PNG\r\n\x1A\n") // PNG
+            || str_starts_with($bytes, 'GIF87a')
+            || str_starts_with($bytes, 'GIF89a')
+            || $this->isWebpBinary($bytes);
+    }
+
+    /**
      * Convert any supported raster image (file, binary, or Base64 data URL) into WebP format.
      *
-     * @param UploadedFile|string $imageSource
-     * @param int $quality Compression quality (1-100, default: 85)
+     * @param  UploadedFile|string  $imageSource
+     * @param  int  $quality  Compression quality (1-100, default: 85)
      * @return string|null WebP binary bytes, or null on unsupported/corrupted format
      */
     public function convertToWebp(mixed $imageSource, int $quality = 85): ?string
@@ -166,10 +223,11 @@ class ImageService
         }
 
         // If GD is unavailable, check if already valid WebP binary
-        if (!function_exists('imagecreatefromstring')) {
+        if (! function_exists('imagecreatefromstring')) {
             if ($this->isWebpBinary($rawBytes)) {
                 return $rawBytes;
             }
+
             return null;
         }
 
@@ -180,11 +238,12 @@ class ImageService
             if ($this->isWebpBinary($rawBytes)) {
                 return $rawBytes;
             }
+
             return null;
         }
 
         // Ensure palette images (e.g. 8-bit PNG / GIF) are promoted to truecolor
-        if (!imageistruecolor($image)) {
+        if (! imageistruecolor($image)) {
             imagepalettetotruecolor($image);
         }
 
@@ -198,16 +257,17 @@ class ImageService
         $webpBytes = ob_get_clean();
         imagedestroy($image);
 
-        return $success && !empty($webpBytes) ? $webpBytes : null;
+        return $success && ! empty($webpBytes) ? $webpBytes : null;
     }
 
     /**
      * Store user avatar: Converts image to .webp and uploads to MinIO S3 object storage.
      *
-     * @param UploadedFile|string $file Uploaded file or base64 data URL
-     * @param int|string $userId User identifier for namespacing
-     * @param string|null $oldAvatarUrl Optional previous avatar URL to garbage-collect
+     * @param  UploadedFile|string  $file  Uploaded file or base64 data URL
+     * @param  int|string  $userId  User identifier for namespacing
+     * @param  string|null  $oldAvatarUrl  Optional previous avatar URL to garbage-collect
      * @return string Publicly accessible URL of the uploaded .webp avatar
+     *
      * @throws \RuntimeException If storage fails completely
      */
     public function storeAvatar(mixed $file, int|string $userId, ?string $oldAvatarUrl = null): string
@@ -216,11 +276,11 @@ class ImageService
         $webpBytes = $this->convertToWebp($file);
 
         if ($webpBytes !== null) {
-            $filename = 'avatars/avatar_' . $userId . '_' . Str::random(16) . '.webp';
+            $filename = 'avatars/avatar_'.$userId.'_'.Str::random(16).'.webp';
             $mimeType = 'image/webp';
             $contentToUpload = $webpBytes;
         } else {
-            [$filename, $mimeType, $contentToUpload] = $this->prepareSafeRasterFallback($file, 'avatars/avatar_' . $userId);
+            [$filename, $mimeType, $contentToUpload] = $this->prepareSafeRasterFallback($file, 'avatars/avatar_'.$userId);
         }
 
         $url = $this->uploadToMinio($contentToUpload, $filename, $mimeType);
@@ -242,11 +302,11 @@ class ImageService
         $webpBytes = $this->convertToWebp($file, 85);
 
         if ($webpBytes !== null) {
-            $filename = 'logos/logo_' . $tenantId . '_' . Str::random(16) . '.webp';
+            $filename = 'logos/logo_'.$tenantId.'_'.Str::random(16).'.webp';
             $mimeType = 'image/webp';
             $contentToUpload = $webpBytes;
         } else {
-            [$filename, $mimeType, $contentToUpload] = $this->prepareSafeRasterFallback($file, 'logos/logo_' . $tenantId);
+            [$filename, $mimeType, $contentToUpload] = $this->prepareSafeRasterFallback($file, 'logos/logo_'.$tenantId);
         }
 
         $url = $this->uploadToMinio($contentToUpload, $filename, $mimeType);
@@ -266,12 +326,12 @@ class ImageService
      */
     protected function prepareSafeRasterFallback(mixed $file, string $prefix): array
     {
-        if (!($file instanceof UploadedFile)) {
+        if (! ($file instanceof UploadedFile)) {
             throw new \InvalidArgumentException('Failed to process or convert the uploaded image to a valid raster WebP asset.');
         }
 
         $ext = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: '');
-        if (!in_array($ext, self::ALLOWED_RASTER_EXTENSIONS, true)) {
+        if (! in_array($ext, self::ALLOWED_RASTER_EXTENSIONS, true)) {
             throw new \InvalidArgumentException('Only raster image formats (jpeg, jpg, png, gif, webp) are permitted.');
         }
 
@@ -289,7 +349,7 @@ class ImageService
         }
 
         return [
-            $prefix . '_' . Str::random(16) . '.' . $ext,
+            $prefix.'_'.Str::random(16).'.'.$ext,
             $mimeMap[$ext],
             $content,
         ];
@@ -304,8 +364,8 @@ class ImageService
         try {
             $disk = Storage::disk('minio');
             $stored = $disk->put($path, $binaryContent, [
-                'visibility'  => 'public',
-                'mimetype'    => $mimeType,
+                'visibility' => 'public',
+                'mimetype' => $mimeType,
                 'ContentType' => $mimeType,
             ]);
 
@@ -313,16 +373,17 @@ class ImageService
                 return $disk->url($path);
             }
         } catch (\Throwable $e) {
-            Log::warning('[ImageService] MinIO S3 upload failed, falling back to local disk: ' . $e->getMessage());
+            Log::warning('[ImageService] MinIO S3 upload failed, falling back to local disk: '.$e->getMessage());
         }
 
         // 2. Local Public Disk Fallback
         try {
             $diskLocal = Storage::disk('public');
             $diskLocal->put($path, $binaryContent);
-            return '/storage/' . ltrim($path, '/');
+
+            return '/storage/'.ltrim($path, '/');
         } catch (\Throwable $e) {
-            Log::error('[ImageService] Failed to store image locally: ' . $e->getMessage());
+            Log::error('[ImageService] Failed to store image locally: '.$e->getMessage());
             throw new \RuntimeException('Failed to store image in object storage.');
         }
     }
@@ -339,10 +400,10 @@ class ImageService
         try {
             // MinIO S3 path extraction: e.g. http://localhost:9000/codebridge-auth/avatars/...
             $bucketName = config('filesystems.disks.minio.bucket', 'codebridge-auth');
-            if (str_contains($avatarUrl, '/' . $bucketName . '/')) {
-                $parts = explode('/' . $bucketName . '/', $avatarUrl);
+            if (str_contains($avatarUrl, '/'.$bucketName.'/')) {
+                $parts = explode('/'.$bucketName.'/', $avatarUrl);
                 $relativeKey = end($parts);
-                if (!empty($relativeKey)) {
+                if (! empty($relativeKey)) {
                     return Storage::disk('minio')->delete($relativeKey);
                 }
             }
@@ -350,10 +411,11 @@ class ImageService
             // Local storage path extraction: e.g. /storage/avatars/...
             if (str_starts_with($avatarUrl, '/storage/')) {
                 $relativeKey = substr($avatarUrl, strlen('/storage/'));
+
                 return Storage::disk('public')->delete($relativeKey);
             }
         } catch (\Throwable $e) {
-            Log::warning('[ImageService] Failed to delete old avatar: ' . $e->getMessage());
+            Log::warning('[ImageService] Failed to delete old avatar: '.$e->getMessage());
         }
 
         return false;
@@ -369,4 +431,3 @@ class ImageService
             && substr($bytes, 8, 4) === 'WEBP';
     }
 }
-

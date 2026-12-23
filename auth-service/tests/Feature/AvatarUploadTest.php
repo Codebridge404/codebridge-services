@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-21
+ * Task: Add regression test for valid raster images with header metadata matching SVG/script heuristics
+ */
+
 namespace Tests\Feature;
 
 use App\Models\Auth\User;
@@ -287,5 +293,53 @@ class AvatarUploadTest extends TestCase
         $this->assertTrue(Storage::disk('s3')->exists($s3Path));
 
         Storage::disk('s3')->delete($s3Path);
+    }
+
+    public function test_valid_jpeg_with_svg_marker_in_metadata_is_accepted_and_reencoded_cleanly(): void
+    {
+        $user = User::factory()->create();
+        Sanctum::actingAs($user, ['*']);
+
+        $im = imagecreatetruecolor(32, 32);
+        ob_start();
+        imagejpeg($im, null, 85);
+        $jpeg = ob_get_clean();
+        imagedestroy($im);
+
+        // Inject a JPEG COM segment (FF FE) containing "<svg" metadata right after SOI (FF D8)
+        $comment = 'xmp metadata referencing <svg xmlns="http://www.w3.org/2000/svg"> icon';
+        $comSegment = "\xFF\xFE".pack('n', strlen($comment) + 2).$comment;
+        $jpegWithMetadata = substr($jpeg, 0, 2).$comSegment.substr($jpeg, 2);
+
+        $tempPath = tempnam(sys_get_temp_dir(), 'meta_jpg_').'.jpg';
+        file_put_contents($tempPath, $jpegWithMetadata);
+
+        try {
+            $uploaded = new UploadedFile($tempPath, 'camera_photo.jpg', 'image/jpeg', null, true);
+
+            $response = $this->postJson('/api/v1/auth/profile', [
+                'name' => $user->name,
+                'avatar' => $uploaded,
+            ]);
+
+            $response->assertStatus(200);
+            $avatarUrl = $response->json('user.avatar_url');
+            $this->assertNotNull($avatarUrl);
+            $this->assertStringEndsWith('.webp', $avatarUrl);
+
+            $filename = basename((string) parse_url($avatarUrl, PHP_URL_PATH));
+            $storageKey = 'avatars/'.$filename;
+            $storedBytes = Storage::disk('minio')->exists($storageKey)
+                ? Storage::disk('minio')->get($storageKey)
+                : Storage::disk('public')->get($storageKey);
+
+            $this->assertNotNull($storedBytes, "Expected stored avatar at {$storageKey} (URL: {$avatarUrl})");
+            $this->assertStringStartsWith('RIFF', $storedBytes);
+            $this->assertStringNotContainsString('<svg', strtolower($storedBytes));
+        } finally {
+            if (file_exists($tempPath)) {
+                unlink($tempPath);
+            }
+        }
     }
 }
