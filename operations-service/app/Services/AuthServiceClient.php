@@ -366,7 +366,7 @@ class AuthServiceClient
     public function approvalRule(int $tenant, string $domain, float $amount, ?string $appKey): ?array
     {
         $token = config('services.auth.internal_token');
-        abort_unless($token, 503, 'Approval service is unavailable.');
+        abort_unless(is_string($token) && ! empty($token), 503, 'Approval service is unavailable.');
         try {
             $response = Http::timeout($this->timeout)->acceptJson()->withoutRedirecting()
                 ->withHeaders(['X-Internal-Service-Token' => $token, 'X-App-Key' => $this->appKey ?: $appKey])

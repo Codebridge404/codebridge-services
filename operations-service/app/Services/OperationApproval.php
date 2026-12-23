@@ -25,7 +25,7 @@ final class OperationApproval
         $approval = $request->validate(['approval_id' => ['sometimes', 'uuid']])['approval_id'] ?? null;
         $rule = $this->auth->approvalRule($tenant, $domain, round($amount, 2), $request->header('X-App-Key'));
         if ($rule === null) {
-            abort_if($approval, 409, 'Approval policy changed.');
+            abort_if($approval !== null, 409, 'Approval policy changed.');
 
             return $commit();
         }
@@ -34,13 +34,13 @@ final class OperationApproval
         $actor = (int) ($supervisor ? $supervisor->id : $request->user()->id);
         abort_unless($actor > 0 && in_array($rule['required_role'], $roles, true), 403, 'Required approval role is missing.');
         if (! $rule['require_dual_approval']) {
-            abort_if($approval, 409, 'Approval policy changed.');
+            abort_if($approval !== null, 409, 'Approval policy changed.');
 
             return $commit();
         }
 
         $hash = hash('sha256', json_encode([$rule, $amount, $action], JSON_THROW_ON_ERROR));
-        if (! $approval) {
+        if ($approval === null) {
             $uuid = (string) Str::uuid();
             DB::table('operation_approvals')->insert([
                 'uuid' => $uuid, 'tenant_id' => $tenant, 'domain' => $domain,
@@ -57,7 +57,7 @@ final class OperationApproval
                 ->where('tenant_id', $tenant)->where('domain', $domain)
                 ->where('action_hash', $hash)->whereNull('second_approver')->where('expires_at', '>', now());
             $pending = $query->lockForUpdate()->first();
-            abort_unless($pending, 409, 'Approval is invalid, expired, or already used.');
+            abort_unless($pending !== null, 409, 'Approval is invalid, expired, or already used.');
             abort_if((int) $pending->first_approver === $actor, 403, 'A different approver is required.');
             $result = $commit();
             if ($result->isSuccessful()) {
