@@ -6,6 +6,7 @@ use App\Http\Controllers\Meeting\MeetingIssueController;
 use App\Http\Controllers\Organization\TenantController;
 use App\Http\Controllers\System\MaintenanceController;
 use App\Http\Controllers\System\PlatformModuleController;
+use App\Http\Controllers\System\SuperAdminPhase2Controller;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function () {
@@ -16,6 +17,7 @@ Route::prefix('v1')->group(function () {
     */
     Route::get('/health', [HealthController::class, 'health']);
     Route::get('/maintenance/status', [MaintenanceController::class, 'publicStatus']);
+    Route::get('/public/status', [SuperAdminPhase2Controller::class, 'publicStatus'])->middleware('throttle:60,1');
 
     /*
     |--------------------------------------------------------------------------

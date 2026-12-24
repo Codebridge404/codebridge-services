@@ -11,6 +11,7 @@ namespace App\Http\Controllers\System;
 use App\Console\Commands\RunAllTenantsBackupCommand;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Security\AuditLogController;
+use App\Http\Middleware\RequirePlatformAdmin;
 use App\Models\Billing\PaymentProviderAccount;
 use App\Models\Billing\SubscriptionPayment;
 use App\Models\Organization\TenantSubscription;
@@ -22,6 +23,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -267,7 +269,9 @@ class SuperAdminPlatformController extends Controller
             $amounts[strtoupper($payment->expected_currency)]['pending_orders_amount'] = round($payment->amount, 2);
         }
         $currency = isset($amounts['USD']) ? 'USD' : (array_key_first($amounts) ?? 'USD');
-        $amounts[$currency] ??= [];
+        foreach (['USD', 'KHR'] as $requiredCcy) {
+            $amounts[$requiredCcy] ??= [];
+        }
         foreach ($amounts as $code => $values) {
             $mrr = $values['mrr'] ?? 0;
             $count = count($subscribers[$code] ?? []);
@@ -293,6 +297,20 @@ class SuperAdminPlatformController extends Controller
         $churnRatePct = $denominator ? round(100 * $churnedSubscribers / $denominator, 2) : 0;
         $totals = $amounts[$currency];
 
+        $reauthSince = now()->subHours(24);
+        $reauthGrants24h = DB::table('audit_logs')
+            ->where('created_at', '>=', $reauthSince)
+            ->where('action', 'like', '%reauth%')
+            ->count();
+        $reauthDenials24h = DB::table('security_events')
+            ->where('occurred_at', '>=', $reauthSince)
+            ->where('rule_code', 'like', '%REAUTH%')
+            ->count();
+
+        $protectedActionsCount = collect(Route::getRoutes()->getRoutes())
+            ->filter(fn ($route) => in_array(RequirePlatformAdmin::class.':reauth', $route->gatherMiddleware(), true))
+            ->count();
+
         return response()->json([
             'success' => true,
             'data' => [
@@ -308,6 +326,11 @@ class SuperAdminPlatformController extends Controller
                 'currency' => $currency,
                 'by_currency' => $amounts,
                 'unknown_billing_cycles' => $unknownCycles,
+                'reauth_telemetry' => [
+                    'protected_actions_count' => $protectedActionsCount,
+                    'reauth_grants_24h' => $reauthGrants24h,
+                    'reauth_denials_24h' => $reauthDenials24h,
+                ],
             ],
         ]);
     }

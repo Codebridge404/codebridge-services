@@ -16,6 +16,7 @@ use App\Http\Controllers\System\MaintenanceController;
 use App\Http\Controllers\System\PlatformDeliveryController;
 use App\Http\Controllers\System\PlatformModuleController;
 use App\Http\Controllers\System\QueueMonitorController;
+use App\Http\Controllers\System\SuperAdminPhase2Controller;
 use App\Http\Controllers\System\SuperAdminPlatformController;
 use App\Http\Controllers\System\SuperAdminSearchController;
 use App\Http\Controllers\System\SuperAdminTenantOpsController;
@@ -146,4 +147,11 @@ Route::middleware(RequirePlatformAdmin::class)->prefix('super-admin')->group(fun
     Route::get('/infrastructure/backups/{id}/download', [SuperAdminPlatformController::class, 'downloadBackup'])->middleware('throttle:5,1,downloadBackup:')->middleware(RequirePlatformAdmin::class.':reauth');
     Route::get('/infrastructure/slow-queries', [SuperAdminPlatformController::class, 'slowQueries']);
     Route::get('/infrastructure/error-logs', [SuperAdminPlatformController::class, 'errorLogs']);
+
+    // BE #44, #46, #47, #48: Redis Health, Quota Overages, Provision Wizard & Retention Policies
+    Route::get('/infrastructure/redis-health', [SuperAdminPhase2Controller::class, 'redisHealth']);
+    Route::post('/quotas/check-overages', [SuperAdminPhase2Controller::class, 'checkQuotaOverages']);
+    Route::post('/tenants/provision-wizard', [SuperAdminPhase2Controller::class, 'provisionWizard'])->middleware(RequirePlatformAdmin::class.':reauth');
+    Route::get('/retention-policies', [SuperAdminPhase2Controller::class, 'getRetentionPolicies']);
+    Route::put('/retention-policies', [SuperAdminPhase2Controller::class, 'updateRetentionPolicies'])->middleware(RequirePlatformAdmin::class.':reauth');
 });
