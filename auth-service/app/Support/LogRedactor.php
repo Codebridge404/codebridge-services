@@ -46,7 +46,6 @@ final class LogRedactor
         'x-app-key' => true,
         'x-api-key' => true,
         'x-client-key' => true,
-        'webhook_url' => true,
         'private_key' => true,
         'client_key' => true,
         'otp' => true,
