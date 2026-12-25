@@ -2,8 +2,8 @@
 
 namespace App\Policies;
 
-use App\Models\Security\SecurityEvent;
 use App\Models\Auth\User;
+use App\Models\Security\SecurityEvent;
 use App\Services\UserAuthorizationService;
 
 class SecurityEventPolicy
@@ -34,7 +34,7 @@ class SecurityEventPolicy
      */
     public function view(User $user, SecurityEvent $event): bool
     {
-        if (UserAuthorizationService::isSuperAdmin($user)) {
+        if (UserAuthorizationService::hasPlatformSuperAdminRole($user)) {
             return true;
         }
 
@@ -81,4 +81,3 @@ class SecurityEventPolicy
         return UserAuthorizationService::hasPlatformSuperAdminRole($user);
     }
 }
-

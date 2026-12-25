@@ -3,7 +3,9 @@
 namespace App\Services;
 
 use App\Models\Auth\User;
+use App\Models\System\Role;
 use App\Support\SchemaGuard;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 
 class UserAuthorizationService
@@ -66,6 +68,67 @@ class UserAuthorizationService
         });
 
         return $unique;
+    }
+
+    /**
+     * Apply standardized tenant-scoped role visibility rules to a `roles` query.
+     *
+     * - Platform super admins see all roles.
+     * - Non-platform callers optionally exclude `super_admin` and see only:
+     *   1) Global system roles (`is_system = true AND tenant_id IS NULL AND company_id IS NULL`), OR
+     *   2) Roles owned by `$tenantId` (requiring `tenant_id` and `company_id` to agree when set).
+     */
+    public static function scopeVisibleRoles(
+        Builder $query,
+        ?int $tenantId,
+        bool $isPlatformSuperAdmin = false,
+        bool $excludeSuperAdmin = true
+    ): Builder {
+        if ($isPlatformSuperAdmin) {
+            return $query;
+        }
+
+        if ($excludeSuperAdmin) {
+            $query->where('slug', '!=', 'super_admin');
+        }
+
+        return $query->where(function (Builder $q) use ($tenantId): void {
+            $q->where(function (Builder $sysQ): void {
+                $sysQ->where('is_system', true)
+                    ->whereNull('tenant_id')
+                    ->whereNull('company_id');
+            });
+
+            if ($tenantId !== null && $tenantId > 0) {
+                $q->orWhere(function (Builder $tenantQ) use ($tenantId): void {
+                    $tenantQ->where(function (Builder $ownerQ) use ($tenantId): void {
+                        $ownerQ->where('tenant_id', $tenantId)
+                            ->orWhere('company_id', $tenantId);
+                    })->where(function (Builder $tQ) use ($tenantId): void {
+                        $tQ->whereNull('tenant_id')->orWhere('tenant_id', $tenantId);
+                    })->where(function (Builder $cQ) use ($tenantId): void {
+                        $cQ->whereNull('company_id')->orWhere('company_id', $tenantId);
+                    });
+                });
+            }
+        });
+    }
+
+    /** Match scopeVisibleRoles for role models already in memory. */
+    public static function roleVisibleToTenant(Role $role, ?int $tenantId): bool
+    {
+        if ($role->tenant_id === null && $role->company_id === null) {
+            return (bool) $role->is_system;
+        }
+
+        return $tenantId > 0
+            && ($role->tenant_id === null || $role->tenant_id === $tenantId)
+            && ($role->company_id === null || $role->company_id === $tenantId);
+    }
+
+    public static function rolesForTenant(?int $tenantId): Builder
+    {
+        return self::scopeVisibleRoles(DB::table('roles'), $tenantId, excludeSuperAdmin: false);
     }
 
     /**
@@ -203,16 +266,10 @@ class UserAuthorizationService
             $scopedSlugs = [];
             if ($effectiveTenantId !== null && ! empty($user->id)) {
                 $scopedSlugs = DB::table('user_roles as ur')
-                    ->join('roles as r', 'ur.role_id', '=', 'r.id')
+                    ->joinSub(self::rolesForTenant($effectiveTenantId), 'r', 'ur.role_id', '=', 'r.id')
                     ->where('ur.user_id', $user->id)
                     ->where('ur.tenant_id', $effectiveTenantId)
                     ->where('ur.is_active', true)
-                    ->where(function ($q) use ($effectiveTenantId) {
-                        $q->where(function ($sysQ) {
-                            $sysQ->whereNull('r.tenant_id')->whereNull('r.company_id');
-                        })->orWhere('r.tenant_id', $effectiveTenantId)
-                            ->orWhere('r.company_id', $effectiveTenantId);
-                    })
                     ->pluck('r.slug')
                     ->all();
             }
@@ -339,18 +396,12 @@ class UserAuthorizationService
 
         // 4. Scope every role lookup strictly to the verified tenant
         $rawRoles = DB::table('user_roles as ur')
-            ->join('roles as r', 'ur.role_id', '=', 'r.id')
+            ->joinSub(self::rolesForTenant($effectiveTenantId), 'r', 'ur.role_id', '=', 'r.id')
             ->where('ur.user_id', $user->id)
             ->where('ur.tenant_id', $effectiveTenantId)
             ->where('ur.is_active', true)
             ->where(function ($q) {
                 $q->where('r.is_active', true)->orWhereNull('r.is_active');
-            })
-            ->where(function ($q) use ($effectiveTenantId) {
-                $q->where(function ($sysQ) {
-                    $sysQ->whereNull('r.tenant_id')->whereNull('r.company_id');
-                })->orWhere('r.tenant_id', $effectiveTenantId)
-                    ->orWhere('r.company_id', $effectiveTenantId);
             })
             ->select('r.id', 'r.slug')
             ->get();

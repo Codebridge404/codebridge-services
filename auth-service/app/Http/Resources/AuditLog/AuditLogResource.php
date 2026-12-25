@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources\AuditLog;
 
+use App\Support\LogRedactor;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -26,7 +27,7 @@ class AuditLogResource extends JsonResource
             'action' => data_get($this->resource, 'action') ?: 'system.event',
             'module' => data_get($this->resource, 'module') ?: 'system',
             'ip_address' => data_get($this->resource, 'ip_address') ?: '127.0.0.1',
-            'payload' => is_array($payload) ? $payload : null,
+            'payload' => is_array($payload) ? LogRedactor::sanitizeArray($payload) : null,
             'created_at' => data_get($this->resource, 'created_at'),
         ];
     }
