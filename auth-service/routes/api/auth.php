@@ -9,6 +9,7 @@
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\PasskeyController;
 use App\Http\Controllers\Auth\TwoFactorController;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -20,14 +21,14 @@ Route::middleware('auth_throttle:5,15')->group(function () {
     Route::post('/auth/login', [AuthController::class, 'login']);
     Route::post('/auth/quick-switch', [AuthController::class, 'quickSwitch']);
     Route::post('/auth/2fa/challenge', [TwoFactorController::class, 'challenge']);
-    Route::post('/auth/two-factor/challenge', [TwoFactorController::class, 'challenge']);
+    // Deprecated alias (canonical: POST /api/v1/auth/2fa/challenge)
+    Route::post('/auth/two-factor/challenge', [TwoFactorController::class, 'challenge'])
+        ->middleware('deprecated_route:/api/v1/auth/2fa/challenge');
 
     /* Public Passkey Authentication Ceremony */
-    Route::get('/auth/passkey-test', function () {
-        abort_unless(app()->environment('local'), 404);
-
-        return response()->file(resource_path('passkey-test.html'));
-    });
+    if (app()->environment(['local', 'testing'])) {
+        Route::get('/auth/passkey-test', [PasskeyController::class, 'testPage']);
+    }
     Route::post('/auth/passkeys/authentication/options', [PasskeyController::class, 'authenticationOptions']);
     Route::post('/auth/passkeys/authentication/verify', [PasskeyController::class, 'authenticationVerify']);
 });
@@ -41,7 +42,7 @@ Route::middleware('throttle:120,1')->group(function () {
 });
 
 Route::middleware('throttle:60,1')->group(function () {
-    Route::get('/auth/csrf-token', function (\Illuminate\Http\Request $request) {
+    Route::get('/auth/csrf-token', function (Request $request) {
         return response()->json([
             'status' => 'success',
             'csrf_token' => $request->hasSession() ? $request->session()->token() : csrf_token(),
@@ -63,12 +64,16 @@ Route::middleware('auth_throttle:10,15')->group(function () {
 */
 Route::middleware('auth_throttle:10,1')->group(function () {
     Route::get('/auth/email/verify/{id}/{hash}', [AuthController::class, 'verifyEmail'])->name('verification.verify');
-    Route::post('/auth/email/create-link', [AuthController::class, 'createVerificationLink']);
+    // Deprecated alias (canonical: POST /api/v1/auth/email/send-link)
+    Route::post('/auth/email/create-link', [AuthController::class, 'createVerificationLink'])
+        ->middleware('deprecated_route:/api/v1/auth/email/send-link');
     Route::post('/auth/email/send-link', [AuthController::class, 'createVerificationLink']);
     Route::post('/auth/email/verify-code', [AuthController::class, 'verifyEmailCode']);
     Route::match(['get', 'post'], '/auth/email/check', [AuthController::class, 'checkEmailVerification']);
     Route::post('/auth/email/verification-notification', [AuthController::class, 'sendVerificationNotification']);
-    Route::get('/auth/email/template-preview', [AuthController::class, 'previewEmailTemplate']);
+    if (app()->environment(['local', 'testing'])) {
+        Route::get('/auth/email/template-preview', [AuthController::class, 'previewEmailTemplate']);
+    }
 });
 
 /*
@@ -82,7 +87,9 @@ Route::middleware(['auth:sanctum', 'pos_scope'])->group(function () {
     Route::get('/me', [AuthController::class, 'me']);
     Route::patch('/me/language', [AuthController::class, 'updateLanguagePreference']);
     Route::match(['put', 'post'], '/auth/profile', [AuthController::class, 'update']);
-    Route::post('/auth/upload-profile', [AuthController::class, 'uploadProfile']);
+    // Deprecated alias (canonical: POST /api/v1/auth/profile/avatar)
+    Route::post('/auth/upload-profile', [AuthController::class, 'uploadProfile'])
+        ->middleware('deprecated_route:/api/v1/auth/profile/avatar');
     Route::post('/auth/profile/avatar', [AuthController::class, 'uploadProfile']);
     Route::put('/auth/password', [AuthController::class, 'updatePassword'])->middleware('auth_throttle:10,15');
     Route::post('/auth/logout', [AuthController::class, 'logout']);
