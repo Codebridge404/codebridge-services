@@ -45,6 +45,10 @@ return [
         'Retry-After',
         'X-App-Key',
         'X-Client-Key',
+        'Deprecation',
+        'Sunset',
+        'Link',
+        'X-Deprecated-Replacement',
     ],
 
     'max_age' => 86400,

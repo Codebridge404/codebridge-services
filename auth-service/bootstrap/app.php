@@ -7,6 +7,7 @@ use App\Http\Middleware\AuthenticateJwt;
 use App\Http\Middleware\AuthorizeMeetingAccess;
 use App\Http\Middleware\CheckMaintenanceMode;
 use App\Http\Middleware\CheckModuleAccess;
+use App\Http\Middleware\DeprecatedRouteMiddleware;
 use App\Http\Middleware\EnsureApiClient;
 use App\Http\Middleware\EnsureRole;
 use App\Http\Middleware\EnsureWorkspace;
@@ -78,6 +79,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'protect_attack' => ProtectAttackMiddleware::class,
             'module' => CheckModuleAccess::class,
             'tenant_switch' => SwitchSuperAdminTenantContext::class,
+            'deprecated_route' => DeprecatedRouteMiddleware::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

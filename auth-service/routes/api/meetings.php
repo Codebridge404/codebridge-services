@@ -83,7 +83,9 @@ Route::delete('/meetings/staff/{id}', [MeetingLogisticsController::class, 'delet
 // Room Defect & Facility Issues
 Route::get('/meetings/issues', [MeetingIssueController::class, 'index']);
 Route::post('/meeting-rooms/{roomId}/issues', [MeetingIssueController::class, 'report']);
-Route::post('/meetings/rooms/{roomId}/issues', [MeetingIssueController::class, 'report']);
+// Deprecated alias (canonical: POST /api/v1/meeting-rooms/{roomId}/issues)
+Route::post('/meetings/rooms/{roomId}/issues', [MeetingIssueController::class, 'report'])
+    ->middleware('deprecated_route:/api/v1/meeting-rooms/{roomId}/issues');
 Route::patch('/meetings/issues/{id}/status', [MeetingIssueController::class, 'updateStatus']);
 
 // In-App Notifications
