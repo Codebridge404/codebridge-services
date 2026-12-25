@@ -63,6 +63,10 @@ class UserController extends Controller
         $search = $request->query('q') ?? $request->query('search');
         $scope = $request->query('scope', 'staff');
 
+        $isPlatformSuper = UserAuthorizationService::hasPlatformSuperAdminRole($currentUser);
+        $visibleRoles = UserAuthorizationService::scopeVisibleRoles(
+            DB::table('roles'), $currentUser?->tenant_id, $isPlatformSuper, false
+        );
         $query = DB::table('users as u')
             ->leftJoin('tenant_users as tu', function ($join) {
                 $join->on('u.id', '=', 'tu.user_id');
@@ -81,11 +85,9 @@ class UserController extends Controller
                             ->orWhereNull('ur.tenant_id');
                     });
             })
-            ->leftJoin('roles as r', function ($join) {
-                $join->on('ur.role_id', '=', 'r.id');
-            });
+            ->leftJoinSub($visibleRoles, 'r', 'ur.role_id', '=', 'r.id');
 
-        if ($currentUser && ! UserAuthorizationService::hasPlatformSuperAdminRole($currentUser) && ! empty($currentUser->tenant_id)) {
+        if ($currentUser && ! $isPlatformSuper && ! empty($currentUser->tenant_id)) {
             $query->where('tu.tenant_id', $currentUser->tenant_id);
         }
         if (! empty($role) && $role !== 'all') {
@@ -158,18 +160,61 @@ class UserController extends Controller
         ]);
     }
 
-    public function permissions()
+    public function permissions(Request $request)
     {
-        return response()->json(['status' => 'success', 'data' => [
-            'super_admin' => ['name' => 'Super Admin', 'capabilities' => ['sales.create', 'sales.discount', 'sales.void', 'sales.refund', 'catalog.manage', 'inventory.adjust', 'reports.view', 'users.manage', 'settings.manage', 'meetings.manage']],
-            'organization' => ['name' => 'Organization Admin', 'capabilities' => ['sales.create', 'sales.discount', 'sales.void', 'sales.refund', 'catalog.manage', 'inventory.adjust', 'reports.view', 'users.manage', 'meetings.manage', 'hrm.manage']],
-            'employee' => ['name' => 'Employees', 'capabilities' => ['catalog.view', 'meetings.view', 'profile.manage']],
-            'cashier' => ['name' => 'Cashier', 'capabilities' => ['sales.create', 'receipts.print', 'shifts.manage']],
-            'inventory_clerk' => ['name' => 'Stock Clerk', 'capabilities' => ['catalog.manage', 'inventory.adjust', 'inventory.transfer', 'inventory.count']],
-            'accountant' => ['name' => 'Finance Accountant', 'capabilities' => ['reports.view', 'reconciliation.manage', 'expenses.view']],
-            'meeting_organizer' => ['name' => 'Meeting Coordinator', 'capabilities' => ['meetings.view', 'meetings.manage', 'meetings.rooms', 'meetings.minutes']],
-            'outlet_manager' => ['name' => 'Store Manager', 'capabilities' => ['sales.create', 'sales.discount', 'sales.void', 'catalog.view', 'inventory.adjust', 'reports.view']],
-        ]]);
+        $currentUser = $request->user();
+        $isPlatformSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($currentUser);
+        $tenantId = $currentUser?->tenant_id ? (int) $currentUser->tenant_id : null;
+
+        $query = DB::table('roles');
+        UserAuthorizationService::scopeVisibleRoles($query, $tenantId, $isPlatformSuperAdmin, true);
+
+        $roles = $query->orderBy('is_system', 'desc')
+            ->orderByRaw('CASE WHEN tenant_id IS NULL THEN 0 ELSE 1 END ASC')
+            ->orderBy('name', 'asc')
+            ->orderBy('id', 'asc')
+            ->get(['id', 'uuid', 'tenant_id', 'name', 'slug', 'is_system']);
+
+        $roleIds = $roles->pluck('id')->all();
+
+        $permissionsByRole = empty($roleIds)
+            ? collect()
+            : DB::table('role_permissions')
+                ->join('permissions', 'permissions.id', '=', 'role_permissions.permission_id')
+                ->whereIn('role_permissions.role_id', $roleIds)
+                ->orderBy('permissions.slug', 'asc')
+                ->get(['role_permissions.role_id', 'permissions.slug'])
+                ->groupBy('role_id');
+
+        $matrix = [];
+        foreach ($roles as $role) {
+            $capabilities = $permissionsByRole
+                ->get($role->id, collect())
+                ->pluck('slug')
+                ->values()
+                ->all();
+
+            // Prevent duplicate slugs (e.g. system role + tenant custom role sharing a slug)
+            // from overwriting earlier entries in the associative response map.
+            $key = array_key_exists($role->slug, $matrix)
+                ? "{$role->slug}#{$role->id}"
+                : $role->slug;
+
+            $matrix[$key] = [
+                'id' => (int) $role->id,
+                'uuid' => $role->uuid,
+                'slug' => $role->slug,
+                'tenant_id' => $role->tenant_id !== null ? (int) $role->tenant_id : null,
+                'name' => $role->name,
+                'is_system' => (bool) $role->is_system,
+                'capabilities' => $capabilities,
+            ];
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $matrix,
+        ]);
     }
 
     public static function getAllowedRoles(): array
@@ -195,30 +240,19 @@ class UserController extends Controller
             abort(403);
         }
 
-        if ($roleId) {
-            $record = DB::table('roles')->where('id', $roleId)->first();
-        } else {
-            $tenantId = $currentUser?->tenant_id;
-            $record = DB::table('roles')
-                ->where('slug', $role)
-                ->where(function ($q) use ($tenantId) {
-                    $q->where(function ($sysQ) {
-                        $sysQ->whereNull('tenant_id')->whereNull('company_id');
-                    });
-                    if ($tenantId) {
-                        $q->orWhere('tenant_id', $tenantId)->orWhere('company_id', $tenantId);
-                    }
-                })
-                ->first();
-        }
+        $query = $isPlatformSuper && $roleId
+            ? DB::table('roles')
+            : UserAuthorizationService::rolesForTenant($currentUser?->tenant_id);
+        $record = $roleId ? $query->where('id', $roleId)->first() : $query->where('slug', $role)->first();
 
+        if ($roleId && ! $record && DB::table('roles')->where('id', $roleId)->exists()) {
+            abort(403);
+        }
         abort_unless($record !== null, 422, 'The selected role does not exist.');
         if (! $isSuperAdmin) {
             abort_if($record->slug === 'super_admin', 403, 'Only a super administrator may assign this role.');
         }
         if (! $isPlatformSuper) {
-            $tenant = $record->tenant_id ?? $record->company_id ?? null;
-            abort_if($tenant && (int) $tenant !== $currentUser?->tenant_id, 403);
             if (! TenantAccess::isAdmin($currentUser)) {
                 abort_unless(in_array($record->slug, ['cashier', 'employee', 'user'], true), 403);
             }
@@ -616,6 +650,12 @@ class UserController extends Controller
             }
         }
 
+        // Resolve before any membership, PIN or outlet writes.
+        $rId = null;
+        if (! empty($validated['role']) || ! empty($validated['role_id'])) {
+            [, $rId] = $this->resolveRoleAndId($validated['role'] ?? 'employee', $validated['role_id'] ?? null, $currentUser);
+        }
+
         $effectiveTenantId = $isPlatformSuper
             ? ($validated['tenant_id'] ?? $targetUser->tenant_id ?? $currentUser?->tenant_id)
             : $currentUser?->tenant_id;
@@ -666,26 +706,23 @@ class UserController extends Controller
             }
         }
 
-        if (! empty($validated['role']) || ! empty($validated['role_id'])) {
-            [$pRole, $rId] = $this->resolveRoleAndId($validated['role'] ?? 'employee', $validated['role_id'] ?? null, $currentUser);
-            if ($rId) {
-                $deactivateRoleQuery = DB::table('user_roles')->where('user_id', $id);
-                if ($effectiveTenantId === null) {
-                    $deactivateRoleQuery->whereNull('tenant_id');
-                } else {
-                    $deactivateRoleQuery->where('tenant_id', $effectiveTenantId);
-                }
-                $deactivateRoleQuery->update(['is_active' => false]);
-
-                DB::table('user_roles')->updateOrInsert(
-                    ['tenant_id' => $effectiveTenantId, 'user_id' => $id, 'role_id' => $rId],
-                    [
-                        'is_active' => true,
-                        'created_at' => now(),
-                        'updated_at' => now(),
-                    ]
-                );
+        if ($rId) {
+            $deactivateRoleQuery = DB::table('user_roles')->where('user_id', $id);
+            if ($effectiveTenantId === null) {
+                $deactivateRoleQuery->whereNull('tenant_id');
+            } else {
+                $deactivateRoleQuery->where('tenant_id', $effectiveTenantId);
             }
+            $deactivateRoleQuery->update(['is_active' => false]);
+
+            DB::table('user_roles')->updateOrInsert(
+                ['tenant_id' => $effectiveTenantId, 'user_id' => $id, 'role_id' => $rId],
+                [
+                    'is_active' => true,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]
+            );
         }
 
         if (! empty($validated['password'])) {
