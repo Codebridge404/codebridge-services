@@ -140,7 +140,10 @@ class UserController extends Controller
                 DB::raw('COALESCE(tuo.outlet_uuid, NULL) as outlet_uuid'),
                 DB::raw('NULL as pin_code'),
                 'u.is_active',
-                'u.created_at', 'o.name as outlet_name'
+                'u.email_verified_at',
+                'u.two_factor_enabled',
+                'u.preferred_language',
+                'u.created_at', 'u.updated_at', 'o.name as outlet_name'
             )->distinct()
                 ->orderByRaw("{$roleRankSql} ASC")
                 ->orderBy('u.created_at', 'desc')
@@ -301,9 +304,17 @@ class UserController extends Controller
         $users = $query
             ->select(
                 'u.id',
+                'u.uuid',
                 'u.name',
                 'u.email',
+                'u.phone',
                 'u.avatar_url',
+                'u.is_active',
+                'u.email_verified_at',
+                'u.two_factor_enabled',
+                'u.preferred_language',
+                'u.created_at',
+                'u.updated_at',
                 DB::raw('COALESCE(tu.tenant_id, NULL) as tenant_id'),
                 't.name as tenant_name'
             )
@@ -312,10 +323,19 @@ class UserController extends Controller
             ->map(function ($u) use ($currentTenantId) {
                 return [
                     'id' => $u->id,
+                    'uuid' => $u->uuid,
+                    'tenant_id' => $u->tenant_id,
                     'name' => $u->name,
                     'email' => $u->email,
+                    'phone' => $u->phone,
                     'avatar_url' => $u->avatar_url,
                     'role' => 'employee',
+                    'is_active' => $u->is_active,
+                    'email_verified_at' => $u->email_verified_at,
+                    'two_factor_enabled' => $u->two_factor_enabled,
+                    'preferred_language' => $u->preferred_language,
+                    'created_at' => $u->created_at,
+                    'updated_at' => $u->updated_at,
                     'is_already_member' => ($u->tenant_id && $u->tenant_id == $currentTenantId),
                     'tenant_name' => $u->tenant_name,
                 ];

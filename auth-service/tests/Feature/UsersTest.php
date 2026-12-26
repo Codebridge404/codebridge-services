@@ -262,4 +262,37 @@ class UsersTest extends TestCase
             'user_id' => $userB->id,
         ]);
     }
+
+    /**
+     * Test user listing, lookup, and admin user endpoints return accurate verification, 2FA, language, and timestamp fields.
+     */
+    public function test_user_listings_return_verification_two_factor_language_and_updated_at(): void
+    {
+        $admin = User::factory()->inWorkspace()->create([
+            'role' => 'admin',
+            'email_verified_at' => now(),
+            'two_factor_enabled' => true,
+            'preferred_language' => 'km',
+        ]);
+
+        Sanctum::actingAs($admin, ['*']);
+
+        $endpoints = [
+            '/api/v1/users',
+            '/api/v1/users/lookup?q='.urlencode($admin->email),
+            '/api/v1/admin/users',
+        ];
+
+        foreach ($endpoints as $endpoint) {
+            $response = $this->getJson($endpoint)->assertOk();
+            $matched = collect($response->json('data'))->firstWhere('id', $admin->id);
+
+            $this->assertNotNull($matched, "Expected admin user in {$endpoint} response.");
+            $this->assertNotNull($matched['email_verified_at'], "email_verified_at missing in {$endpoint}");
+            $this->assertTrue($matched['is_email_verified'], "is_email_verified should be true in {$endpoint}");
+            $this->assertTrue($matched['two_factor_enabled'], "two_factor_enabled should be true in {$endpoint}");
+            $this->assertSame('km', $matched['preferred_language'], "preferred_language mismatch in {$endpoint}");
+            $this->assertNotNull($matched['updated_at'], "updated_at missing in {$endpoint}");
+        }
+    }
 }

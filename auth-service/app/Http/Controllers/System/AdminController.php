@@ -346,6 +346,7 @@ class AdminController extends Controller
             : $query->whereIn('u.id', $pageIds)
                 ->select(
                     'u.id', 'u.uuid', 'u.name', 'u.email', 'u.phone', 'u.avatar_url', 'u.is_active',
+                    'u.email_verified_at', 'u.two_factor_enabled', 'u.preferred_language',
                     'tu.tenant_id', 't.name as tenant_name',
                     DB::raw("COALESCE(r.slug, 'user') as role"),
                     DB::raw('r.name as role_name'),
