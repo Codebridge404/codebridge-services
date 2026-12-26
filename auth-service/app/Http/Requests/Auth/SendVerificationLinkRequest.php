@@ -30,7 +30,7 @@ class SendVerificationLinkRequest extends FormRequest
             'email' => ['nullable', 'string', 'email'],
 
             /**
-             * Whether to immediately dispatch the email to Mailpit (default: true).
+             * Whether to immediately dispatch the verification email (default: true).
              * @example true
              */
             'send_mail' => ['nullable', 'boolean'],

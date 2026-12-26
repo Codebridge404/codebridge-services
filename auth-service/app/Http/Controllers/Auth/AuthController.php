@@ -1340,7 +1340,7 @@ class AuthController extends Controller
     }
 
     /**
-     * Send or Resend Email Verification Link & 6-digit Code to Mailpit.
+     * Send or Resend Email Verification Link & 6-digit Code.
      * POST /api/v1/auth/email/verification-notification
      */
     #[OpenApiResponse(status: 200, description: 'Verification email sent', type: 'array{status: string, message: string, mailpit_url?: string}')]
@@ -1359,14 +1359,17 @@ class AuthController extends Controller
         }
         RateLimiter::hit($ipThrottleKey, 300);
 
+        $isLocalMail = app()->environment(['local', 'testing']);
+        $localMailExtra = $isLocalMail
+            ? ['mailpit_url' => config('mail.mailpit_url', 'http://localhost:8025')]
+            : [];
+
         // Anti-Account Enumeration: Return generic success response when unauthenticated and email is not found
         if (! $user) {
             return $this->successResponse(
                 message: 'If an account matches this email address, a verification email has been dispatched. Please check your inbox.',
                 headers: ['Cache-Control' => 'no-store'],
-                extra: [
-                    'mailpit_url' => 'http://localhost:8025',
-                ]
+                extra: $localMailExtra
             );
         }
 
@@ -1383,20 +1386,20 @@ class AuthController extends Controller
         $user->sendEmailVerificationNotification();
 
         return $this->successResponse(
-            message: 'Verification email dispatched successfully. Check your Mailpit inbox.',
+            message: $isLocalMail
+                ? 'Verification email dispatched successfully. Check your Mailpit inbox.'
+                : 'Verification email sent successfully. Please check your email inbox.',
             headers: ['Cache-Control' => 'no-store'],
-            extra: [
-                'mailpit_url' => 'http://localhost:8025',
-            ]
+            extra: $localMailExtra
         );
     }
 
     /**
-     * Generate a signed email verification link and dispatch the email to Mailpit.
+     * Generate a signed email verification link and dispatch the verification email.
      * POST /api/v1/auth/email/create-link
      * POST /api/v1/auth/email/send-link
      */
-    #[OpenApiResponse(status: 200, description: 'Verification link created and email dispatched to Mailpit', type: 'array{status: string, message: string, email: string, expires_at: string, otp_expires_at: string, mail_sent: bool, mailpit_url: string}')]
+    #[OpenApiResponse(status: 200, description: 'Verification link created and verification email sent', type: 'array{status: string, message: string, email: string, expires_at: string, otp_expires_at: string, mail_sent: bool, mailpit_url?: string}')]
     #[OpenApiResponse(status: 404, description: 'User account not found', type: 'array{status: string, code: string, message: string}')]
     public function createVerificationLink(SendVerificationLinkRequest $request)
     {
@@ -1453,20 +1456,28 @@ class AuthController extends Controller
             }
         }
 
+        $isLocalMail = app()->environment(['local', 'testing']);
+        $extra = [
+            'email' => $user->email,
+            'expires_at' => $expiresAt->toIso8601String(),
+            'otp_expires_at' => now()->addMinutes(15)->toIso8601String(),
+            'mail_sent' => $mailSent,
+        ];
+
+        if ($isLocalMail) {
+            $extra['mailpit_url'] = config('mail.mailpit_url', 'http://localhost:8025');
+        }
+
         // Security: Deliver verification credentials through email only.
         // Never leak verification_link or verification_code in API JSON responses.
         return $this->successResponse(
             message: $mailSent
-                ? 'Verification link created and email dispatched to Mailpit.'
+                ? ($isLocalMail
+                    ? 'Verification link created and email dispatched to Mailpit.'
+                    : 'Verification link created and verification email sent. Please check your inbox.')
                 : 'Verification link created successfully.',
             headers: ['Cache-Control' => 'no-store'],
-            extra: [
-                'email' => $user->email,
-                'expires_at' => $expiresAt->toIso8601String(),
-                'otp_expires_at' => now()->addMinutes(15)->toIso8601String(),
-                'mail_sent' => $mailSent,
-                'mailpit_url' => 'http://localhost:8025',
-            ]
+            extra: $extra
         );
     }
 

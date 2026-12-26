@@ -418,5 +418,57 @@ class EmailVerificationTest extends TestCase
         );
         $this->assertFalse(URL::hasValidSignature($simulatedRequest, true, ['redirect_url']));
     }
+
+    /**
+     * Test staging and production environments omit Mailpit URL and wording from verification responses.
+     */
+    public function test_non_local_environments_omit_mailpit_details_in_verification_responses(): void
+    {
+        Notification::fake();
+
+        $user = User::factory()->create([
+            'email' => 'staging-user@codebridge.dev',
+            'email_verified_at' => null,
+        ]);
+
+        $originalEnv = $this->app['env'];
+
+        try {
+            foreach (['staging', 'production'] as $env) {
+                $this->app['env'] = $env;
+
+                $notifyRes = $this->postJson('/api/v1/auth/email/verification-notification', [
+                    'email' => $user->email,
+                ]);
+                $notifyRes->assertStatus(200)
+                    ->assertJson([
+                        'status' => 'success',
+                        'message' => 'Verification email sent successfully. Please check your email inbox.',
+                    ])
+                    ->assertJsonMissingPath('mailpit_url');
+
+                $unknownRes = $this->postJson('/api/v1/auth/email/verification-notification', [
+                    'email' => "unknown-{$env}@codebridge.dev",
+                ]);
+                $unknownRes->assertStatus(200)
+                    ->assertJsonMissingPath('mailpit_url');
+
+                $linkRes = $this->postJson('/api/v1/auth/email/send-link', [
+                    'email' => $user->email,
+                    'send_mail' => true,
+                ]);
+                $linkRes->assertStatus(200)
+                    ->assertJson([
+                        'status' => 'success',
+                        'message' => 'Verification link created and verification email sent. Please check your inbox.',
+                        'email' => $user->email,
+                        'mail_sent' => true,
+                    ])
+                    ->assertJsonMissingPath('mailpit_url');
+            }
+        } finally {
+            $this->app['env'] = $originalEnv;
+        }
+    }
 }
 
