@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Auth;
 
+use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Foundation\Http\FormRequest;
 
 class SendVerificationLinkRequest extends FormRequest
@@ -17,7 +18,7 @@ class SendVerificationLinkRequest extends FormRequest
     /**
      * Get the validation rules that apply to the request.
      *
-     * @return array<string, \Illuminate\Contracts\Validation\ValidationRule|array<mixed>|string>
+     * @return array<string, ValidationRule|array<mixed>|string>
      */
     public function rules(): array
     {
@@ -25,16 +26,17 @@ class SendVerificationLinkRequest extends FormRequest
             /**
              * The email address of the account to receive the verification link.
              * (Optional if authenticated via Bearer token, required if unauthenticated).
+             *
              * @example admin@codebridge.dev
              */
-            'email' => ['nullable', 'string', 'email'],
+            'email' => [$this->user() ? 'nullable' : 'required', 'string', 'email', 'max:254'],
 
             /**
              * Whether to immediately dispatch the verification email (default: true).
+             *
              * @example true
              */
             'send_mail' => ['nullable', 'boolean'],
         ];
     }
 }
-

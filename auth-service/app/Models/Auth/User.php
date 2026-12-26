@@ -662,11 +662,19 @@ class User extends Authenticatable implements MustVerifyEmail
      */
     public function sendEmailVerificationNotification(): void
     {
-        $verificationUrl = $this->createEmailVerificationUrl();
-        $code = str_pad((string) random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
-        Cache::put("auth:email_verify_code:{$this->id}", $code, now()->addMinutes(15));
+        $this->dispatchVerificationLink($this->createEmailVerificationUrl());
+    }
 
+    public function dispatchVerificationLink(string $verificationUrl): Carbon
+    {
+        $code = (string) random_int(100000, 999999);
         $this->notify(new VerifyEmailNotification($verificationUrl, $code));
+
+        // A failed dispatch must leave the previously emailed code usable.
+        $expiresAt = now()->addMinutes(15);
+        Cache::put("auth:email_verify_code:{$this->id}", $code, $expiresAt);
+
+        return $expiresAt;
     }
 
     /**

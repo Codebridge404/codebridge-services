@@ -273,6 +273,7 @@ class UsersTest extends TestCase
             'email_verified_at' => now(),
             'two_factor_enabled' => true,
             'preferred_language' => 'km',
+            'email' => 'directory.admin@example.com',
         ]);
 
         Sanctum::actingAs($admin, ['*']);
@@ -288,11 +289,104 @@ class UsersTest extends TestCase
             $matched = collect($response->json('data'))->firstWhere('id', $admin->id);
 
             $this->assertNotNull($matched, "Expected admin user in {$endpoint} response.");
+            $this->assertSame('admin', $matched['role'], $endpoint);
+            $this->assertSame('Admin', $matched['role_name'], $endpoint);
             $this->assertNotNull($matched['email_verified_at'], "email_verified_at missing in {$endpoint}");
             $this->assertTrue($matched['is_email_verified'], "is_email_verified should be true in {$endpoint}");
             $this->assertTrue($matched['two_factor_enabled'], "two_factor_enabled should be true in {$endpoint}");
             $this->assertSame('km', $matched['preferred_language'], "preferred_language mismatch in {$endpoint}");
             $this->assertNotNull($matched['updated_at'], "updated_at missing in {$endpoint}");
         }
+    }
+
+    public function test_directories_only_show_the_managers_active_outlet(): void
+    {
+        $admin = User::factory()->inWorkspace()->create(['role' => 'admin']);
+        $tenantId = $admin->tenant_id;
+        $main = (string) Str::uuid();
+        $other = (string) Str::uuid();
+        foreach ([$main, $other] as $uuid) {
+            DB::table('outlets')->insert([
+                'tenant_id' => $tenantId, 'uuid' => $uuid, 'name' => 'Branch', 'code' => $uuid,
+            ]);
+        }
+
+        $manager = User::factory()->create(['tenant_id' => $tenantId, 'role' => 'outlet_manager', 'outlet_uuid' => $main]);
+        $staff = User::factory()->create([
+            'tenant_id' => $tenantId, 'role' => 'cashier', 'outlet_uuid' => $main, 'email' => 'staff.main@example.com',
+        ]);
+        $otherStaff = User::factory()->create([
+            'tenant_id' => $tenantId, 'role' => 'cashier', 'outlet_uuid' => $other, 'email' => 'staff.other@example.com',
+        ]);
+        DB::table('tenant_user_outlets')->insert([
+            'tenant_user_id' => DB::table('tenant_users')->where('user_id', $otherStaff->id)->value('id'),
+            'outlet_uuid' => $main, 'is_active' => false,
+        ]);
+
+        Sanctum::actingAs($manager, ['*']);
+        $paths = ['/api/v1/users', '/api/v1/users/lookup', '/api/v1/admin/users'];
+        foreach ($paths as $path) {
+            $this->getJson($path.'?q=staff.')->assertOk()
+                ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $staff->id);
+        }
+
+        DB::table('tenant_user_outlets')
+            ->where('tenant_user_id', DB::table('tenant_users')->where('user_id', $manager->id)->value('id'))
+            ->update(['is_active' => false]);
+        foreach ($paths as $path) {
+            $this->getJson($path.'?q=staff.')->assertForbidden();
+        }
+
+        Sanctum::actingAs($admin, ['*']);
+        foreach ($paths as $path) {
+            $this->getJson($path.'?q=staff.')->assertOk()->assertJsonCount(2, 'data');
+        }
+    }
+
+    public function test_switched_platform_directory_honors_target_and_excludes_former_members(): void
+    {
+        $platform = User::factory()->create(['role' => 'super_admin']);
+        $member = User::factory()->inWorkspace()->create(['role' => 'cashier', 'email' => 'team.member@example.com']);
+        User::factory()->inWorkspace()->create(['role' => 'admin', 'email' => 'team.other@example.com']);
+        $former = User::factory()->create(['tenant_id' => $member->tenant_id, 'email' => 'team.former@example.com']);
+        DB::table('tenant_users')->where('user_id', $former->id)->update(['status' => 'left', 'left_at' => now()]);
+
+        Sanctum::actingAs($platform, ['*']);
+        $this->withHeader('X-Target-Tenant-ID', (string) $member->tenant_id);
+        foreach (['/api/v1/users', '/api/v1/users/lookup', '/api/v1/admin/users'] as $path) {
+            $this->getJson($path.'?q=team.')->assertOk()
+                ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $member->id);
+        }
+    }
+
+    public function test_directory_pages_are_stable_and_query_count_does_not_grow_per_user(): void
+    {
+        $admin = User::factory()->inWorkspace()->create(['role' => 'admin']);
+        $this->freezeTime();
+        User::factory()->count(12)->create([
+            'name' => 'Directory Staff', 'tenant_id' => $admin->tenant_id, 'role' => 'cashier',
+        ]);
+        Sanctum::actingAs($admin, ['*']);
+        foreach (['/api/v1/users', '/api/v1/admin/users'] as $path) {
+            $url = $path.'?q=Directory%20Staff&per_page=';
+            $first = $this->getJson($url.'6&page=1')->assertOk()->assertJsonPath('pagination.total', 12);
+            $second = $this->getJson($url.'6&page=2')->assertOk();
+            $ids = array_merge($first->json('data.*.id'), $second->json('data.*.id'));
+            $this->assertCount(12, array_unique($ids));
+
+            DB::enableQueryLog();
+            try {
+                DB::flushQueryLog();
+                $this->getJson($url.'1')->assertOk()->assertJsonCount(1, 'data');
+                $single = count(DB::getQueryLog());
+                DB::flushQueryLog();
+                $this->getJson($url.'12')->assertOk()->assertJsonCount(12, 'data');
+                $this->assertLessThanOrEqual($single, count(DB::getQueryLog()), $path);
+            } finally {
+                DB::disableQueryLog();
+                DB::flushQueryLog();
+            }
+        }
+        $this->getJson('/api/v1/users/lookup?q=Directory%20Staff')->assertOk()->assertJsonCount(10, 'data');
     }
 }

@@ -49,7 +49,9 @@ class RateLimitAuthMiddleware
             return $next($request);
         }
 
+        // Request validation runs after throttling, so nested input must be safe here too.
         $challengeToken = $request->input('challenge_token');
+        $challengeToken = is_string($challengeToken) ? $challengeToken : null;
         $identifier = $request->input('email')
             ?? $request->input('phone')
             ?? $request->input('login')
@@ -58,6 +60,7 @@ class RateLimitAuthMiddleware
             ?? ($request->user()?->email)
             ?? 'guest';
 
+        $identifier = is_scalar($identifier) ? (string) $identifier : 'guest';
         $throttleKey = 'auth_attempt:'.sha1($ip.'|'.$identifier);
 
         if (RateLimiter::tooManyAttempts($throttleKey, $maxAttempts) || ($challengeToken && RateLimiter::tooManyAttempts('2fa_attempts:'.sha1($challengeToken), $maxAttempts))) {

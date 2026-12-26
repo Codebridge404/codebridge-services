@@ -25,6 +25,7 @@ use App\Services\JwtService;
 use App\Services\PinService;
 use App\Services\TenantAccess;
 use App\Services\UserAuthorizationService;
+use App\Services\UserDirectory;
 use App\Support\SchemaGuard;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -58,38 +59,14 @@ class UserController extends Controller
     {
         $this->authorize('viewAny', User::class);
 
-        $currentUser = $request->user();
         $role = $request->query('role');
         $search = $request->query('q') ?? $request->query('search');
         $scope = $request->query('scope', 'staff');
 
-        $isPlatformSuper = UserAuthorizationService::hasPlatformSuperAdminRole($currentUser);
-        $visibleRoles = UserAuthorizationService::scopeVisibleRoles(
-            DB::table('roles'), $currentUser?->tenant_id, $isPlatformSuper, false
+        $query = UserDirectory::query(
+            $request->attributes->get('auth_context', []),
+            $request->attributes->get('target_tenant_id')
         );
-        $query = DB::table('users as u')
-            ->leftJoin('tenant_users as tu', function ($join) {
-                $join->on('u.id', '=', 'tu.user_id');
-            })
-            ->leftJoin('tenant_user_outlets as tuo', function ($join) {
-                $join->on('tu.id', '=', 'tuo.tenant_user_id');
-            })
-            ->leftJoin('outlets as o', function ($join) {
-                $join->on('tuo.outlet_uuid', '=', 'o.uuid');
-            })
-            ->leftJoin('user_roles as ur', function ($join) {
-                $join->on('u.id', '=', 'ur.user_id')
-                    ->where('ur.is_active', true)
-                    ->where(function ($q) {
-                        $q->whereColumn('ur.tenant_id', 'tu.tenant_id')
-                            ->orWhereNull('ur.tenant_id');
-                    });
-            })
-            ->leftJoinSub($visibleRoles, 'r', 'ur.role_id', '=', 'r.id');
-
-        if ($currentUser && ! $isPlatformSuper && ! empty($currentUser->tenant_id)) {
-            $query->where('tu.tenant_id', $currentUser->tenant_id);
-        }
         if (! empty($role) && $role !== 'all') {
             $query->where(function ($rq) use ($role) {
                 $rq->where('r.slug', $role);
@@ -107,49 +84,9 @@ class UserController extends Controller
             });
         }
 
-        $roleRankSql = "CASE 
-            WHEN r.slug = 'super_admin' THEN 1
-            WHEN r.slug = 'organization' THEN 2
-            WHEN r.slug = 'admin' THEN 3
-            WHEN r.slug = 'outlet_manager' THEN 4
-            WHEN r.slug = 'cashier' THEN 5
-            ELSE 6 END";
-
         $perPage = min(100, max(1, (int) $request->query('per_page', 50)));
-        $idPaginator = (clone $query)
-            ->select('u.id')
-            ->groupBy(['u.id', 'u.created_at'])
-            ->orderByRaw("MIN({$roleRankSql}) ASC")
-            ->orderBy('u.created_at', 'desc')
-            ->paginate($perPage);
-
-        $pageIds = collect($idPaginator->items())->pluck('id')->all();
-
-        $dedupedUsers = empty($pageIds)
-            ? collect()
-            : $query->whereIn('u.id', $pageIds)->select(
-                'u.id', 'u.uuid',
-                DB::raw('COALESCE(tu.tenant_id, NULL) as tenant_id'),
-                'u.name', 'u.email', 'u.phone', 'u.avatar_url',
-                'r.slug',
-                DB::raw("COALESCE(r.slug, 'user') as role"),
-                DB::raw('r.id as role_id'),
-                DB::raw('r.name as role_name'),
-                DB::raw("COALESCE(r.slug, 'user') as role_slug"),
-                DB::raw('COALESCE(o.id, NULL) as outlet_id'),
-                DB::raw('COALESCE(tuo.outlet_uuid, NULL) as outlet_uuid'),
-                DB::raw('NULL as pin_code'),
-                'u.is_active',
-                'u.email_verified_at',
-                'u.two_factor_enabled',
-                'u.preferred_language',
-                'u.created_at', 'u.updated_at', 'o.name as outlet_name'
-            )->distinct()
-                ->orderByRaw("{$roleRankSql} ASC")
-                ->orderBy('u.created_at', 'desc')
-                ->get()
-                ->unique('id')
-                ->values();
+        $idPaginator = UserDirectory::ids($query, rankByRole: true)->paginate($perPage);
+        $dedupedUsers = UserDirectory::rows($query, $idPaginator->pluck('id')->all());
 
         return response()->json([
             'status' => 'success',
@@ -273,73 +210,15 @@ class UserController extends Controller
             return response()->json(['status' => 'success', 'data' => []]);
         }
 
-        $currentUser = $request->user();
-        $isCallerPlatformSuper = UserAuthorizationService::hasPlatformSuperAdminRole($currentUser);
-        $currentTenantId = $this->getTenantId($request);
-        $currentTenantId = $currentTenantId !== null ? (int) $currentTenantId : null;
-
-        if (! $isCallerPlatformSuper && ! $currentTenantId) {
-            return response()->json(['status' => 'error', 'message' => 'Tenant context is required.'], 403);
-        }
-
         $escapedQ = SchemaGuard::escapeLike($q);
-
-        $query = DB::table('users as u')
-            ->leftJoin('tenant_users as tu', function ($j) use ($currentTenantId, $isCallerPlatformSuper) {
-                $j->on('u.id', '=', 'tu.user_id');
-                if (! $isCallerPlatformSuper && $currentTenantId) {
-                    $j->where('tu.tenant_id', '=', $currentTenantId);
-                }
-            })
-            ->leftJoin('tenants as t', 'tu.tenant_id', '=', 't.id')
-            ->where(function ($w) use ($escapedQ) {
-                $w->where('u.email', 'like', "%{$escapedQ}%")->orWhere('u.name', 'like', "%{$escapedQ}%");
-            });
-
-        // Strictly scope non-platform-super-admin lookups to the active tenant's own members
-        if (! $isCallerPlatformSuper) {
-            $query->where('tu.tenant_id', $currentTenantId);
-        }
-
-        $users = $query
-            ->select(
-                'u.id',
-                'u.uuid',
-                'u.name',
-                'u.email',
-                'u.phone',
-                'u.avatar_url',
-                'u.is_active',
-                'u.email_verified_at',
-                'u.two_factor_enabled',
-                'u.preferred_language',
-                'u.created_at',
-                'u.updated_at',
-                DB::raw('COALESCE(tu.tenant_id, NULL) as tenant_id'),
-                't.name as tenant_name'
-            )
-            ->limit(10)
-            ->get()
-            ->map(function ($u) use ($currentTenantId) {
-                return [
-                    'id' => $u->id,
-                    'uuid' => $u->uuid,
-                    'tenant_id' => $u->tenant_id,
-                    'name' => $u->name,
-                    'email' => $u->email,
-                    'phone' => $u->phone,
-                    'avatar_url' => $u->avatar_url,
-                    'role' => 'employee',
-                    'is_active' => $u->is_active,
-                    'email_verified_at' => $u->email_verified_at,
-                    'two_factor_enabled' => $u->two_factor_enabled,
-                    'preferred_language' => $u->preferred_language,
-                    'created_at' => $u->created_at,
-                    'updated_at' => $u->updated_at,
-                    'is_already_member' => ($u->tenant_id && $u->tenant_id == $currentTenantId),
-                    'tenant_name' => $u->tenant_name,
-                ];
-            });
+        $query = UserDirectory::query(
+            $request->attributes->get('auth_context', []),
+            $request->attributes->get('target_tenant_id')
+        )->where(function ($w) use ($escapedQ) {
+            $w->where('u.email', 'like', "%{$escapedQ}%")->orWhere('u.name', 'like', "%{$escapedQ}%");
+        });
+        $ids = UserDirectory::ids($query)->limit(10)->pluck('u.id')->all();
+        $users = UserDirectory::rows($query, $ids);
 
         return response()->json(['status' => 'success', 'data' => UserResource::collection($users)]);
     }

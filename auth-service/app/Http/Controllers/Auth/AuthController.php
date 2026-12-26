@@ -32,14 +32,13 @@ use App\Models\Organization\TenantUser;
 use App\Models\Organization\TenantUserOutlet;
 use App\Models\Security\ApiClient;
 use App\Models\Security\SecurityEvent;
-use App\Services\SharedSecurityStateService;
-use App\Notifications\VerifyEmailNotification;
 use App\Services\DeviceDetectorService;
 use App\Services\DeviceSessionService;
 use App\Services\ImageService;
 use App\Services\JwtService;
 use App\Services\ModuleEntitlementService;
 use App\Services\PinService;
+use App\Services\SharedSecurityStateService;
 use App\Services\TwoFactorService;
 use App\Support\SchemaGuard;
 use Dedoc\Scramble\Attributes\Response as OpenApiResponse;
@@ -1343,54 +1342,45 @@ class AuthController extends Controller
      * Send or Resend Email Verification Link & 6-digit Code.
      * POST /api/v1/auth/email/verification-notification
      */
-    #[OpenApiResponse(status: 200, description: 'Verification email sent', type: 'array{status: string, message: string, mailpit_url?: string}')]
-    public function sendVerificationNotification(Request $request)
+    #[OpenApiResponse(status: 200, description: 'Verification request received', type: 'array{status: string, message: string, mailpit_url?: string, email_verified_at?: string}')]
+    public function sendVerificationNotification(SendVerificationLinkRequest $request)
     {
-        $user = $request->user();
-
-        if (! $user && $request->filled('email')) {
-            $user = User::where('email', trim($request->email))->first();
-        }
-
-        // Rate limit verification email dispatch to prevent spam (5 requests per 5 minutes per IP)
         $ipThrottleKey = 'auth:send_verification:ip:'.hash('sha256', (string) $request->ip());
         if (RateLimiter::tooManyAttempts($ipThrottleKey, 5)) {
             return $this->tooManyAttemptsResponse(RateLimiter::availableIn($ipThrottleKey), 'TOO_MANY_ATTEMPTS');
         }
         RateLimiter::hit($ipThrottleKey, 300);
 
-        $isLocalMail = app()->environment(['local', 'testing']);
-        $localMailExtra = $isLocalMail
-            ? ['mailpit_url' => config('mail.mailpit_url', 'http://localhost:8025')]
-            : [];
-
-        // Anti-Account Enumeration: Return generic success response when unauthenticated and email is not found
-        if (! $user) {
-            return $this->successResponse(
-                message: 'If an account matches this email address, a verification email has been dispatched. Please check your inbox.',
-                headers: ['Cache-Control' => 'no-store'],
-                extra: $localMailExtra
-            );
-        }
-
-        if ($user->hasVerifiedEmail()) {
+        $actor = $request->user();
+        $user = $actor ?? User::where('email', strtolower($request->validated('email')))->first();
+        if ($actor && $actor->hasVerifiedEmail()) {
             return $this->successResponse(
                 message: 'This email address is already verified.',
-                extra: [
-                    'status' => 'already_verified',
-                    'email_verified_at' => $user->email_verified_at,
-                ]
+                headers: ['Cache-Control' => 'no-store'],
+                extra: ['status' => 'already_verified', 'email_verified_at' => $actor->email_verified_at]
             );
         }
 
-        $user->sendEmailVerificationNotification();
+        if ($user && ! $user->hasVerifiedEmail()) {
+            try {
+                $user->sendEmailVerificationNotification();
+            } catch (\Throwable $e) {
+                Log::warning('Email verification dispatch failed', ['exception_class' => $e::class]);
+                if ($actor) {
+                    return $this->errorResponse('Unable to dispatch verification email.', HttpStatus::SERVICE_UNAVAILABLE);
+                }
+            }
+        }
+
+        // A guest receives the same response for missing, verified and pending accounts.
+        $local = app()->environment(['local', 'testing']);
 
         return $this->successResponse(
-            message: $isLocalMail
-                ? 'Verification email dispatched successfully. Check your Mailpit inbox.'
-                : 'Verification email sent successfully. Please check your email inbox.',
+            message: $local
+                ? 'If this account needs verification, please check your Mailpit inbox.'
+                : 'If this account needs verification, please check your email inbox.',
             headers: ['Cache-Control' => 'no-store'],
-            extra: $localMailExtra
+            extra: $local ? ['mailpit_url' => config('mail.mailpit_url')] : []
         );
     }
 
@@ -1399,25 +1389,12 @@ class AuthController extends Controller
      * POST /api/v1/auth/email/create-link
      * POST /api/v1/auth/email/send-link
      */
-    #[OpenApiResponse(status: 200, description: 'Verification link created and verification email sent', type: 'array{status: string, message: string, email: string, expires_at: string, otp_expires_at: string, mail_sent: bool, mailpit_url?: string}')]
+    #[OpenApiResponse(status: 200, description: 'Verification link created and verification email sent', type: 'array{status: string, message: string, email: string, expires_at: string, otp_expires_at: string|null, mail_sent: bool, mailpit_url?: string}')]
     #[OpenApiResponse(status: 404, description: 'User account not found', type: 'array{status: string, code: string, message: string}')]
     public function createVerificationLink(SendVerificationLinkRequest $request)
     {
-        $user = $request->user();
-
-        if (! $user && $request->filled('email')) {
-            $user = User::where('email', trim($request->email))->first();
-        }
-
+        $user = $request->user() ?? User::where('email', strtolower($request->validated('email')))->first();
         if (! $user) {
-            if (! $request->filled('email')) {
-                return $this->errorResponse(
-                    'Email address is required in the request body when unauthenticated.',
-                    HttpStatus::UNPROCESSABLE_ENTITY,
-                    ResponseCode::VALIDATION_ERROR
-                );
-            }
-
             return $this->notFoundResponse('User account not found.');
         }
 
@@ -1442,30 +1419,26 @@ class AuthController extends Controller
         $expiresAt = now()->addMinutes($expireMinutes);
         $verificationUrl = $user->createEmailVerificationUrl($expireMinutes);
 
-        // Generate or retrieve 6-digit OTP code in cache (valid for 15 minutes)
-        $code = str_pad((string) random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
-        Cache::put("auth:email_verify_code:{$user->id}", $code, now()->addMinutes(15));
-
-        $mailSent = false;
+        $otpExpiresAt = null;
         if ($request->boolean('send_mail', true)) {
             try {
-                $user->notify(new VerifyEmailNotification($verificationUrl, $code));
-                $mailSent = true;
+                $otpExpiresAt = $user->dispatchVerificationLink($verificationUrl);
             } catch (\Throwable $e) {
-                Log::warning('Email delivery failed: '.$e->getMessage());
+                Log::warning('Email verification dispatch failed', ['exception_class' => $e::class]);
             }
         }
 
+        $mailSent = $otpExpiresAt !== null;
         $isLocalMail = app()->environment(['local', 'testing']);
         $extra = [
             'email' => $user->email,
             'expires_at' => $expiresAt->toIso8601String(),
-            'otp_expires_at' => now()->addMinutes(15)->toIso8601String(),
+            'otp_expires_at' => $otpExpiresAt?->toIso8601String(),
             'mail_sent' => $mailSent,
         ];
 
         if ($isLocalMail) {
-            $extra['mailpit_url'] = config('mail.mailpit_url', 'http://localhost:8025');
+            $extra['mailpit_url'] = config('mail.mailpit_url');
         }
 
         // Security: Deliver verification credentials through email only.
@@ -1763,7 +1736,7 @@ class AuthController extends Controller
             try {
                 $user->sendEmailVerificationNotification();
             } catch (\Throwable $e) {
-                Log::warning('Email verification dispatch failed: '.$e->getMessage());
+                Log::warning('Email verification dispatch failed', ['exception_class' => $e::class]);
             }
         }
 

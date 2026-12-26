@@ -14,6 +14,7 @@ use App\Models\Auth\User;
 use App\Models\Organization\Tenant;
 use App\Models\System\Role;
 use App\Services\UserAuthorizationService;
+use App\Services\UserDirectory;
 use App\Support\SchemaGuard;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -274,48 +275,11 @@ class AdminController extends Controller
      */
     public function users(Request $request)
     {
-        $currentUser = $request->user();
-        $context = $this->resolveCallerContext($request);
-        if (! $context) {
-            return response()->json(['status' => 'error', 'message' => 'Unauthorized.'], 403);
-        }
-
-        $callerRole = $context['role'] ?? 'user';
-        $callerTenantId = $context['tenant_id'] ?? $currentUser?->tenant_id;
-        $isPlatformSuperAdmin = ! empty($context['is_platform_super_admin']);
-
-        $query = DB::table('users as u')
-            ->leftJoin('tenant_users as tu', 'u.id', '=', 'tu.user_id')
-            ->leftJoin('tenants as t', 'tu.tenant_id', '=', 't.id')
-            ->leftJoin('tenant_user_outlets as tuo', 'tu.id', '=', 'tuo.tenant_user_id')
-            ->leftJoin('outlets as o', 'tuo.outlet_uuid', '=', 'o.uuid')
-            ->leftJoin('user_roles as ur', function ($j) {
-                $j->on('u.id', '=', 'ur.user_id')
-                    ->where('ur.is_active', true)
-                    ->where(function ($q) {
-                        $q->whereColumn('ur.tenant_id', 'tu.tenant_id')
-                            ->orWhereNull('ur.tenant_id');
-                    });
-            })
-            ->leftJoin('roles as r', 'ur.role_id', '=', 'r.id');
-
-        // Enforce Role Hierarchy Scoping
-        if ($isPlatformSuperAdmin) {
-            // Super Admin can optionally filter by tenant_id
-            if ($request->filled('tenant_id')) {
-                $query->where('tu.tenant_id', $request->tenant_id);
-            }
-        } elseif (! empty($context['is_super_admin']) || in_array($callerRole, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
-            // Organization Admin strictly limited to their own workspace
-            $query->where('tu.tenant_id', $callerTenantId);
-        } elseif (in_array($callerRole, ['outlet_manager', 'supervisor', 'store_manager'], true)) {
-            // Store Manager strictly limited to their own outlet
-            $query->where('tu.tenant_id', $callerTenantId);
-            $callerOutletUuid = $context['outlet_uuid'] ?? null;
-            abort_unless($callerOutletUuid, 403, 'An assigned outlet is required.');
-            $query->where('tuo.outlet_uuid', $callerOutletUuid)->where('tuo.is_active', true);
-        } else {
-            return response()->json(['status' => 'error', 'message' => 'Unauthorized.'], 403);
+        $context = $request->attributes->get('auth_context', []);
+        $query = UserDirectory::query($context, $request->attributes->get('target_tenant_id'));
+        $callerRole = $context['role'];
+        if ($context['is_platform_super_admin'] && $request->filled('tenant_id')) {
+            $query->where('tu.tenant_id', $request->tenant_id);
         }
 
         // Optional role filter
@@ -334,27 +298,8 @@ class AdminController extends Controller
         }
 
         $perPage = min(100, max(1, (int) $request->query('per_page', 50)));
-        $idPaginator = (clone $query)
-            ->select('u.id')
-            ->groupBy(['u.id', 'u.created_at'])
-            ->orderBy('u.created_at', 'desc')
-            ->paginate($perPage);
-
-        $pageIds = collect($idPaginator->items())->pluck('id')->all();
-        $users = empty($pageIds)
-            ? collect()
-            : $query->whereIn('u.id', $pageIds)
-                ->select(
-                    'u.id', 'u.uuid', 'u.name', 'u.email', 'u.phone', 'u.avatar_url', 'u.is_active',
-                    'u.email_verified_at', 'u.two_factor_enabled', 'u.preferred_language',
-                    'tu.tenant_id', 't.name as tenant_name',
-                    DB::raw("COALESCE(r.slug, 'user') as role"),
-                    DB::raw('r.name as role_name'),
-                    DB::raw('COALESCE(o.id, NULL) as outlet_id'),
-                    DB::raw('COALESCE(tuo.outlet_uuid, NULL) as outlet_uuid'),
-                    'o.name as outlet_name',
-                    'u.created_at', 'u.updated_at'
-                )->distinct()->orderBy('u.created_at', 'desc')->get()->unique('id')->values();
+        $idPaginator = UserDirectory::ids($query)->paginate($perPage);
+        $users = UserDirectory::rows($query, $idPaginator->pluck('id')->all());
 
         return response()->json([
             'status' => 'success',
