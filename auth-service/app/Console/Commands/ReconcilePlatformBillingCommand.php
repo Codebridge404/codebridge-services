@@ -8,7 +8,7 @@ use Illuminate\Console\Command;
 
 class ReconcilePlatformBillingCommand extends Command
 {
-    protected $signature = 'billing:reconcile-subscriptions {--grace-days=7 : Grace period days before suspending past_due subscriptions}';
+    protected $signature = 'billing:reconcile-subscriptions {--grace-days=14 : Grace period days before suspending past_due subscriptions}';
 
     protected $description = 'Expire stale pending subscription payments and apply grace-period/suspension rules';
 

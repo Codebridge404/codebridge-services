@@ -22,6 +22,8 @@ class ModuleEntitlementService
 
     public const TENANT_CACHE_PREFIX = 'platform:modules:tenant:';
 
+    private const LOCAL_TENANT_CACHE_PREFIX = 'auth:platform:modules:tenant:';
+
     public const CACHE_TTL_SECONDS = 300;
 
     /**
@@ -89,39 +91,238 @@ class ModuleEntitlementService
             return [];
         }
 
-        $cacheKey = self::TENANT_CACHE_PREFIX.$tenantId;
+        $localKey = self::LOCAL_TENANT_CACHE_PREFIX.$tenantId;
+        $nowTs = now()->utc()->getTimestamp();
 
         try {
-            $cached = Cache::get($cacheKey);
-            if (is_array($cached)) {
-                return $cached;
+            $cached = Cache::get($localKey);
+            if (is_array($cached['modules'] ?? null) && array_key_exists('valid_until', $cached)
+                && ($cached['valid_until'] === null || $nowTs < (int) $cached['valid_until'])) {
+                return $cached['modules'];
             }
         } catch (\Throwable) {
             // Fall through to DB
         }
 
+        [$modules, $validUntil] = $this->resolveTenantEntitlementsFromDb($tenantId);
+
         $ttl = self::CACHE_TTL_SECONDS;
-        if (SchemaGuard::hasTable('tenants') && SchemaGuard::hasColumn('tenants', 'trial_ends_at')) {
-            $trialEnd = DB::table('tenants')->where('id', $tenantId)->where('status', 'trial')->value('trial_ends_at');
-            if ($trialEnd !== null) {
-                $secondsLeft = Carbon::parse($trialEnd)->getTimestamp() - now()->getTimestamp();
-                if ($secondsLeft <= 0) {
-                    return [];
-                }
-                $ttl = min($ttl, $secondsLeft);
+        if ($validUntil !== null) {
+            $secondsLeft = $validUntil - now()->getTimestamp();
+            if ($secondsLeft <= 0) {
+                return $modules;
             }
+            $ttl = max(1, min($ttl, $secondsLeft));
         }
 
-        $modules = $this->loadTenantModulesFromDb($tenantId);
+        $payload = [
+            'modules' => $modules,
+            'valid_until' => $validUntil,
+        ];
 
         try {
-            Cache::put($cacheKey, $modules, $ttl);
-            $this->sharedStore()?->put($cacheKey, $modules, $ttl);
+            Cache::put($localKey, $payload, $ttl);
+        } catch (\Throwable) {
+            // A local cache failure must not prevent publication to Operations.
+        }
+        try {
+            // Operations accepts only a list of module IDs on the shared key.
+            $this->sharedStore()?->put(self::TENANT_CACHE_PREFIX.$tenantId, $modules, $ttl);
         } catch (\Throwable) {
             // Safe fall-through
         }
 
         return $modules;
+    }
+
+    /**
+     * Check whether a subscription row currently grants paid or grace-period access.
+     */
+    public static function isPaidSubscriptionEligible(object $sub, Carbon $now): bool
+    {
+        $status = strtolower((string) ($sub->status ?? ''));
+        if (! in_array($status, ['active', 'past_due'], true)) {
+            return false;
+        }
+
+        if (! empty($sub->starts_at) && Carbon::parse($sub->starts_at)->utc()->gt($now)) {
+            return false;
+        }
+
+        if (empty($sub->expires_at)) {
+            return false;
+        }
+
+        $expiresAt = Carbon::parse($sub->expires_at)->utc();
+        if ($status === 'active' && $now->lt($expiresAt)) {
+            return true;
+        }
+
+        if (empty($sub->grace_period_ends_at)) {
+            return false;
+        }
+
+        $graceEndsAt = Carbon::parse($sub->grace_period_ends_at)->utc();
+
+        return $now->lt($graceEndsAt);
+    }
+
+    /**
+     * Resolve effective enabled paid module IDs and the nearest future cutoff timestamp for a tenant.
+     *
+     * @return array{0: array<int, string>, 1: ?int}
+     */
+    public function resolveTenantEntitlementsFromDb(int $tenantId, ?Carbon $asOf = null): array
+    {
+        $now = ($asOf ?? now())->copy()->utc();
+        $nowTs = $now->getTimestamp();
+        $nearestCutoff = null;
+
+        $trackCutoff = function (?string $timestamp) use ($nowTs, &$nearestCutoff): void {
+            if (! $timestamp) {
+                return;
+            }
+            $ts = Carbon::parse($timestamp)->utc()->getTimestamp();
+            if ($ts > $nowTs && ($nearestCutoff === null || $ts < $nearestCutoff)) {
+                $nearestCutoff = $ts;
+            }
+        };
+
+        if (SchemaGuard::hasTable('tenants') && SchemaGuard::hasColumn('tenants', 'trial_ends_at')) {
+            $trialEnd = DB::table('tenants')->where('id', $tenantId)->where('status', 'trial')->value('trial_ends_at');
+            if ($trialEnd !== null) {
+                $trialTs = Carbon::parse($trialEnd)->utc()->getTimestamp();
+                if ($trialTs <= $nowTs) {
+                    return [[], null];
+                }
+                $trackCutoff($trialEnd);
+            }
+        }
+
+        if (
+            SchemaGuard::hasTable('tenant_subscriptions')
+            && SchemaGuard::hasColumn('tenant_subscriptions', 'plan_type')
+        ) {
+            $typedSubs = DB::table('tenant_subscriptions')
+                ->where('tenant_id', $tenantId)
+                ->whereIn('plan_type', ['module', 'family'])
+                ->get(['id', 'plan_type', 'status', 'agreed_price', 'starts_at', 'expires_at', 'grace_period_ends_at']);
+
+            if ($typedSubs->isNotEmpty()) {
+                $granted = [];
+                $hasEligibleFamily = false;
+                $eligibleModuleSubIds = [];
+
+                // Batch-load payment verification state for all typed subscriptions (zero N+1)
+                $verifiedSubIds = [];
+                $subsWithAnyPayment = [];
+                if (SchemaGuard::hasTable('subscription_payments')) {
+                    $subIds = $typedSubs->pluck('id')->all();
+                    $paymentRows = DB::table('subscription_payments')
+                        ->whereIn('tenant_subscription_id', $subIds)
+                        ->get(['tenant_subscription_id', 'status', 'paid_at', 'verified_at', 'applied_at']);
+
+                    foreach ($paymentRows as $pRow) {
+                        $sid = (int) $pRow->tenant_subscription_id;
+                        $subsWithAnyPayment[$sid] = true;
+                        if (
+                            strtolower((string) $pRow->status) === 'paid'
+                            && $pRow->paid_at !== null
+                            && $pRow->verified_at !== null
+                            && $pRow->applied_at !== null
+                        ) {
+                            $verifiedSubIds[$sid] = true;
+                        }
+                    }
+                }
+
+                foreach ($typedSubs as $sub) {
+                    $trackCutoff($sub->starts_at);
+                    $trackCutoff($sub->expires_at);
+                    $trackCutoff($sub->grace_period_ends_at);
+
+                    if (! self::isPaidSubscriptionEligible($sub, $now)) {
+                        continue;
+                    }
+
+                    $sid = (int) $sub->id;
+                    $agreedPrice = (float) ($sub->agreed_price ?? 0);
+                    $hasVerifiedPayment = isset($verifiedSubIds[$sid]);
+                    $hasAnyPayment = isset($subsWithAnyPayment[$sid]);
+
+                    // Direct payment verification: paid contracts require a verified, applied 'paid' payment.
+                    // A pending renewal preserves access because the earlier verified 'paid' payment remains in $verifiedSubIds.
+                    if ($hasAnyPayment && ! $hasVerifiedPayment) {
+                        continue;
+                    }
+                    if (! $hasAnyPayment && $agreedPrice > 0) {
+                        continue;
+                    }
+
+                    if ($sub->plan_type === 'family') {
+                        $hasEligibleFamily = true;
+                    } elseif ($sub->plan_type === 'module') {
+                        $eligibleModuleSubIds[] = $sid;
+                    }
+                }
+
+                if ($hasEligibleFamily) {
+                    foreach ($this->getGlobalModules() as $moduleId => $meta) {
+                        if ($meta['is_active'] && ! $meta['is_core']) {
+                            $granted[] = $moduleId;
+                        }
+                    }
+                }
+
+                if (! empty($eligibleModuleSubIds) && SchemaGuard::hasTable('subscription_entitlements')) {
+                    $entitledModules = DB::table('subscription_entitlements')
+                        ->whereIn('tenant_subscription_id', $eligibleModuleSubIds)
+                        ->pluck('module_id')
+                        ->map(fn ($id) => strtolower((string) $id))
+                        ->all();
+
+                    $global = $this->getGlobalModules();
+                    foreach ($entitledModules as $moduleId) {
+                        if (! isset($global[$moduleId]) || $global[$moduleId]['is_active']) {
+                            $granted[] = $moduleId;
+                        }
+                    }
+                }
+
+                // Include any active legacy/trial subscriptions alongside typed subscriptions if present
+                $legacySubs = DB::table('tenant_subscriptions')
+                    ->where('tenant_id', $tenantId)
+                    ->whereNull('plan_type')
+                    ->whereIn('status', ['active', 'trial', 'past_due'])
+                    ->get(['status', 'expires_at', 'trial_ends_at', 'grace_period_ends_at', 'entitlements_json']);
+
+                foreach ($legacySubs as $legacy) {
+                    $trackCutoff($legacy->trial_ends_at);
+                    $trackCutoff($legacy->expires_at);
+                    $trackCutoff($legacy->grace_period_ends_at);
+                    $isEligibleLegacy = match ($legacy->status) {
+                        'trial' => empty($legacy->trial_ends_at) || Carbon::parse($legacy->trial_ends_at)->utc()->gt($now),
+                        'active' => empty($legacy->expires_at) || Carbon::parse($legacy->expires_at)->utc()->gt($now)
+                            || (! empty($legacy->grace_period_ends_at) && Carbon::parse($legacy->grace_period_ends_at)->utc()->gt($now)),
+                        'past_due' => empty($legacy->grace_period_ends_at) || Carbon::parse($legacy->grace_period_ends_at)->utc()->gt($now),
+                        default => false,
+                    };
+                    if (! $isEligibleLegacy) {
+                        continue;
+                    }
+                    $decoded = is_string($legacy->entitlements_json) ? json_decode($legacy->entitlements_json, true) : [];
+                    if (is_array($decoded)) {
+                        foreach ($decoded as $mod) {
+                            $granted[] = strtolower((string) $mod);
+                        }
+                    }
+                }
+
+                return [array_values(array_unique($granted)), $nearestCutoff];
+            }
+        }
+
+        return [$this->loadTenantModulesFromDb($tenantId), $nearestCutoff];
     }
 
     /**
@@ -162,14 +363,12 @@ class ModuleEntitlementService
 
     public function invalidateTenantCache(int $tenantId): void
     {
-        $cacheKey = self::TENANT_CACHE_PREFIX.$tenantId;
-
         try {
-            Cache::forget($cacheKey);
+            Cache::forget(self::LOCAL_TENANT_CACHE_PREFIX.$tenantId);
         } catch (\Throwable) {
         }
         try {
-            $this->sharedStore()?->forget($cacheKey);
+            $this->sharedStore()?->forget(self::TENANT_CACHE_PREFIX.$tenantId);
         } catch (\Throwable) {
         }
     }

@@ -97,13 +97,17 @@ class TenantModuleController extends Controller
             ], 404);
         }
 
+        $entitlements = app(ModuleEntitlementService::class);
+        $authorizedModules = $entitlements->getAuthorizedModules((int) $tenant->id);
+
         $modules = [];
         if (SchemaGuard::hasTable('tenant_modules')) {
             $modules = DB::table('tenant_modules')
                 ->where('tenant_id', $tenant->id)
                 ->where('is_active', true)
                 ->pluck('module_id')
-                ->toArray();
+                ->map(fn ($id) => strtolower((string) $id))
+                ->all();
         }
 
         if (empty($modules)) {
@@ -112,8 +116,13 @@ class TenantModuleController extends Controller
                 $rawModules = json_decode($rawModules, true);
             }
             if (is_array($rawModules)) {
-                $modules = $rawModules;
+                $modules = array_map(fn ($id) => strtolower((string) $id), $rawModules);
             }
+        }
+
+        // Enforce verified paid/core entitlements from ModuleEntitlementService as single source of truth
+        if (! UserAuthorizationService::hasPlatformSuperAdminRole($authUser)) {
+            $modules = array_values(array_intersect($modules, $authorizedModules));
         }
 
         // Expand with canonical aliases so frontend checks pass seamlessly
@@ -238,13 +247,19 @@ class TenantModuleController extends Controller
         }
         $modules = array_values(array_unique($modules));
 
-        DB::transaction(function () use ($tenant, $modules, $platformAdmin, $authUser, $request) {
+        $denialResponse = null;
+
+        DB::transaction(function () use ($tenant, $modules, $platformAdmin, $authUser, $request, &$denialResponse) {
             $tenant = DB::table('tenants')->where('id', $tenant->id)->lockForUpdate()->first();
             abort_unless($tenant, 404, 'Tenant not found to update module entitlements.');
 
             if (! $platformAdmin) {
-                $allowed = $this->assignableModules($tenant);
-                abort_if(array_diff($modules, $allowed), 403, 'The subscription does not include these modules.');
+                $denial = $this->checkAssignableModules($tenant, $modules);
+                if ($denial !== null) {
+                    $denialResponse = $denial;
+
+                    return;
+                }
             }
 
             $oldModules = json_decode($tenant->enabled_modules ?? '[]', true) ?: [];
@@ -290,6 +305,10 @@ class TenantModuleController extends Controller
             }
         }, 3);
 
+        if ($denialResponse !== null) {
+            return response()->json($denialResponse, 403);
+        }
+
         app(ModuleEntitlementService::class)->invalidateTenantCache((int) $tenant->id);
 
         // Expand for frontend response
@@ -324,22 +343,105 @@ class TenantModuleController extends Controller
         ]);
     }
 
-    private function assignableModules(object $tenant): array
+    /**
+     * Validate every requested module against core modules and active/grace paid subscriptions.
+     *
+     * @param  array<int, string>  $requestedModules
+     * @return array{success: false, code: string, message: string, module: string}|null
+     */
+    private function checkAssignableModules(object $tenant, array $requestedModules): ?array
     {
-        $activeModules = DB::table('platform_modules')->where('is_active', true);
-        if ($tenant->status === 'trial' && $tenant->trial_ends_at && Carbon::parse($tenant->trial_ends_at)->isFuture()) {
-            return $activeModules->pluck('id')->all();
+        $now = now()->utc();
+        $coreModules = DB::table('platform_modules')
+            ->where('is_active', true)
+            ->where('is_core', true)
+            ->pluck('id')
+            ->map(fn ($id) => strtolower((string) $id))
+            ->all();
+
+        [$paidAllowed] = app(ModuleEntitlementService::class)->resolveTenantEntitlementsFromDb((int) $tenant->id, $now);
+
+        // If tenant has only legacy (plan_type IS NULL) subscriptions, keep legacy assignable check
+        $hasTypedSubs = SchemaGuard::hasColumn('tenant_subscriptions', 'plan_type')
+            && DB::table('tenant_subscriptions')
+                ->where('tenant_id', $tenant->id)
+                ->whereIn('plan_type', ['module', 'family'])
+                ->exists();
+
+        if (! $hasTypedSubs) {
+            $legacySub = DB::table('tenant_subscriptions')
+                ->where('tenant_id', $tenant->id)
+                ->whereIn('status', ['active', 'past_due'])
+                ->orderByDesc('id')
+                ->first();
+            $legacyModules = [];
+            if ($legacySub && (empty($legacySub->grace_period_ends_at) || Carbon::parse($legacySub->grace_period_ends_at)->utc()->gt($now))) {
+                if ($legacySub->entitlements_json !== null) {
+                    $legacyModules = json_decode((string) $legacySub->entitlements_json, true) ?: [];
+                } elseif ($legacySub->plan_id) {
+                    $legacyModules = DB::table('subscription_plan_modules')->where('plan_id', $legacySub->plan_id)->pluck('module_id')->all();
+                }
+            }
+            $allowed = array_values(array_unique(array_merge($coreModules, array_map('strtolower', $legacyModules))));
+        } else {
+            $allowed = array_values(array_unique(array_merge($coreModules, array_map('strtolower', $paidAllowed))));
         }
 
-        $subscription = DB::table('tenant_subscriptions')->where('tenant_id', $tenant->id)
-            ->whereIn('status', ['active', 'past_due'])->orderByDesc('id')->first();
-        $planModules = [];
-        if ($subscription?->entitlements_json !== null) {
-            $planModules = json_decode($subscription->entitlements_json, true) ?: [];
-        } elseif ($subscription?->plan_id) {
-            $planModules = DB::table('subscription_plan_modules')->where('plan_id', $subscription->plan_id)->pluck('module_id')->all();
+        $disallowed = array_values(array_diff(array_map('strtolower', $requestedModules), $allowed));
+        if (empty($disallowed)) {
+            return null;
         }
 
-        return array_merge($planModules, $activeModules->where('is_core', true)->pluck('id')->all());
+        $blockedModule = $disallowed[0];
+
+        // Distinguish never-paid/pending vs expired grace period vs not subscribed to this module
+        $hasAnyVerifiedPayment = SchemaGuard::hasTable('subscription_payments')
+            && DB::table('subscription_payments as sp')
+                ->join('tenant_subscriptions as ts', 'ts.id', '=', 'sp.tenant_subscription_id')
+                ->where('ts.tenant_id', $tenant->id)
+                ->whereNotNull('sp.applied_at')
+                ->exists();
+
+        $hasAnyActiveOrGraceSub = ! empty($paidAllowed) || DB::table('tenant_subscriptions')
+            ->where('tenant_id', $tenant->id)
+            ->whereIn('status', ['active', 'past_due'])
+            ->where(fn ($q) => $q->whereNull('grace_period_ends_at')->orWhere('grace_period_ends_at', '>', $now))
+            ->exists();
+
+        if (! $hasAnyVerifiedPayment && ! $hasAnyActiveOrGraceSub) {
+            return [
+                'success' => false,
+                'code' => 'PAYMENT_REQUIRED',
+                'message' => 'Please complete payment to activate this module.',
+                'module' => $blockedModule,
+            ];
+        }
+
+        $hasExpiredForModule = SchemaGuard::hasTable('subscription_entitlements')
+            && DB::table('tenant_subscriptions as ts')
+                ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
+                ->where('ts.tenant_id', $tenant->id)
+                ->where('se.module_id', $blockedModule)
+                ->where(function ($q) use ($now) {
+                    $q->where('ts.status', 'suspended')
+                        ->orWhere(fn ($g) => $g->whereNotNull('ts.grace_period_ends_at')->where('ts.grace_period_ends_at', '<=', $now));
+                })
+                ->exists();
+
+        if ($hasExpiredForModule) {
+            return [
+                'success' => false,
+                'code' => 'SUBSCRIPTION_EXPIRED',
+                'message' => 'Your subscription for this module has expired. Please renew to restore access.',
+                'module' => $blockedModule,
+            ];
+        }
+
+        return [
+            'success' => false,
+            'code' => 'MODULE_NOT_SUBSCRIBED',
+            'message' => 'Your subscription does not include this module.',
+            'module' => $blockedModule,
+        ];
     }
 }

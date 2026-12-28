@@ -22,6 +22,31 @@ class SuperAdminSubscriptionPlanTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_plan_type_and_grace_days_are_validated_saved_and_visible_in_both_catalogs(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'super_admin', 'is_active' => true, 'tenant_id' => null]));
+        $url = '/api/v1/super-admin/subscription-plans';
+        $payload = [
+            'name' => 'Family', 'tier_code' => 'business_runner', 'priceMonthly' => 49,
+            'maxOutlets' => 1, 'maxRegisters' => 1, 'maxStaff' => 5,
+        ];
+        $this->postJson($url, $payload + ['plan_type' => 'invalid', 'grace_period_days' => 91])
+            ->assertUnprocessable()->assertJsonValidationErrors(['plan_type', 'grace_period_days']);
+        $id = $this->postJson($url, $payload + ['plan_type' => 'family', 'grace_period_days' => 21])
+            ->assertCreated()->json('data.id');
+        $this->patchJson("{$url}/{$id}", ['priceMonthly' => 50])->assertOk();
+        foreach ([$url, '/api/v1/tenants/subscription-plans'] as $catalog) {
+            $this->getJson($catalog)->assertOk()->assertJsonPath('data.0.plan_type', 'family')
+                ->assertJsonPath('data.0.grace_period_days', 21);
+        }
+        $this->putJson("{$url}/{$id}", ['plan_type' => 'unknown', 'grace_period_days' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors(['plan_type', 'grace_period_days']);
+        $this->patchJson("{$url}/{$id}", ['plan_type' => 'module', 'grace_period_days' => 1])->assertOk();
+        $this->assertDatabaseHas('subscription_plans', ['id' => $id, 'plan_type' => 'module', 'grace_period_days' => 1]);
+        $this->patchJson("{$url}/{$id}", ['plan_type' => null, 'grace_period_days' => null])->assertOk();
+        $this->assertDatabaseHas('subscription_plans', ['id' => $id, 'plan_type' => null, 'grace_period_days' => 14]);
+    }
+
     public function test_super_admin_can_list_create_update_and_delete_subscription_plans(): void
     {
         $superAdmin = User::create([
@@ -87,7 +112,7 @@ class SuperAdminSubscriptionPlanTest extends TestCase
 
         $this->getJson('/api/v1/super-admin/subscription-plans')
             ->assertOk()
-            ->assertJsonPath('summary.total_plans', 4)
+            ->assertJsonPath('summary.total_plans', 11)
             ->assertJsonCount(3, 'available_modules');
 
         // Create new plan mapped to the dynamically created tier + custom currency + bundled modules

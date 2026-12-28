@@ -1,0 +1,139 @@
+CODEBRIDGE | MONTHLY SUBSCRIPTION IMPLEMENTATION REVIEW REPORT
+==============================================================
+Branch: feature/subscription-billing-update
+Scope: codebridge-services/auth-service (with read-only check of operations-service)
+Date: 2026-12-28
+
+SUMMARY
+-------
+Reviewed all changes against the Monthly Subscription Build Guide and cross-service
+contracts. Found 1 CRITICAL bug, 2 HIGH issues, 2 MEDIUM issues, and 1 LOW issue.
+
+--------------------------------------------------------------------------------
+1. [CRITICAL] Shared Redis Cache Format Breaks operations-service Contract
+--------------------------------------------------------------------------------
+Location:
+  - auth-service/app/Services/ModuleEntitlementService.php (getEnabledModulesForTenant)
+  - operations-service/app/Services/ModuleEntitlementService.php:155-168, 213-215
+
+Problem:
+  auth-service now writes an associative array:
+    ['modules' => [...], 'valid_until' => $validUntil]
+  to BOTH local cache and the shared `revocation` Redis store under
+  `platform:modules:tenant:{tenantId}`.
+
+  However, `operations-service` reads `platform:modules:tenant:{tenantId}` from the
+  shared store and validates it with `array_is_list($value)`. Because an associative
+  array is NOT a list, `operations-service` rejects it as `null`, causing cache
+  misses on every POS/Inventory request (or HTTP 503 ENTITLEMENTS_UNAVAILABLE if
+  HTTP fallback is disabled).
+
+Recommended Fix:
+  - Write the flat list `$modules` (e.g. `['pos', 'hrm']`) to `$this->sharedStore()`
+    with TTL capped to `max(1, min(300, $validUntil - $nowTs))`.
+  - Store `['modules' => $modules, 'valid_until' => $validUntil]` ONLY in
+    auth-service's local cache (or under a separate local-only key).
+
+--------------------------------------------------------------------------------
+2. [HIGH] PlatformBillingController::showSubscription() Column Bug & Single-Sub Limit
+--------------------------------------------------------------------------------
+Location:
+  - auth-service/app/Http/Controllers/Billing/PlatformBillingController.php:72-99
+
+Problem:
+  (a) Line 98 queries `tenant_modules` with `->where('is_enabled', true)`, but the
+      actual column in `tenant_modules` is `is_active` (causing a SQL error if
+      `tenant_modules` is queried).
+  (b) Line 72-75 returns only `->orderByDesc('id')->first()`. When a tenant buys
+      POS and HRM separately, the frontend only sees the latest subscription and
+      cannot see each module's independent expiry date or 14-day grace deadline.
+
+Recommended Fix:
+  - Change `where('is_enabled', true)` to `where('is_active', true)` on line 98.
+  - Keep `subscription` (for backward compatibility) AND add `subscriptions`
+    (list of all active/past_due/pending/suspended subscriptions with their
+    `plan_type`, `module_ids`, `expires_at`, `grace_period_ends_at`, and `suspended_at`).
+
+--------------------------------------------------------------------------------
+3. [HIGH] SubscriptionPlanController Does Not Expose or Save plan_type / grace_period_days
+--------------------------------------------------------------------------------
+Location:
+  - auth-service/app/Http/Controllers/Organization/SubscriptionPlanController.php
+
+Problem:
+  `index()`, `publicPlans()`, `store()`, and `update()` do not return or validate
+  `plan_type` (`null | 'module' | 'family'`) or `grace_period_days` (default 14).
+  Super Admin cannot create or edit Individual Module or Family plans via API, and
+  the frontend cannot distinguish Family vs. Individual Module plans when rendering
+  the checkout UI.
+
+Recommended Fix:
+  - Include `plan_type` and `grace_period_days` in `index()` and `publicPlans()`
+    responses.
+  - Validate `'plan_type' => ['nullable', 'in:module,family']` and
+    `'grace_period_days' => ['nullable', 'integer', 'min:1', 'max:90']` in
+    `store()` and `update()`.
+
+--------------------------------------------------------------------------------
+4. [MEDIUM] Missing Pending Duplicate Checkout Guard for Family Plans
+--------------------------------------------------------------------------------
+Location:
+  - auth-service/app/Services/Billing/PlatformSubscriptionPaymentService.php
+    (initiateCheckout, `elseif ($planType === 'family')` branch)
+
+Problem:
+  Individual module plans block duplicate unexpired pending checkouts for the same
+  module, but Family plans do not check for an existing unexpired pending Family
+  checkout. Rapid double-clicks on Family checkout can create multiple pending
+  `tenant_subscriptions` rows.
+
+Recommended Fix:
+  - Mirror the pending-duplicate check for `plan_type = 'family'` before creating
+    a new pending `tenant_subscriptions` row.
+
+--------------------------------------------------------------------------------
+5. [MEDIUM] Potential Lock-Order Inversion in reviewOrder()
+--------------------------------------------------------------------------------
+Location:
+  - auth-service/app/Services/Billing/PlatformSubscriptionPaymentService.php:926 & 967
+
+Problem:
+  `reconcilePendingAndExpired()` acquires locks in order:
+    1. `tenants` -> 2. `tenant_subscriptions`
+  `reviewOrder()` acquires locks in reverse order:
+    1. `tenant_subscriptions` (line 926) -> 2. `tenants` (inside activateSubscriptionAndEntitlements)
+  Under concurrent manual approval + hourly reconciliation on MySQL InnoDB, this
+  can cause a lock deadlock (retried by DB::transaction, but avoidable).
+
+Recommended Fix:
+  - Lock `tenants` before `tenant_subscriptions` in `reviewOrder()` so all billing
+    writers follow the exact same lock hierarchy: `tenants` -> `tenant_subscriptions`.
+
+--------------------------------------------------------------------------------
+6. [LOW] PlatformBillingReminderService Alignment with 14-Day Grace Window
+--------------------------------------------------------------------------------
+Location:
+  - auth-service/app/Services/Billing/PlatformBillingReminderService.php
+
+Problem:
+  The build guide specifies optional overdue reminders on days 1, 7, 12, and 14
+  stopping upon payment. Reminder thresholds should be verified and updated from
+  the old 7-day window to the new 14-day `grace_period_ends_at` schedule.
+
+--------------------------------------------------------------------------------
+VERIFIED WORKING (PASSED TESTS)
+--------------------------------------------------------------------------------
+- Additive migration creates `plan_type`, `grace_period_days`, `suspended_at`,
+  indexes, and `subscription_entitlements` cleanly (SQLite in-memory tests).
+- Pending first payment grants nothing.
+- Independent POS + HRM purchases keep independent expiry dates and early renewals.
+- Exact-second grace cutoff blocks HRM at `now >= grace_period_ends_at` even with
+  warm local cache and stopped scheduler while POS and core routes stay accessible.
+- Late payment restores HRM from verified payment time; webhook replays are
+  idempotent.
+- Family dynamically covers newly enabled paid modules, honors 503 kill-switch,
+  blocks duplicate module purchases, and preserves independent active module
+  coverage when Family suspends.
+- January 31 renewal uses `addMonthNoOverflow()` (Feb 28 non-leap / Feb 29 leap).
+- Merchant/amount/currency/module mismatches grant nothing.
+- Existing legacy, free, and trial tests all pass (24/24 tests green).

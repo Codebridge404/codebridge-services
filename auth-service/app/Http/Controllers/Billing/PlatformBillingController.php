@@ -17,6 +17,7 @@ use App\Models\Billing\SubscriptionPaymentWebhookEvent;
 use App\Models\Organization\Tenant;
 use App\Models\System\PlatformDeliveryLog;
 use App\Services\Billing\PlatformSubscriptionPaymentService;
+use App\Services\ModuleEntitlementService;
 use App\Services\PasskeyService;
 use App\Services\UserAuthorizationService;
 use Illuminate\Http\JsonResponse;
@@ -57,7 +58,7 @@ class PlatformBillingController extends Controller
     }
 
     /**
-     * View active/latest CodeBridge platform subscription, live tenant usage, payment history, and billing timeline.
+     * View current subscriptions, live tenant usage and the latest subscription's billing history.
      * GET /api/v1/billing/subscription
      */
     public function showSubscription(Request $request): JsonResponse
@@ -95,7 +96,7 @@ class PlatformBillingController extends Controller
             ? (int) DB::table('users')->where('tenant_id', (int) $tenantId)->where('is_active', true)->count()
             : 0;
         $enabledModulesCount = Schema::hasTable('tenant_modules')
-            ? (int) DB::table('tenant_modules')->where('tenant_id', (int) $tenantId)->where('is_enabled', true)->count()
+            ? (int) DB::table('tenant_modules')->where('tenant_id', (int) $tenantId)->where('is_active', true)->count()
             : 0;
 
         $usage = [
@@ -107,15 +108,140 @@ class PlatformBillingController extends Controller
             'enabled_modules_count' => $enabledModulesCount,
         ];
 
+        $subscriptions = $this->currentSubscriptions((int) $tenantId);
+
         return response()->json([
             'success' => true,
             'data' => [
                 'subscription' => $subscription,
+                'subscriptions' => $subscriptions,
+                'module_access' => $this->moduleAccessMatrix((int) $tenantId, $subscriptions),
                 'payments' => $payments,
                 'billing_events' => $events,
                 'usage' => $usage,
             ],
         ]);
+    }
+
+    private function currentSubscriptions(int $tenantId): array
+    {
+        $subscriptions = DB::table('tenant_subscriptions')
+            ->where('tenant_id', $tenantId)
+            ->whereIn('status', ['active', 'past_due', 'pending', 'suspended'])
+            ->orderByDesc('id')
+            ->get([
+                'id', 'uuid', 'plan_id', 'plan_name', 'plan_type', 'status', 'billing_cycle',
+                'starts_at', 'expires_at', 'grace_period_ends_at', 'suspended_at', 'entitlements_json',
+            ]);
+
+        $moduleSubscriptionIds = $subscriptions->where('plan_type', 'module')->pluck('id');
+        $entitlements = $moduleSubscriptionIds->isEmpty() ? collect() : DB::table('subscription_entitlements')
+            ->whereIn('tenant_subscription_id', $moduleSubscriptionIds)
+            ->orderBy('module_id')
+            ->get(['tenant_subscription_id', 'module_id'])
+            ->groupBy('tenant_subscription_id');
+
+        foreach ($subscriptions as $subscription) {
+            // Family coverage is dynamic and has no fixed module assignments.
+            $subscription->module_ids = match ($subscription->plan_type) {
+                'module' => $entitlements->get($subscription->id, collect())->pluck('module_id')->all(),
+                'family' => [],
+                default => json_decode((string) $subscription->entitlements_json, true) ?: [],
+            };
+            unset($subscription->entitlements_json);
+        }
+
+        return $subscriptions->all();
+    }
+
+    /**
+     * Build a per-module access matrix (Module Plan vs Family Plan) for the billing UI.
+     *
+     * @param  array<int, object>  $subscriptions
+     * @return array<int, array<string, mixed>>
+     */
+    private function moduleAccessMatrix(int $tenantId, array $subscriptions): array
+    {
+        if (! Schema::hasTable('platform_modules')) {
+            return [];
+        }
+
+        $now = now()->utc();
+        $enabledModules = app(ModuleEntitlementService::class)->getEnabledModulesForTenant($tenantId);
+        $enabledLookup = array_flip($enabledModules);
+
+        $eligibleFamilySub = null;
+        $eligibleModuleSubs = [];
+
+        foreach ($subscriptions as $sub) {
+            if (! ModuleEntitlementService::isPaidSubscriptionEligible($sub, $now)) {
+                continue;
+            }
+            if (($sub->plan_type ?? null) === 'family' && $eligibleFamilySub === null) {
+                $eligibleFamilySub = $sub;
+            } elseif (($sub->plan_type ?? null) === 'module') {
+                foreach ($sub->module_ids ?? [] as $modId) {
+                    $key = strtolower((string) $modId);
+                    if (! isset($eligibleModuleSubs[$key])) {
+                        $eligibleModuleSubs[$key] = $sub;
+                    }
+                }
+            }
+        }
+
+        $paidModules = DB::table('platform_modules')
+            ->where('is_active', true)
+            ->where('is_core', false)
+            ->orderBy('sort_order')
+            ->orderBy('name')
+            ->get(['id', 'name', 'category', 'icon', 'href']);
+
+        $matrix = [];
+        foreach ($paidModules as $module) {
+            $moduleId = strtolower((string) $module->id);
+            $isEntitled = isset($enabledLookup[$moduleId]);
+            $moduleSub = $eligibleModuleSubs[$moduleId] ?? null;
+
+            if ($isEntitled && $moduleSub !== null) {
+                $unlocked = true;
+                $source = 'module';
+                $status = (string) $moduleSub->status;
+                $expiresAt = $moduleSub->expires_at;
+                $graceEndsAt = $moduleSub->grace_period_ends_at;
+            } elseif ($isEntitled && $eligibleFamilySub !== null) {
+                $unlocked = true;
+                $source = 'family';
+                $status = (string) $eligibleFamilySub->status;
+                $expiresAt = $eligibleFamilySub->expires_at;
+                $graceEndsAt = $eligibleFamilySub->grace_period_ends_at;
+            } elseif ($isEntitled) {
+                $unlocked = true;
+                $source = 'legacy';
+                $status = 'active';
+                $expiresAt = null;
+                $graceEndsAt = null;
+            } else {
+                $unlocked = false;
+                $source = 'locked';
+                $status = 'locked';
+                $expiresAt = null;
+                $graceEndsAt = null;
+            }
+
+            $matrix[] = [
+                'module_id' => $moduleId,
+                'name' => (string) $module->name,
+                'category' => (string) ($module->category ?? ''),
+                'unlocked' => $unlocked,
+                'access_source' => $source,
+                'covered_by_family' => true,
+                'status' => $status,
+                'expires_at' => $expiresAt,
+                'grace_period_ends_at' => $graceEndsAt,
+            ];
+        }
+
+        return $matrix;
     }
 
     /**
@@ -134,6 +260,8 @@ class PlatformBillingController extends Controller
             'provider_account_id' => ['required', 'integer'],
             'promo_code' => ['nullable', 'string', 'max:50'],
             'billing_cycle' => ['nullable', 'in:monthly,annual'],
+            'module_id' => ['nullable', 'string', 'max:64'],
+            'schedule_after_existing' => ['nullable', 'boolean'],
         ]);
 
         $tenant = Tenant::find((int) $tenantId);
@@ -152,7 +280,9 @@ class PlatformBillingController extends Controller
                 providerAccount: $provider,
                 actorId: $request->user()?->id,
                 promoCode: $validated['promo_code'] ?? null,
-                billingCycle: $validated['billing_cycle'] ?? null
+                billingCycle: $validated['billing_cycle'] ?? null,
+                moduleId: $validated['module_id'] ?? null,
+                scheduleAfterExisting: (bool) ($validated['schedule_after_existing'] ?? false)
             );
         } catch (\InvalidArgumentException $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 422);

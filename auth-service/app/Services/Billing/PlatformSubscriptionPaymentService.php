@@ -106,7 +106,9 @@ class PlatformSubscriptionPaymentService
         PaymentProviderAccount $providerAccount,
         ?int $actorId = null,
         ?string $promoCode = null,
-        ?string $billingCycle = null
+        ?string $billingCycle = null,
+        ?string $moduleId = null,
+        bool $scheduleAfterExisting = false
     ): array {
         $plan = DB::table('subscription_plans')
             ->where('id', $planId)
@@ -121,18 +123,55 @@ class PlatformSubscriptionPaymentService
             throw new \InvalidArgumentException('Selected payment provider account is unavailable.');
         }
 
+        $planType = in_array($plan->plan_type ?? null, ['module', 'family'], true)
+            ? (string) $plan->plan_type
+            : null;
+
         $planModules = DB::table('subscription_plan_modules')
             ->where('plan_id', $plan->id)
             ->pluck('module_id')
+            ->map(fn ($id) => strtolower((string) $id))
             ->values()
             ->all();
+
+        $selectedModule = null;
+        if ($planType === 'module') {
+            $normalizedModule = $moduleId !== null && trim($moduleId) !== ''
+                ? strtolower(trim($moduleId))
+                : (count($planModules) === 1 ? $planModules[0] : null);
+
+            if ($normalizedModule === null || ! in_array($normalizedModule, $planModules, true)) {
+                throw new \InvalidArgumentException('A valid module_id from the plan catalog is required for individual module plans.');
+            }
+
+            $moduleRow = DB::table('platform_modules')
+                ->where('id', $normalizedModule)
+                ->where('is_active', true)
+                ->first();
+
+            if (! $moduleRow || (bool) $moduleRow->is_core) {
+                throw new \InvalidArgumentException('Selected module is unavailable or is a core platform module.');
+            }
+
+            $selectedModule = $normalizedModule;
+        }
 
         $resolvedCycle = in_array($billingCycle, ['monthly', 'annual'], true)
             ? $billingCycle
             : (string) ($plan->billing_cycle ?? 'monthly');
 
-        return DB::transaction(function () use ($tenant, $plan, $planModules, $providerAccount, $actorId, $promoCode, $resolvedCycle) {
-            $now = now();
+        return DB::transaction(function () use (
+            $tenant,
+            $plan,
+            $planType,
+            $planModules,
+            $selectedModule,
+            $scheduleAfterExisting,
+            $providerAccount,
+            $actorId,
+            $promoCode,
+            $resolvedCycle
+        ) {
             $features = json_decode((string) ($plan->features_json ?? ''), true) ?: [];
             $monthlyPrice = (float) ($plan->price ?? 0);
             $effectiveBasePrice = $resolvedCycle === 'annual'
@@ -141,12 +180,17 @@ class PlatformSubscriptionPaymentService
             $basePriceCents = (int) round($effectiveBasePrice * 100);
             $planCurrency = strtoupper((string) ($plan->currency ?? 'USD'));
             $discountCents = 0;
-            $promo = null;
+            $normalizedCode = strtoupper(trim((string) $promoCode));
+            $promo = $normalizedCode === '' ? null : PlatformPromoCode::where('code', $normalizedCode)->lockForUpdate()->first();
 
-            if ($promoCode !== null && trim($promoCode) !== '') {
-                $normalizedCode = strtoupper(trim($promoCode));
-                $promo = PlatformPromoCode::where('code', $normalizedCode)->lockForUpdate()->first();
+            // Serialize checkouts even when no subscription exists yet. Take this lock
+            // before the first non-locking read establishes the transaction snapshot.
+            if ($planType !== null) {
+                DB::table('tenants')->where('id', $tenant->id)->lockForUpdate()->firstOrFail();
+            }
+            $now = now()->utc();
 
+            if ($normalizedCode !== '') {
                 if (! $promo || ! $promo->is_active) {
                     throw new \InvalidArgumentException('Promo code is invalid or inactive.');
                 }
@@ -200,27 +244,138 @@ class PlatformSubscriptionPaymentService
             $finalPrice = round(max(0, $basePriceCents - $discountCents) / 100, 2);
             $discountAmount = round($discountCents / 100, 2);
 
-            $subId = DB::table('tenant_subscriptions')->insertGetId([
-                'uuid' => (string) Str::uuid(),
-                'tenant_id' => $tenant->id,
-                'plan_id' => $plan->id,
-                'promo_code_id' => $promo?->id,
-                'plan_name' => $plan->slug ?? $plan->name,
-                'status' => 'pending',
-                'billing_cycle' => $resolvedCycle,
-                'agreed_price' => $finalPrice,
-                'discount_amount' => $discountAmount,
-                'price' => $finalPrice,
-                'currency' => $planCurrency,
-                'entitlements_json' => json_encode($planModules),
-                'max_outlets' => (int) ($plan->max_outlets ?? $tenant->max_outlets ?? 5),
-                'max_registers' => (int) ($plan->max_registers ?? $tenant->max_registers ?? 10),
-                'max_users' => (int) ($plan->max_users ?? $tenant->max_users ?? 25),
-                'starts_at' => null,
-                'expires_at' => null,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
+            $subId = null;
+
+            if ($planType === 'module' && $selectedModule !== null) {
+                // Block duplicate individual module sale while an eligible Family subscription covers it
+                $familySubs = DB::table('tenant_subscriptions')
+                    ->where('tenant_id', $tenant->id)
+                    ->where('plan_type', 'family')
+                    ->whereIn('status', ['active', 'past_due'])
+                    ->get(['status', 'starts_at', 'expires_at', 'grace_period_ends_at']);
+
+                foreach ($familySubs as $familySub) {
+                    if (ModuleEntitlementService::isPaidSubscriptionEligible($familySub, $now)) {
+                        throw new \InvalidArgumentException('This module is already covered by an active Family subscription.');
+                    }
+                }
+
+                // Renew/reactivate existing individual subscription for this module when plan_id & billing_cycle match
+                $existingModuleSub = DB::table('tenant_subscriptions as ts')
+                    ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
+                    ->where('ts.tenant_id', $tenant->id)
+                    ->where('ts.plan_type', 'module')
+                    ->where('se.module_id', $selectedModule)
+                    ->whereIn('ts.status', ['active', 'past_due', 'suspended'])
+                    ->orderByDesc('ts.id')
+                    ->select('ts.id', 'ts.plan_id', 'ts.billing_cycle')
+                    ->first();
+
+                if (
+                    $existingModuleSub
+                    && (int) $existingModuleSub->plan_id === (int) $plan->id
+                    && strtolower((string) $existingModuleSub->billing_cycle) === strtolower($resolvedCycle)
+                ) {
+                    $subId = (int) $existingModuleSub->id;
+                } else {
+                    $hasPendingDuplicate = DB::table('tenant_subscriptions as ts')
+                        ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
+                        ->join('subscription_payments as sp', 'sp.tenant_subscription_id', '=', 'ts.id')
+                        ->where('ts.tenant_id', $tenant->id)
+                        ->where('ts.plan_type', 'module')
+                        ->where('ts.status', 'pending')
+                        ->where('se.module_id', $selectedModule)
+                        ->where('sp.status', 'pending')
+                        ->where(fn ($q) => $q->whereNull('sp.expires_at')->orWhere('sp.expires_at', '>', $now))
+                        ->exists();
+
+                    if ($hasPendingDuplicate) {
+                        throw new \InvalidArgumentException('A pending checkout already exists for this module.');
+                    }
+                }
+            } elseif ($planType === 'family') {
+                $hasPendingFamilyPayment = DB::table('tenant_subscriptions as ts')
+                    ->join('subscription_payments as sp', 'sp.tenant_subscription_id', '=', 'ts.id')
+                    ->where('ts.tenant_id', $tenant->id)
+                    ->where('ts.plan_type', 'family')
+                    ->whereIn('ts.status', ['pending', 'active', 'past_due', 'suspended'])
+                    ->where('sp.status', 'pending')
+                    ->where(fn ($q) => $q->whereNull('sp.expires_at')->orWhere('sp.expires_at', '>', $now))
+                    ->exists();
+
+                if ($hasPendingFamilyPayment) {
+                    throw new \InvalidArgumentException('A pending checkout already exists for this Family subscription.');
+                }
+
+                $existingFamilySub = DB::table('tenant_subscriptions')
+                    ->where('tenant_id', $tenant->id)
+                    ->where('plan_type', 'family')
+                    ->whereIn('status', ['active', 'past_due', 'suspended'])
+                    ->orderByDesc('id')
+                    ->first();
+
+                if (
+                    $existingFamilySub
+                    && (int) $existingFamilySub->plan_id === (int) $plan->id
+                    && strtolower((string) $existingFamilySub->billing_cycle) === strtolower($resolvedCycle)
+                ) {
+                    $subId = (int) $existingFamilySub->id;
+                }
+            }
+
+            if ($subId === null) {
+                $scheduledStart = null;
+                if ($planType === 'family' && $scheduleAfterExisting) {
+                    $latestPaidThrough = DB::table('tenant_subscriptions')
+                        ->where('tenant_id', $tenant->id)
+                        ->where('plan_type', 'module')
+                        ->where('status', 'active')
+                        ->whereNotNull('expires_at')
+                        ->where('expires_at', '>', $now)
+                        ->max('expires_at');
+
+                    if ($latestPaidThrough) {
+                        $scheduledStart = Carbon::parse($latestPaidThrough)->utc();
+                    }
+                }
+
+                $subPayload = [
+                    'uuid' => (string) Str::uuid(),
+                    'tenant_id' => $tenant->id,
+                    'plan_id' => $plan->id,
+                    'promo_code_id' => $promo?->id,
+                    'plan_name' => $plan->slug ?? $plan->name,
+                    'status' => 'pending',
+                    'billing_cycle' => $resolvedCycle,
+                    'agreed_price' => $finalPrice,
+                    'discount_amount' => $discountAmount,
+                    'price' => $finalPrice,
+                    'currency' => $planCurrency,
+                    'entitlements_json' => json_encode($planType === 'module' ? [$selectedModule] : ($planType === 'family' ? [] : $planModules)),
+                    'max_outlets' => (int) ($plan->max_outlets ?? $tenant->max_outlets ?? 5),
+                    'max_registers' => (int) ($plan->max_registers ?? $tenant->max_registers ?? 10),
+                    'max_users' => (int) ($plan->max_users ?? $tenant->max_users ?? 25),
+                    'starts_at' => $scheduledStart,
+                    'expires_at' => null,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+
+                if (Schema::hasColumn('tenant_subscriptions', 'plan_type')) {
+                    $subPayload['plan_type'] = $planType;
+                }
+
+                $subId = DB::table('tenant_subscriptions')->insertGetId($subPayload);
+
+                if ($planType === 'module' && $selectedModule !== null && Schema::hasTable('subscription_entitlements')) {
+                    DB::table('subscription_entitlements')->insert([
+                        'tenant_subscription_id' => $subId,
+                        'module_id' => $selectedModule,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
+                }
+            }
 
             $payment = SubscriptionPayment::create([
                 'uuid' => (string) Str::uuid(),
@@ -654,9 +809,9 @@ class PlatformSubscriptionPaymentService
      *
      * @return array{expired_payments: int, past_due: int, suspended: int}
      */
-    public function reconcilePendingAndExpired(int $graceDays = 7): array
+    public function reconcilePendingAndExpired(int $graceDays = 14): array
     {
-        $now = now();
+        $now = now()->utc();
         $expiredPayments = 0;
         $pastDue = 0;
         $suspended = 0;
@@ -679,7 +834,7 @@ class PlatformSubscriptionPaymentService
         // 1. Expire stale pending payments past expires_at
         $stalePayments = SubscriptionPayment::whereIn('status', ['pending', 'mismatch'])
             ->whereNotNull('expires_at')
-            ->where('expires_at', '<', $now)
+            ->where('expires_at', '<=', $now)
             ->get();
 
         foreach ($stalePayments as $payment) {
@@ -709,24 +864,45 @@ class PlatformSubscriptionPaymentService
             });
         }
 
-        // 2. Move paid subscriptions into the grace window. Trials roll over to the free tier.
+        // 2. Move expired active subscriptions into past_due (grace window) using inclusive <= cutoff.
         $newlyPastDue = DB::table('tenant_subscriptions')
             ->where('status', 'active')
             ->whereNotNull('expires_at')
-            ->where('expires_at', '<', $now)
+            ->where('expires_at', '<=', $now)
             ->get();
 
         foreach ($newlyPastDue as $sub) {
-            $pastDue += DB::transaction(function () use ($sub, $now) {
-                $updated = DB::table('tenant_subscriptions')->where('id', $sub->id)
-                    ->where('status', 'active')->where('expires_at', '<', $now)
-                    ->update(['status' => 'past_due', 'updated_at' => $now]);
+            $pastDue += DB::transaction(function () use ($sub, $now, $graceDays) {
+                $lockedSub = DB::table('tenant_subscriptions')
+                    ->where('id', $sub->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (! $lockedSub || $lockedSub->status !== 'active' || empty($lockedSub->expires_at) || Carbon::parse($lockedSub->expires_at)->utc()->gt($now)) {
+                    return 0;
+                }
+
+                $graceEndsAt = $lockedSub->grace_period_ends_at
+                    ? Carbon::parse($lockedSub->grace_period_ends_at)->utc()
+                    : Carbon::parse($lockedSub->expires_at)->utc()->addDays($graceDays);
+
+                $updates = [
+                    'status' => 'past_due',
+                    'grace_period_ends_at' => $graceEndsAt,
+                    'updated_at' => $now,
+                ];
+
+                $updated = DB::table('tenant_subscriptions')
+                    ->where('id', $lockedSub->id)
+                    ->where('status', 'active')
+                    ->update($updates);
+
                 if ($updated) {
                     SubscriptionBillingEvent::create([
-                        'tenant_subscription_id' => $sub->id,
+                        'tenant_subscription_id' => $lockedSub->id,
                         'event_type' => 'subscription_past_due',
                         'old_values' => ['status' => 'active'],
-                        'new_values' => ['status' => 'past_due'],
+                        'new_values' => ['status' => 'past_due', 'grace_period_ends_at' => $graceEndsAt->toIso8601String()],
                         'created_at' => $now,
                     ]);
                 }
@@ -735,33 +911,71 @@ class PlatformSubscriptionPaymentService
             }, 3);
         }
 
-        // 3. Suspend past_due subscriptions past graceDays without deleting customer data
+        // 3. Suspend active or past_due subscriptions whose grace deadline has arrived (inclusive <=),
+        // even if the hourly worker missed the entire grace window.
         $graceCutoff = $now->copy()->subDays($graceDays);
-        $toSuspend = DB::table('tenant_subscriptions')
-            ->where('status', 'past_due')
-            ->whereNotNull('expires_at')
-            ->where('expires_at', '<', $graceCutoff)
-            ->where(fn ($query) => $query->whereNull('grace_period_ends_at')->orWhere('grace_period_ends_at', '<=', $now));
+        $hasSuspendedAt = Schema::hasColumn('tenant_subscriptions', 'suspended_at');
 
-        foreach ($toSuspend->get() as $sub) {
-            $updated = DB::transaction(function () use ($toSuspend, $sub, $now) {
-                DB::table('tenants')->where('id', $sub->tenant_id)->lockForUpdate()->first();
-                $updated = (clone $toSuspend)->where('id', $sub->id)->update(['status' => 'suspended', 'updated_at' => $now]);
-                if ($updated) {
-                    $this->revokePaidEntitlementsForTenant((int) $sub->tenant_id, $now);
-                    SubscriptionBillingEvent::create([
-                        'tenant_subscription_id' => $sub->id,
-                        'event_type' => 'subscription_suspended',
-                        'old_values' => ['status' => 'past_due'],
-                        'new_values' => ['status' => 'suspended', 'entitlements_revoked' => true],
-                        'created_at' => $now,
-                    ]);
+        $candidates = DB::table('tenant_subscriptions')
+            ->whereIn('status', ['active', 'past_due'])
+            ->whereNotNull('expires_at')
+            ->where(function ($query) use ($now, $graceCutoff) {
+                $query->where(function ($withDeadline) use ($now) {
+                    $withDeadline->whereNotNull('grace_period_ends_at')
+                        ->where('grace_period_ends_at', '<=', $now);
+                })->orWhere(function ($fallback) use ($graceCutoff) {
+                    $fallback->whereNull('grace_period_ends_at')
+                        ->where('expires_at', '<=', $graceCutoff);
+                });
+            })
+            ->get(['id', 'tenant_id']);
+
+        foreach ($candidates as $candidate) {
+            $updated = DB::transaction(function () use ($candidate, $now, $graceCutoff, $hasSuspendedAt) {
+                DB::table('tenants')->where('id', $candidate->tenant_id)->lockForUpdate()->first();
+                $lockedSub = DB::table('tenant_subscriptions')
+                    ->where('id', $candidate->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (! $lockedSub || ! in_array($lockedSub->status, ['active', 'past_due'], true) || empty($lockedSub->expires_at)) {
+                    return 0;
                 }
 
-                return $updated;
+                // Recheck deadline under lock so a simultaneous renewal always wins
+                $deadlineReached = $lockedSub->grace_period_ends_at !== null
+                    ? Carbon::parse($lockedSub->grace_period_ends_at)->utc()->lte($now)
+                    : Carbon::parse($lockedSub->expires_at)->utc()->lte($graceCutoff);
+
+                if (! $deadlineReached) {
+                    return 0;
+                }
+
+                $oldStatus = (string) $lockedSub->status;
+                $updates = [
+                    'status' => 'suspended',
+                    'updated_at' => $now,
+                ];
+                if ($hasSuspendedAt) {
+                    $updates['suspended_at'] = $now;
+                }
+
+                DB::table('tenant_subscriptions')->where('id', $lockedSub->id)->update($updates);
+                $this->rebuildDerivedEntitlementsForTenant((int) $lockedSub->tenant_id, $now);
+
+                SubscriptionBillingEvent::create([
+                    'tenant_subscription_id' => $lockedSub->id,
+                    'event_type' => 'subscription_suspended',
+                    'old_values' => ['status' => $oldStatus],
+                    'new_values' => ['status' => 'suspended', 'entitlements_revoked' => true],
+                    'created_at' => $now,
+                ]);
+
+                return 1;
             }, 3);
+
             if ($updated) {
-                app(ModuleEntitlementService::class)->invalidateTenantCache((int) $sub->tenant_id);
+                app(ModuleEntitlementService::class)->invalidateTenantCache((int) $candidate->tenant_id);
                 $suspended += $updated;
             }
         }
@@ -877,7 +1091,53 @@ class PlatformSubscriptionPaymentService
             'cancelled_at' => $now,
             'updated_at' => $now,
         ]);
-        $this->revokePaidEntitlementsForTenant((int) $subscription->tenant_id, $now);
+        $this->rebuildDerivedEntitlementsForTenant((int) $subscription->tenant_id, $now);
+    }
+
+    private function rebuildDerivedEntitlementsForTenant(int $tenantId, Carbon $now): void
+    {
+        $hasTypedSubs = Schema::hasColumn('tenant_subscriptions', 'plan_type')
+            && DB::table('tenant_subscriptions')
+                ->where('tenant_id', $tenantId)
+                ->whereIn('plan_type', ['module', 'family'])
+                ->exists();
+
+        if (! $hasTypedSubs) {
+            $this->revokePaidEntitlementsForTenant($tenantId, $now);
+
+            return;
+        }
+
+        [$paidModules] = app(ModuleEntitlementService::class)->resolveTenantEntitlementsFromDb($tenantId, $now);
+        $coreModuleIds = DB::table('platform_modules')
+            ->where('is_core', true)
+            ->where('is_active', true)
+            ->pluck('id')
+            ->map(fn ($id) => strtolower((string) $id))
+            ->all();
+
+        $allowed = array_values(array_unique(array_merge($paidModules, $coreModuleIds)));
+
+        $deactivateQuery = DB::table('tenant_modules')->where('tenant_id', $tenantId);
+        if (! empty($allowed)) {
+            $deactivateQuery->whereNotIn('module_id', $allowed);
+        }
+        $deactivateQuery->update(['is_active' => false, 'updated_at' => $now]);
+
+        foreach ($paidModules as $moduleId) {
+            DB::table('tenant_modules')->updateOrInsert(
+                ['tenant_id' => $tenantId, 'module_id' => $moduleId],
+                fn (bool $exists) => ['is_active' => true, 'activated_at' => $now, 'updated_at' => $now]
+                    + ($exists ? [] : ['created_at' => $now])
+            );
+        }
+
+        DB::table('tenants')
+            ->where('id', $tenantId)
+            ->update([
+                'enabled_modules' => json_encode($allowed),
+                'updated_at' => $now,
+            ]);
     }
 
     private function revokePaidEntitlementsForTenant(int $tenantId, Carbon $now): void
@@ -923,20 +1183,29 @@ class PlatformSubscriptionPaymentService
             throw ValidationException::withMessages(['status' => 'This order was already applied.']);
         }
         $now = now();
-        $sub = DB::table('tenant_subscriptions')->where('id', $payment->tenant_subscription_id)->lockForUpdate()->first();
-        abort_unless($sub, 422, 'Missing subscription.');
-        $old = ['payment_status' => $payment->status, 'subscription_status' => $sub->status];
         if ($approve) {
             if (! $this->redeemPromo($payment, $now)) {
                 throw ValidationException::withMessages(['status' => 'Promo reservation is no longer available.']);
             }
+        } else {
+            $this->releasePromo($payment);
+        }
+
+        // Match reconciliation's tenant-then-subscription lock order.
+        $tenantId = DB::table('tenant_subscriptions')->where('id', $payment->tenant_subscription_id)->value('tenant_id');
+        $tenant = DB::table('tenants')->where('id', $tenantId)->lockForUpdate()->first(['id']);
+        abort_unless($tenant, 422, 'Missing subscription tenant.');
+        $sub = DB::table('tenant_subscriptions')->where('tenant_id', $tenant->id)
+            ->where('id', $payment->tenant_subscription_id)->lockForUpdate()->first();
+        abort_unless($sub, 422, 'Missing subscription.');
+        $old = ['payment_status' => $payment->status, 'subscription_status' => $sub->status];
+        if ($approve) {
             $payment->update(['status' => 'paid', 'paid_at' => $now, 'verified_at' => $now, 'applied_at' => $now,
                 'paid_amount' => $payment->paid_amount ?? $payment->expected_amount,
                 'paid_currency' => $payment->paid_currency ?? $payment->expected_currency]);
             $this->activateSubscriptionAndEntitlements($sub, $now, $actorId);
             DB::afterCommit(fn () => app(ModuleEntitlementService::class)->invalidateTenantCache($sub->tenant_id));
         } else {
-            $this->releasePromo($payment);
             $payment->status = 'rejected';
             if (Schema::hasColumn('subscription_payments', 'notes')) {
                 $payment->notes = $reason;
@@ -964,69 +1233,211 @@ class PlatformSubscriptionPaymentService
 
     private function activateSubscriptionAndEntitlements(object $sub, Carbon $now, ?int $actorId = null): void
     {
+        $nowUtc = $now->copy()->utc();
         $tenant = DB::table('tenants')->where('id', $sub->tenant_id)->lockForUpdate()->first();
-        $base = $now->copy();
+        $lockedSub = DB::table('tenant_subscriptions')->where('id', $sub->id)->lockForUpdate()->first() ?? $sub;
+
+        $planRow = ! empty($lockedSub->plan_id)
+            ? DB::table('subscription_plans')->where('id', $lockedSub->plan_id)->first()
+            : null;
+        $planType = in_array($lockedSub->plan_type ?? null, ['module', 'family'], true)
+            ? (string) $lockedSub->plan_type
+            : (in_array($planRow->plan_type ?? null, ['module', 'family'], true) ? (string) $planRow->plan_type : null);
+        $graceDays = (int) ($planRow->grace_period_days ?? 14);
+
+        if ($planType === 'module' || $planType === 'family') {
+            $scheduledFutureStart = $lockedSub->status === 'pending'
+                && ! empty($lockedSub->starts_at)
+                && Carbon::parse($lockedSub->starts_at)->utc()->gt($nowUtc);
+
+            $priorSameScopeExpiry = null;
+            if ($planType === 'family') {
+                $priorSameScopeExpiry = DB::table('tenant_subscriptions')
+                    ->where('tenant_id', $lockedSub->tenant_id)
+                    ->where('plan_type', 'family')
+                    ->where('id', '!=', $lockedSub->id)
+                    ->whereIn('status', ['active', 'past_due'])
+                    ->max('expires_at');
+            } elseif ($planType === 'module' && Schema::hasTable('subscription_entitlements')) {
+                $modIds = DB::table('subscription_entitlements')
+                    ->where('tenant_subscription_id', $lockedSub->id)
+                    ->pluck('module_id')
+                    ->all();
+                if (! empty($modIds)) {
+                    $priorSameScopeExpiry = DB::table('tenant_subscriptions as ts')
+                        ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
+                        ->where('ts.tenant_id', $lockedSub->tenant_id)
+                        ->where('ts.plan_type', 'module')
+                        ->where('ts.id', '!=', $lockedSub->id)
+                        ->whereIn('se.module_id', $modIds)
+                        ->whereIn('ts.status', ['active', 'past_due'])
+                        ->max('ts.expires_at');
+                }
+            }
+
+            if ($scheduledFutureStart) {
+                $base = Carbon::parse($lockedSub->starts_at)->utc();
+                $startsAt = $base->copy();
+            } elseif (! empty($lockedSub->expires_at) && Carbon::parse($lockedSub->expires_at)->utc()->gt($nowUtc)) {
+                // Early renewal: extend from the same subscription's paid-through date
+                $base = Carbon::parse($lockedSub->expires_at)->utc();
+                $startsAt = ! empty($lockedSub->starts_at) ? Carbon::parse($lockedSub->starts_at)->utc() : $nowUtc;
+            } elseif ($priorSameScopeExpiry && Carbon::parse($priorSameScopeExpiry)->utc()->gt($nowUtc)) {
+                // Plan tier or billing-cycle switch within the same scope: preserve remaining paid time
+                $base = Carbon::parse($priorSameScopeExpiry)->utc();
+                $startsAt = ! empty($lockedSub->starts_at) ? Carbon::parse($lockedSub->starts_at)->utc() : $nowUtc;
+            } else {
+                // First payment or late renewal: start from verified payment time
+                $base = $nowUtc->copy();
+                $startsAt = ! empty($lockedSub->starts_at) ? Carbon::parse($lockedSub->starts_at)->utc() : $nowUtc;
+            }
+
+            $endsAt = match (strtolower((string) $lockedSub->billing_cycle)) {
+                'yearly', 'annual' => $base->copy()->addYearNoOverflow(),
+                'quarterly' => $base->copy()->addMonthsNoOverflow(3),
+                'weekly' => $base->copy()->addWeek(),
+                default => $base->copy()->addMonthNoOverflow(),
+            };
+            $graceEndsAt = $endsAt->copy()->addDays($graceDays);
+
+            // Supersede only prior subscriptions of the exact same scope (never unrelated modules)
+            if ($planType === 'family') {
+                DB::table('tenant_subscriptions')
+                    ->where('tenant_id', $lockedSub->tenant_id)
+                    ->where('plan_type', 'family')
+                    ->where('id', '!=', $lockedSub->id)
+                    ->whereIn('status', ['active', 'past_due', 'suspended'])
+                    ->update([
+                        'status' => 'cancelled',
+                        'cancelled_at' => $nowUtc,
+                        'updated_at' => $nowUtc,
+                    ]);
+            } elseif ($planType === 'module' && Schema::hasTable('subscription_entitlements')) {
+                $modIds = DB::table('subscription_entitlements')
+                    ->where('tenant_subscription_id', $lockedSub->id)
+                    ->pluck('module_id')
+                    ->all();
+                if (! empty($modIds)) {
+                    $priorIds = DB::table('tenant_subscriptions as ts')
+                        ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
+                        ->where('ts.tenant_id', $lockedSub->tenant_id)
+                        ->where('ts.plan_type', 'module')
+                        ->where('ts.id', '!=', $lockedSub->id)
+                        ->whereIn('se.module_id', $modIds)
+                        ->whereIn('ts.status', ['active', 'past_due', 'suspended'])
+                        ->pluck('ts.id')
+                        ->all();
+                    if (! empty($priorIds)) {
+                        DB::table('tenant_subscriptions')
+                            ->whereIn('id', $priorIds)
+                            ->update([
+                                'status' => 'cancelled',
+                                'cancelled_at' => $nowUtc,
+                                'updated_at' => $nowUtc,
+                            ]);
+                    }
+                }
+            }
+
+            $subUpdates = [
+                'status' => 'active',
+                'starts_at' => $startsAt,
+                'expires_at' => $endsAt,
+                'grace_period_ends_at' => $graceEndsAt,
+                'cancelled_at' => null,
+                'updated_at' => $nowUtc,
+            ];
+            if (Schema::hasColumn('tenant_subscriptions', 'suspended_at')) {
+                $subUpdates['suspended_at'] = null;
+            }
+            if (Schema::hasColumn('tenant_subscriptions', 'plan_type')) {
+                $subUpdates['plan_type'] = $planType;
+            }
+
+            DB::table('tenant_subscriptions')->where('id', $lockedSub->id)->update($subUpdates);
+
+            $tenantUpdates = [
+                'max_outlets' => max((int) ($tenant->max_outlets ?? 0), (int) ($lockedSub->max_outlets ?? 5)),
+                'max_registers' => max((int) ($tenant->max_registers ?? 0), (int) ($lockedSub->max_registers ?? 10)),
+                'max_users' => max((int) ($tenant->max_users ?? 0), (int) ($lockedSub->max_users ?? 25)),
+                'updated_at' => $nowUtc,
+            ];
+            if (in_array($tenant?->status, ['trial', 'expired'], true)) {
+                $tenantUpdates['status'] = 'active';
+                $tenantUpdates['status_version'] = (int) $tenant->status_version + 1;
+                DB::afterCommit(fn () => SharedSecurityStateService::publishTenantStatus((int) $tenant->id, 'active', $tenantUpdates['status_version']));
+            }
+            DB::table('tenants')->where('id', $lockedSub->tenant_id)->update($tenantUpdates);
+
+            $this->rebuildDerivedEntitlementsForTenant((int) $lockedSub->tenant_id, $nowUtc);
+
+            return;
+        }
+
+        $base = $nowUtc->copy();
         if ($actorId !== null) {
-            $previous = DB::table('tenant_subscriptions')->where('tenant_id', $sub->tenant_id)
+            $previous = DB::table('tenant_subscriptions')->where('tenant_id', $lockedSub->tenant_id)
+                ->whereNull('plan_type')
                 ->whereIn('status', ['active', 'trial'])
                 ->selectRaw("MAX(expires_at) AS paid_until, MAX(CASE WHEN status = 'trial' THEN trial_ends_at END) AS trial_until")
                 ->first();
-            foreach ([$previous->paid_until, $previous->trial_until, $sub->expires_at, $sub->trial_ends_at] as $expiry) {
+            foreach ([$previous->paid_until, $previous->trial_until, $lockedSub->expires_at, $lockedSub->trial_ends_at] as $expiry) {
                 if ($expiry && Carbon::parse($expiry)->gt($base)) {
                     $base = Carbon::parse($expiry);
                 }
             }
         }
-        $endsAt = match (strtolower($sub->billing_cycle)) {
-            'yearly', 'annual' => $base->addYearNoOverflow(),
-            'quarterly' => $base->addMonthsNoOverflow(3),
-            'weekly' => $base->addWeek(),
-            default => $base->addMonthNoOverflow(),
+        $endsAt = match (strtolower((string) $lockedSub->billing_cycle)) {
+            'yearly', 'annual' => $base->copy()->addYearNoOverflow(),
+            'quarterly' => $base->copy()->addMonthsNoOverflow(3),
+            'weekly' => $base->copy()->addWeek(),
+            default => $base->copy()->addMonthNoOverflow(),
         };
 
-        // Supersede any prior active/trial/past_due subscriptions for this tenant when switching plans
-        DB::table('tenant_subscriptions')
-            ->where('tenant_id', $sub->tenant_id)
-            ->where('id', '!=', $sub->id)
-            ->whereIn('status', ['active', 'trial', 'past_due'])
-            ->update([
-                'status' => 'cancelled',
-                'cancelled_at' => $now,
-                'updated_at' => $now,
-            ]);
+        // Supersede any prior legacy active/trial/past_due subscriptions for this tenant when switching legacy plans
+        $supersedeQuery = DB::table('tenant_subscriptions')
+            ->where('tenant_id', $lockedSub->tenant_id)
+            ->where('id', '!=', $lockedSub->id)
+            ->whereIn('status', ['active', 'trial', 'past_due']);
+        if (Schema::hasColumn('tenant_subscriptions', 'plan_type')) {
+            $supersedeQuery->whereNull('plan_type');
+        }
+        $supersedeQuery->update([
+            'status' => 'cancelled',
+            'cancelled_at' => $nowUtc,
+            'updated_at' => $nowUtc,
+        ]);
 
         DB::table('tenant_subscriptions')
-            ->where('id', $sub->id)
+            ->where('id', $lockedSub->id)
             ->update([
                 'status' => 'active',
-                'starts_at' => $sub->starts_at ?? $now,
+                'starts_at' => $lockedSub->starts_at ?? $nowUtc,
                 'cancelled_at' => null,
                 'expires_at' => $endsAt,
-                'updated_at' => $now,
+                'grace_period_ends_at' => $endsAt->copy()->addDays($graceDays),
+                'updated_at' => $nowUtc,
             ]);
 
-        $entitlements = is_string($sub->entitlements_json ?? null)
-            ? (json_decode($sub->entitlements_json, true) ?: [])
+        $entitlements = is_string($lockedSub->entitlements_json ?? null)
+            ? (json_decode($lockedSub->entitlements_json, true) ?: [])
             : [];
-        if ($sub->entitlements_json === null && $sub->plan_id) {
-            $entitlements = DB::table('subscription_plan_modules')->where('plan_id', $sub->plan_id)->pluck('module_id')->all();
+        if ($lockedSub->entitlements_json === null && $lockedSub->plan_id) {
+            $entitlements = DB::table('subscription_plan_modules')->where('plan_id', $lockedSub->plan_id)->pluck('module_id')->all();
         }
         $entitlements = array_values(array_unique(array_map('strtolower', $entitlements)));
 
-        $planRow = ! empty($sub->plan_id)
-            ? DB::table('subscription_plans')->where('id', $sub->plan_id)->first()
-            : null;
         $planFeatures = $planRow && is_string($planRow->features_json ?? null)
             ? (json_decode($planRow->features_json, true) ?: [])
             : [];
-        $resolvedTier = (string) ($planFeatures['tier_code'] ?? $planRow->slug ?? $sub->plan_name ?? '');
+        $resolvedTier = (string) ($planFeatures['tier_code'] ?? $planRow->slug ?? $lockedSub->plan_name ?? '');
 
         $tenantUpdates = [
-            'max_outlets' => (int) ($sub->max_outlets ?? 5),
-            'max_registers' => (int) ($sub->max_registers ?? 10),
-            'max_users' => (int) ($sub->max_users ?? 25),
+            'max_outlets' => (int) ($lockedSub->max_outlets ?? 5),
+            'max_registers' => (int) ($lockedSub->max_registers ?? 10),
+            'max_users' => (int) ($lockedSub->max_users ?? 25),
             'enabled_modules' => json_encode($entitlements),
-            'updated_at' => $now,
+            'updated_at' => $nowUtc,
         ];
         if (in_array($tenant?->status, ['trial', 'expired'], true)) {
             $tenantUpdates['status'] = 'active';
@@ -1036,18 +1447,18 @@ class PlatformSubscriptionPaymentService
         if ($resolvedTier !== '') {
             $tenantUpdates['client_tier'] = $resolvedTier;
         }
-        DB::table('tenants')->where('id', $sub->tenant_id)->update($tenantUpdates);
+        DB::table('tenants')->where('id', $lockedSub->tenant_id)->update($tenantUpdates);
 
         $coreModules = DB::table('platform_modules')->where('is_core', true)->pluck('id')->all();
-        DB::table('tenant_modules')->where('tenant_id', $sub->tenant_id)
+        DB::table('tenant_modules')->where('tenant_id', $lockedSub->tenant_id)
             ->whereNotIn('module_id', array_merge($entitlements, $coreModules))
-            ->update(['is_active' => false, 'updated_at' => $now]);
+            ->update(['is_active' => false, 'updated_at' => $nowUtc]);
 
         foreach ($entitlements as $moduleId) {
             DB::table('tenant_modules')->updateOrInsert(
-                ['tenant_id' => $sub->tenant_id, 'module_id' => $moduleId],
-                fn (bool $exists) => ['is_active' => true, 'activated_at' => $now, 'updated_at' => $now]
-                    + ($exists ? [] : ['created_at' => $now]) + ($actorId ? ['activated_by' => $actorId] : [])
+                ['tenant_id' => $lockedSub->tenant_id, 'module_id' => $moduleId],
+                fn (bool $exists) => ['is_active' => true, 'activated_at' => $nowUtc, 'updated_at' => $nowUtc]
+                    + ($exists ? [] : ['created_at' => $nowUtc]) + ($actorId ? ['activated_by' => $actorId] : [])
             );
         }
     }

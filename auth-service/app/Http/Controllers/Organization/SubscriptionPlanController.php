@@ -11,7 +11,9 @@ namespace App\Http\Controllers\Organization;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class SubscriptionPlanController extends Controller
 {
@@ -19,9 +21,14 @@ class SubscriptionPlanController extends Controller
      * List all subscription plans with live tenant adoption & MRR/ARR stats.
      * GET /api/v1/super-admin/subscription-plans
      */
-    public function index()
+    public function index(Request $request)
     {
-        $rows = DB::table('subscription_plans')->orderBy('price', 'asc')->get();
+        $query = DB::table('subscription_plans')->orderBy('price', 'asc');
+        $planType = $request->query('plan_type');
+        if (in_array($planType, ['module', 'family'], true) && Schema::hasColumn('subscription_plans', 'plan_type')) {
+            $query->where('plan_type', $planType);
+        }
+        $rows = $query->get();
 
         // Count each tenant once: prefer latest active tenant_subscriptions.plan_name, else first active plan matching client_tier
         $tenants = DB::table('tenants')->select('id', 'client_tier')->get();
@@ -80,6 +87,8 @@ class SubscriptionPlanController extends Controller
                 'uuid' => (string) $row->uuid,
                 'slug' => (string) $row->slug,
                 'tier_code' => $tierCode,
+                'plan_type' => $row->plan_type ?? null,
+                'grace_period_days' => (int) ($row->grace_period_days ?? 14),
                 'name' => (string) $row->name,
                 'priceMonthly' => $priceMonthly,
                 'priceAnnual' => $priceAnnual,
@@ -151,32 +160,61 @@ class SubscriptionPlanController extends Controller
         }
     }
 
+    protected function validateModuleKeysForPlanType(?string $planType, array $moduleKeys): array
+    {
+        $normalized = array_values(array_unique(array_map('strval', $moduleKeys)));
+        if ($planType !== 'module' || empty($normalized) || ! Schema::hasTable('platform_modules')) {
+            return $normalized;
+        }
+
+        $activePaid = DB::table('platform_modules')
+            ->where('is_active', true)
+            ->where('is_core', false)
+            ->pluck('id')
+            ->map(fn ($id) => (string) $id)
+            ->all();
+
+        foreach ($normalized as $key) {
+            if (! in_array($key, $activePaid, true)) {
+                throw ValidationException::withMessages([
+                    'module_keys' => "Module '{$key}' is not an active paid business module.",
+                ]);
+            }
+        }
+
+        return $normalized;
+    }
+
     protected function syncPlanModulesPivot(int $planId, array $moduleKeys): void
     {
-        try {
-            DB::table('subscription_plan_modules')->where('plan_id', $planId)->delete();
-            if (! empty($moduleKeys)) {
-                $rows = array_map(fn ($key) => [
-                    'plan_id' => $planId,
-                    'module_id' => (string) $key,
-                ], array_values(array_unique($moduleKeys)));
-                DB::table('subscription_plan_modules')->insert($rows);
-            }
-        } catch (\Throwable) {
-            // Pivot table may be absent in minimal test schemas
+        if (! Schema::hasTable('subscription_plan_modules')) {
+            return;
+        }
+
+        DB::table('subscription_plan_modules')->where('plan_id', $planId)->delete();
+        if (! empty($moduleKeys)) {
+            $rows = array_map(fn ($key) => [
+                'plan_id' => $planId,
+                'module_id' => (string) $key,
+            ], array_values(array_unique($moduleKeys)));
+            DB::table('subscription_plan_modules')->insert($rows);
         }
     }
 
     /**
      * List active subscription plans for authenticated Organization users.
-     * GET /api/v1/subscription-plans
+     * GET /api/v1/tenants/subscription-plans
      */
-    public function publicPlans()
+    public function publicPlans(Request $request)
     {
-        $rows = DB::table('subscription_plans')
+        $query = DB::table('subscription_plans')
             ->where('is_active', true)
-            ->orderBy('price', 'asc')
-            ->get();
+            ->orderBy('price', 'asc');
+        $planType = $request->query('plan_type');
+        if (in_array($planType, ['module', 'family'], true) && Schema::hasColumn('subscription_plans', 'plan_type')) {
+            $query->where('plan_type', $planType);
+        }
+        $rows = $query->get();
 
         $plans = $rows->map(function ($row) {
             $features = json_decode((string) $row->features_json, true) ?: [];
@@ -186,6 +224,8 @@ class SubscriptionPlanController extends Controller
                 'uuid' => (string) $row->uuid,
                 'slug' => (string) $row->slug,
                 'tier_code' => (string) ($features['tier_code'] ?? $row->slug),
+                'plan_type' => $row->plan_type ?? null,
+                'grace_period_days' => (int) ($row->grace_period_days ?? 14),
                 'name' => (string) $row->name,
                 'priceMonthly' => (float) $row->price,
                 'priceAnnual' => (float) ($features['price_annual'] ?? ((float) $row->price * 10)),
@@ -217,6 +257,8 @@ class SubscriptionPlanController extends Controller
             'name' => ['required', 'string', 'max:150'],
             'slug' => ['nullable', 'string', 'max:100'],
             'tier_code' => ['required', 'string', 'max:60'],
+            'plan_type' => ['nullable', 'in:module,family'],
+            'grace_period_days' => ['nullable', 'integer', 'min:1', 'max:90'],
             'currency' => ['nullable', 'string', 'size:3'],
             'priceMonthly' => ['required', 'numeric', 'min:0'],
             'priceAnnual' => ['nullable', 'numeric', 'min:0'],
@@ -237,33 +279,40 @@ class SubscriptionPlanController extends Controller
 
         $priceMonthly = (float) $validated['priceMonthly'];
         $priceAnnual = (float) ($validated['priceAnnual'] ?? ($priceMonthly * 10));
-        $moduleKeys = array_values(array_unique(array_map('strval', $validated['module_keys'] ?? [])));
+        $planType = $validated['plan_type'] ?? null;
+        $moduleKeys = $this->validateModuleKeysForPlanType($planType, $validated['module_keys'] ?? []);
 
-        $id = DB::table('subscription_plans')->insertGetId([
-            'uuid' => (string) Str::uuid(),
-            'name' => $validated['name'],
-            'slug' => $slug,
-            'price' => $priceMonthly,
-            'currency' => strtoupper($validated['currency'] ?? 'USD'),
-            'billing_cycle' => 'monthly',
-            'features_json' => json_encode([
-                'tier_code' => $validated['tier_code'],
-                'price_annual' => $priceAnnual,
-                'popular' => (bool) ($validated['popular'] ?? false),
-                'modules_included' => $validated['modulesIncluded'] ?? [],
-                'module_keys' => $moduleKeys,
-            ]),
-            'max_outlets' => $validated['maxOutlets'],
-            'max_registers' => $validated['maxRegisters'],
-            'max_users' => $validated['maxStaff'],
-            'is_active' => (bool) ($validated['is_active'] ?? true),
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
+        $id = DB::transaction(function () use ($validated, $slug, $priceMonthly, $priceAnnual, $planType, $moduleKeys) {
+            $planId = DB::table('subscription_plans')->insertGetId([
+                'uuid' => (string) Str::uuid(),
+                'name' => $validated['name'],
+                'slug' => $slug,
+                'price' => $priceMonthly,
+                'currency' => strtoupper($validated['currency'] ?? 'USD'),
+                'billing_cycle' => 'monthly',
+                'plan_type' => $planType,
+                'grace_period_days' => $validated['grace_period_days'] ?? 14,
+                'features_json' => json_encode([
+                    'tier_code' => $validated['tier_code'],
+                    'price_annual' => $priceAnnual,
+                    'popular' => (bool) ($validated['popular'] ?? false),
+                    'modules_included' => $validated['modulesIncluded'] ?? [],
+                    'module_keys' => $moduleKeys,
+                ]),
+                'max_outlets' => $validated['maxOutlets'],
+                'max_registers' => $validated['maxRegisters'],
+                'max_users' => $validated['maxStaff'],
+                'is_active' => (bool) ($validated['is_active'] ?? true),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
 
-        if (! empty($moduleKeys)) {
-            $this->syncPlanModulesPivot($id, $moduleKeys);
-        }
+            if (! empty($moduleKeys)) {
+                $this->syncPlanModulesPivot($planId, $moduleKeys);
+            }
+
+            return $planId;
+        });
 
         return response()->json([
             'success' => true,
@@ -286,6 +335,8 @@ class SubscriptionPlanController extends Controller
         $validated = $request->validate([
             'name' => ['sometimes', 'required', 'string', 'max:150'],
             'tier_code' => ['sometimes', 'required', 'string', 'max:60'],
+            'plan_type' => ['nullable', 'in:module,family'],
+            'grace_period_days' => ['nullable', 'integer', 'min:1', 'max:90'],
             'currency' => ['nullable', 'string', 'size:3'],
             'priceMonthly' => ['sometimes', 'required', 'numeric', 'min:0'],
             'priceAnnual' => ['nullable', 'numeric', 'min:0'],
@@ -312,23 +363,33 @@ class SubscriptionPlanController extends Controller
         if (array_key_exists('modulesIncluded', $validated)) {
             $features['modules_included'] = $validated['modulesIncluded'] ?? [];
         }
-        if (array_key_exists('module_keys', $validated)) {
-            $moduleKeys = array_values(array_unique(array_map('strval', $validated['module_keys'] ?? [])));
+        $resolvedPlanType = array_key_exists('plan_type', $validated) ? $validated['plan_type'] : ($plan->plan_type ?? null);
+        $shouldSyncPivot = array_key_exists('module_keys', $validated);
+        $moduleKeys = [];
+        if ($shouldSyncPivot) {
+            $moduleKeys = $this->validateModuleKeysForPlanType($resolvedPlanType, $validated['module_keys'] ?? []);
             $features['module_keys'] = $moduleKeys;
-            $this->syncPlanModulesPivot((int) $plan->id, $moduleKeys);
         }
 
-        DB::table('subscription_plans')->where('id', $plan->id)->update([
-            'name' => $validated['name'] ?? $plan->name,
-            'currency' => isset($validated['currency']) ? strtoupper($validated['currency']) : $plan->currency,
-            'price' => $validated['priceMonthly'] ?? $plan->price,
-            'max_outlets' => $validated['maxOutlets'] ?? $plan->max_outlets,
-            'max_registers' => $validated['maxRegisters'] ?? $plan->max_registers,
-            'max_users' => $validated['maxStaff'] ?? $plan->max_users,
-            'is_active' => array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : $plan->is_active,
-            'features_json' => json_encode($features),
-            'updated_at' => now(),
-        ]);
+        DB::transaction(function () use ($plan, $validated, $resolvedPlanType, $features, $shouldSyncPivot, $moduleKeys) {
+            if ($shouldSyncPivot) {
+                $this->syncPlanModulesPivot((int) $plan->id, $moduleKeys);
+            }
+
+            DB::table('subscription_plans')->where('id', $plan->id)->update([
+                'plan_type' => $resolvedPlanType,
+                'grace_period_days' => array_key_exists('grace_period_days', $validated) ? ($validated['grace_period_days'] ?? 14) : (int) ($plan->grace_period_days ?? 14),
+                'name' => $validated['name'] ?? $plan->name,
+                'currency' => isset($validated['currency']) ? strtoupper($validated['currency']) : $plan->currency,
+                'price' => $validated['priceMonthly'] ?? $plan->price,
+                'max_outlets' => $validated['maxOutlets'] ?? $plan->max_outlets,
+                'max_registers' => $validated['maxRegisters'] ?? $plan->max_registers,
+                'max_users' => $validated['maxStaff'] ?? $plan->max_users,
+                'is_active' => array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : $plan->is_active,
+                'features_json' => json_encode($features),
+                'updated_at' => now(),
+            ]);
+        });
 
         return response()->json([
             'success' => true,
