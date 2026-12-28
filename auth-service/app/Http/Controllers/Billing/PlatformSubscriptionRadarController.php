@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Http\Controllers\Billing;
 
 use App\Http\Controllers\Controller;
@@ -22,11 +28,11 @@ class PlatformSubscriptionRadarController extends Controller
      */
     public function expiring(Request $request): JsonResponse
     {
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($request->user())) {
+        if (! UserAuthorizationService::hasPlatformPermission($request->user(), 'platform.radar.manage')) {
             return response()->json([
                 'success' => false,
                 'code' => 'FORBIDDEN',
-                'message' => 'Platform super admin authorization required.',
+                'message' => 'Platform subscription radar authorization required.',
             ], 403);
         }
 
@@ -105,11 +111,11 @@ class PlatformSubscriptionRadarController extends Controller
     public function extendGracePeriod(Request $request, string $id): JsonResponse
     {
         $actor = $request->user();
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
+        if (! UserAuthorizationService::hasPlatformPermission($actor, 'platform.radar.manage')) {
             return response()->json([
                 'success' => false,
                 'code' => 'FORBIDDEN',
-                'message' => 'Platform super admin authorization required.',
+                'message' => 'Platform subscription radar authorization required.',
             ], 403);
         }
 

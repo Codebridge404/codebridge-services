@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 use App\Http\Controllers\Billing\PlatformBillingController;
 use Illuminate\Support\Facades\Route;
 
@@ -15,6 +21,8 @@ Route::post('/billing/webhooks/{providerUuid}', [PlatformBillingController::clas
 
 // Authenticated Tenant Billing Routes
 Route::middleware(['auth:sanctum', 'pos_scope', 'workspace', 'api_rate_limit:standard'])->prefix('billing')->group(function () {
+    Route::get('/providers', [PlatformBillingController::class, 'listTenantProviders'])
+        ->middleware('role:super_admin,organization,admin,accountant');
     Route::get('/subscription', [PlatformBillingController::class, 'showSubscription'])
         ->middleware('role:super_admin,organization,admin,accountant,outlet_manager');
     Route::post('/checkout', [PlatformBillingController::class, 'initiateCheckout'])
@@ -23,10 +31,14 @@ Route::middleware(['auth:sanctum', 'pos_scope', 'workspace', 'api_rate_limit:sta
         ->middleware('role:super_admin,organization,admin,accountant');
 });
 
-// Platform Super-Admin Provider Management & Manual Overrides
-Route::middleware(['auth:sanctum', 'pos_scope', 'role:super_admin', 'api_rate_limit:standard'])->prefix('super-admin/billing')->group(function () {
+// Platform Billing Operations (Platform Billing Operators & Super Admin)
+Route::middleware(['auth:sanctum', 'pos_scope', 'platform_permission:platform.billing.manage', 'api_rate_limit:standard'])->prefix('super-admin/billing')->group(function () {
     Route::get('/providers', [PlatformBillingController::class, 'listProviders']);
+    Route::post('/payments/{uuid}/override', [PlatformBillingController::class, 'overridePayment']);
+});
+
+// Platform Super-Admin Only Provider Credential Management (requires super_admin + step-up reauth)
+Route::middleware(['auth:sanctum', 'pos_scope', 'role:super_admin', 'api_rate_limit:standard'])->prefix('super-admin/billing')->group(function () {
     Route::post('/providers', [PlatformBillingController::class, 'storeProvider']);
     Route::patch('/providers/{uuid}', [PlatformBillingController::class, 'updateProvider']);
-    Route::post('/payments/{uuid}/override', [PlatformBillingController::class, 'overridePayment']);
 });

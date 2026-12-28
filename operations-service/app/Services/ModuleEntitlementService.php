@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Services;
 
 use App\Models\User;
@@ -60,7 +66,8 @@ class ModuleEntitlementService
         $enabledModules = $this->moduleIds($authContext['enabled_modules'] ?? null)
             ?? ($tenantId ? $this->getCachedTenantModules($tenantId) : null);
         $disabledModules = $this->moduleIds($authContext['disabled_modules'] ?? null);
-        $platformAdmin = ($authContext['is_platform_super_admin'] ?? $user?->isPlatformSuperAdmin) === true;
+        $platformAdmin = ($authContext['is_platform_super_admin'] ?? $user?->isPlatformSuperAdmin) === true
+            || ($authContext['is_platform_operator'] ?? false) === true;
 
         $isolatedTest = app()->environment('testing') && config('services.auth.allow_unconfigured_entitlements', false)
             && ! $this->usesSharedStore() && ! config('services.auth.verify_via_http', false);
@@ -69,7 +76,9 @@ class ModuleEntitlementService
             $remote = $this->fetchAuthorizationContext($request, $user, $tenantId);
             $enabledModules = $this->moduleIds($remote['enabled_modules'] ?? null) ?? $enabledModules;
             $disabledModules = $this->moduleIds($remote['disabled_modules'] ?? null) ?? $disabledModules;
-            $platformAdmin = ($remote['is_platform_super_admin'] ?? $platformAdmin) === true;
+            $platformAdmin = ($remote['is_platform_super_admin'] ?? false) === true
+                || ($remote['is_platform_operator'] ?? false) === true
+                || $platformAdmin;
         }
 
         // 1. Global kill-switch via Auth authorize-context or shared Redis cache -> 503 MODULE_DISABLED

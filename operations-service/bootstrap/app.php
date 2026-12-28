@@ -1,11 +1,18 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 use App\Http\Middleware\AuthenticateJwt;
 use App\Http\Middleware\CheckMaintenanceMode;
 use App\Http\Middleware\CheckModuleAccess;
 use App\Http\Middleware\EnsureRole;
 use App\Http\Middleware\LogRequestActivity;
 use App\Http\Middleware\ProtectAttackMiddleware;
+use App\Http\Middleware\RequirePlatformPermission;
 use App\Http\Middleware\SetLocale;
 use App\Http\Middleware\SwitchSuperAdminTenantContext;
 use Illuminate\Foundation\Application;
@@ -36,6 +43,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->append(ProtectAttackMiddleware::class);
         $middleware->alias([
             'role' => EnsureRole::class,
+            'platform_permission' => RequirePlatformPermission::class,
             'protect_attack' => ProtectAttackMiddleware::class,
             'module' => CheckModuleAccess::class,
             'tenant_switch' => SwitchSuperAdminTenantContext::class,

@@ -1,13 +1,29 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Services;
 
 use App\Models\Auth\User;
 use App\Support\SchemaGuard;
+use Database\Seeders\PlatformOperatorRbacSeeder;
 use Illuminate\Support\Facades\DB;
 
 class UserAuthorizationService
 {
+    public const PLATFORM_OPERATOR_ROLE_SLUGS = [
+        'super_admin',
+        'platform_billing',
+        'platform_support',
+        'platform_ops',
+        'platform_devops',
+        'platform_auditor',
+    ];
+
     public const ADMIN_ROLE_SLUGS = [
         'organization',
         'organization_owner',
@@ -19,21 +35,26 @@ class UserAuthorizationService
 
     public const ROLE_PRIORITY = [
         'super_admin' => 1,
-        'organization' => 2,
-        'organization_owner' => 3,
-        'owner' => 4,
-        'admin' => 5,
-        'administrator' => 6,
-        'tenant_admin' => 7,
-        'outlet_manager' => 8,
-        'supervisor' => 9,
-        'store_manager' => 10,
-        'accountant' => 11,
-        'inventory_clerk' => 12,
-        'cashier' => 13,
-        'meeting_organizer' => 14,
-        'employee' => 15,
-        'user' => 16,
+        'platform_ops' => 2,
+        'platform_billing' => 3,
+        'platform_devops' => 4,
+        'platform_support' => 5,
+        'platform_auditor' => 6,
+        'organization' => 10,
+        'organization_owner' => 11,
+        'owner' => 12,
+        'admin' => 13,
+        'administrator' => 14,
+        'tenant_admin' => 15,
+        'outlet_manager' => 16,
+        'supervisor' => 17,
+        'store_manager' => 18,
+        'accountant' => 19,
+        'inventory_clerk' => 20,
+        'cashier' => 21,
+        'meeting_organizer' => 22,
+        'employee' => 23,
+        'user' => 24,
     ];
 
     /**
@@ -105,6 +126,169 @@ class UserAuthorizationService
         }
 
         return ($user->role ?? null) === 'super_admin';
+    }
+
+    /**
+     * Resolve active global platform operator role slugs assigned to the user (tenant_id IS NULL).
+     *
+     * @return list<string>
+     */
+    public static function getPlatformOperatorRoles($user): array
+    {
+        if (! $user || ! is_object($user)) {
+            return [];
+        }
+
+        if (isset($user->is_active) && ! (bool) $user->is_active) {
+            return [];
+        }
+
+        if (! empty($user->exists) && ! empty($user->id)) {
+            try {
+                if (SchemaGuard::hasTable('user_roles') && SchemaGuard::hasTable('roles')) {
+                    $hasScopeCol = SchemaGuard::hasColumn('roles', 'scope');
+
+                    $query = DB::table('user_roles as ur')
+                        ->join('roles as r', 'ur.role_id', '=', 'r.id')
+                        ->where('ur.user_id', $user->id)
+                        ->where('ur.is_active', true)
+                        ->whereNull('ur.tenant_id')
+                        ->whereNull('r.tenant_id')
+                        ->whereNull('r.company_id')
+                        ->where(function ($q) {
+                            $q->where('r.is_active', true)->orWhereNull('r.is_active');
+                        });
+
+                    if ($hasScopeCol) {
+                        $query->where(function ($q) {
+                            $q->whereIn('r.slug', self::PLATFORM_OPERATOR_ROLE_SLUGS)
+                                ->orWhere('r.scope', 'platform');
+                        });
+                    } else {
+                        $query->whereIn('r.slug', self::PLATFORM_OPERATOR_ROLE_SLUGS);
+                    }
+
+                    return self::sortRoleSlugs($query->pluck('r.slug')->all());
+                }
+            } catch (\Throwable) {
+                // Safe fall-through for lightweight non-DB user objects
+            }
+
+            return [];
+        }
+
+        $role = $user->role ?? null;
+        if (is_string($role) && in_array($role, self::PLATFORM_OPERATOR_ROLE_SLUGS, true)) {
+            return [$role];
+        }
+
+        return [];
+    }
+
+    /**
+     * Check whether user holds any platform operator role (including super_admin).
+     */
+    public static function isPlatformOperator($user): bool
+    {
+        return self::hasPlatformSuperAdminRole($user) || ! empty(self::getPlatformOperatorRoles($user));
+    }
+
+    /**
+     * Resolve granular platform-scoped permissions for a platform operator.
+     *
+     * @return list<string>
+     */
+    public static function getPlatformPermissions($user): array
+    {
+        if (! $user || ! is_object($user)) {
+            return [];
+        }
+
+        if (self::hasPlatformSuperAdminRole($user)) {
+            return ['*'];
+        }
+
+        $platformRoles = self::getPlatformOperatorRoles($user);
+        if (empty($platformRoles)) {
+            return [];
+        }
+
+        if (! empty($user->exists) && ! empty($user->id)) {
+            try {
+                if (
+                    SchemaGuard::hasTable('user_roles')
+                    && SchemaGuard::hasTable('roles')
+                    && SchemaGuard::hasTable('role_permissions')
+                    && SchemaGuard::hasTable('permissions')
+                ) {
+                    $dbPerms = DB::table('user_roles as ur')
+                        ->join('roles as r', 'ur.role_id', '=', 'r.id')
+                        ->join('role_permissions as rp', 'rp.role_id', '=', 'r.id')
+                        ->join('permissions as p', 'rp.permission_id', '=', 'p.id')
+                        ->where('ur.user_id', $user->id)
+                        ->where('ur.is_active', true)
+                        ->whereNull('ur.tenant_id')
+                        ->whereNull('r.tenant_id')
+                        ->whereIn('r.slug', $platformRoles)
+                        ->select('p.slug', 'p.name')
+                        ->get()
+                        ->map(fn ($p) => ! empty($p->slug) ? (string) $p->slug : (string) $p->name)
+                        ->filter()
+                        ->unique()
+                        ->values()
+                        ->all();
+
+                    if (! empty($dbPerms)) {
+                        return $dbPerms;
+                    }
+                }
+            } catch (\Throwable) {
+                // Fall back to default role permission matrix
+            }
+        }
+
+        $fallback = [];
+        foreach ($platformRoles as $roleSlug) {
+            foreach (PlatformOperatorRbacSeeder::DEFAULT_ROLE_PERMISSIONS[$roleSlug] ?? [] as $perm) {
+                $fallback[] = $perm;
+            }
+        }
+
+        return array_values(array_unique($fallback));
+    }
+
+    /**
+     * Check whether a platform operator holds a specific platform permission (supporting wildcards).
+     */
+    public static function hasPlatformPermission($user, string $permission): bool
+    {
+        if (! $user || ! is_object($user)) {
+            return false;
+        }
+
+        if (self::hasPlatformSuperAdminRole($user)) {
+            return true;
+        }
+
+        $granted = self::getPlatformPermissions($user);
+        if (empty($granted)) {
+            return false;
+        }
+
+        foreach ($granted as $perm) {
+            if ($perm === '*' || $perm === $permission) {
+                return true;
+            }
+
+            if (str_ends_with($perm, '.*')) {
+                $prefix = substr($perm, 0, -1);
+                if (str_starts_with($permission, $prefix)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -243,11 +427,52 @@ class UserAuthorizationService
                 'membership_status' => $membership->status ?? ($isPlatformSuperAdmin ? 'platform' : null),
                 'outlet_id' => $outletId ? (int) $outletId : null,
                 'outlet_uuid' => $outletUuid,
+                'scope' => 'platform',
                 'role' => 'super_admin',
                 'roles' => $roles,
                 'is_super_admin' => true,
                 'is_platform_super_admin' => true,
+                'is_platform_operator' => true,
                 'permissions' => ['*'],
+                'platform_permissions' => ['*'],
+            ];
+        }
+
+        // 1b. Explicit handling of non-super-admin Platform Operators (internal staff)
+        if (self::isPlatformOperator($user)) {
+            $tenant = $requestedTenantId ? DB::table('tenants')->where('id', $requestedTenantId)->first() : null;
+            if ($requestedTenantId !== null && ! $tenant) {
+                return [
+                    'authorized' => false,
+                    'status' => 404,
+                    'code' => 'TENANT_NOT_FOUND',
+                    'message' => 'Requested workspace tenant was not found.',
+                    'tenant_id' => $requestedTenantId,
+                ];
+            }
+
+            $platformRoles = self::getPlatformOperatorRoles($user);
+            $platformPermissions = self::getPlatformPermissions($user);
+
+            return [
+                'authorized' => true,
+                'status' => 200,
+                'code' => 'OK',
+                'message' => 'Authorized.',
+                'user_id' => (int) ($user->id ?? 0),
+                'tenant_id' => $requestedTenantId,
+                'tenant_status' => $tenant->status ?? null,
+                'membership_status' => 'platform',
+                'outlet_id' => null,
+                'outlet_uuid' => null,
+                'scope' => 'platform',
+                'role' => $platformRoles[0] ?? 'platform_operator',
+                'roles' => $platformRoles,
+                'is_super_admin' => false,
+                'is_platform_super_admin' => false,
+                'is_platform_operator' => true,
+                'permissions' => $platformPermissions,
+                'platform_permissions' => $platformPermissions,
             ];
         }
 
@@ -290,11 +515,14 @@ class UserAuthorizationService
                     'membership_status' => null,
                     'outlet_id' => null,
                     'outlet_uuid' => null,
+                    'scope' => 'tenant',
                     'role' => $fallbackRole[0] ?? 'user',
                     'roles' => $fallbackRole,
                     'is_super_admin' => false,
                     'is_platform_super_admin' => false,
+                    'is_platform_operator' => false,
                     'permissions' => [],
+                    'platform_permissions' => [],
                 ];
             }
 
@@ -411,11 +639,14 @@ class UserAuthorizationService
             'membership_status' => $membership->status,
             'outlet_id' => $outletId ? (int) $outletId : null,
             'outlet_uuid' => $outletUuid,
+            'scope' => 'tenant',
             'role' => $primaryRole,
             'roles' => $roleSlugs,
             'is_super_admin' => $isTenantScopedSuperAdmin,
             'is_platform_super_admin' => false,
+            'is_platform_operator' => false,
             'permissions' => $permissions,
+            'platform_permissions' => [],
         ];
     }
 

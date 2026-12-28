@@ -2,8 +2,8 @@
 
 /**
  * Author: Antigravity Team
- * Date: 2026-12-08
- * Task: Register ClientTierSeeder in DatabaseSeeder so fresh DBs seed baseline tiers
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
  */
 
 namespace Database\Seeders;
@@ -25,6 +25,7 @@ class DatabaseSeeder extends Seeder
             PermissionSeeder::class,
             RoleSeeder::class,
             RolePermissionSeeder::class,
+            PlatformOperatorRbacSeeder::class,
             SmokeTestSeeder::class,
             PlatformModuleSeeder::class,
             ClientTierSeeder::class,

@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Http\Controllers\Billing;
 
 use App\Http\Controllers\Controller;
@@ -17,6 +23,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class PlatformBillingController extends Controller
 {
@@ -25,7 +32,32 @@ class PlatformBillingController extends Controller
     ) {}
 
     /**
-     * View active/latest CodeBridge platform subscription, payment history, and billing timeline.
+     * List active platform payment providers available for tenant checkout (public metadata only).
+     * GET /api/v1/billing/providers
+     */
+    public function listTenantProviders(): JsonResponse
+    {
+        $providers = PaymentProviderAccount::where('is_active', true)
+            ->orderByDesc('id')
+            ->get()
+            ->filter(fn (PaymentProviderAccount $account) => $this->billingService->allowsProvider($account))
+            ->map(fn (PaymentProviderAccount $account) => [
+                'id' => (int) $account->id,
+                'uuid' => (string) $account->uuid,
+                'name' => (string) $account->name,
+                'provider' => (string) $account->provider,
+                'environment' => (string) $account->environment,
+            ])
+            ->values();
+
+        return response()->json([
+            'success' => true,
+            'data' => $providers,
+        ]);
+    }
+
+    /**
+     * View active/latest CodeBridge platform subscription, live tenant usage, payment history, and billing timeline.
      * GET /api/v1/billing/subscription
      */
     public function showSubscription(Request $request): JsonResponse
@@ -34,6 +66,8 @@ class PlatformBillingController extends Controller
         if (! $tenantId) {
             return response()->json(['success' => false, 'message' => 'Tenant context is required.'], 422);
         }
+
+        $tenant = Tenant::find((int) $tenantId);
 
         $subscription = DB::table('tenant_subscriptions')
             ->where('tenant_id', (int) $tenantId)
@@ -54,12 +88,32 @@ class PlatformBillingController extends Controller
                 ->get()
             : collect();
 
+        $outletsUsed = Schema::hasTable('outlets')
+            ? (int) DB::table('outlets')->where('tenant_id', (int) $tenantId)->count()
+            : 0;
+        $staffUsed = Schema::hasTable('users')
+            ? (int) DB::table('users')->where('tenant_id', (int) $tenantId)->where('is_active', true)->count()
+            : 0;
+        $enabledModulesCount = Schema::hasTable('tenant_modules')
+            ? (int) DB::table('tenant_modules')->where('tenant_id', (int) $tenantId)->where('is_enabled', true)->count()
+            : 0;
+
+        $usage = [
+            'outlets_used' => $outletsUsed,
+            'max_outlets' => (int) ($subscription->max_outlets ?? $tenant?->max_outlets ?? 1),
+            'staff_used' => $staffUsed,
+            'max_staff' => (int) ($subscription->max_users ?? $tenant?->max_users ?? 5),
+            'max_registers' => (int) ($subscription->max_registers ?? $tenant?->max_registers ?? 2),
+            'enabled_modules_count' => $enabledModulesCount,
+        ];
+
         return response()->json([
             'success' => true,
             'data' => [
                 'subscription' => $subscription,
                 'payments' => $payments,
                 'billing_events' => $events,
+                'usage' => $usage,
             ],
         ]);
     }
@@ -79,6 +133,7 @@ class PlatformBillingController extends Controller
             'plan_id' => ['required', 'integer'],
             'provider_account_id' => ['required', 'integer'],
             'promo_code' => ['nullable', 'string', 'max:50'],
+            'billing_cycle' => ['nullable', 'in:monthly,annual'],
         ]);
 
         $tenant = Tenant::find((int) $tenantId);
@@ -96,7 +151,8 @@ class PlatformBillingController extends Controller
                 planId: (int) $validated['plan_id'],
                 providerAccount: $provider,
                 actorId: $request->user()?->id,
-                promoCode: $validated['promo_code'] ?? null
+                promoCode: $validated['promo_code'] ?? null,
+                billingCycle: $validated['billing_cycle'] ?? null
             );
         } catch (\InvalidArgumentException $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
@@ -221,8 +277,8 @@ class PlatformBillingController extends Controller
      */
     public function listProviders(Request $request): JsonResponse
     {
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($request->user())) {
-            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        if (! UserAuthorizationService::hasPlatformPermission($request->user(), 'platform.billing.manage')) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform billing authorization required.'], 403);
         }
 
         $providers = PaymentProviderAccount::orderByDesc('id')->get();
@@ -326,8 +382,8 @@ class PlatformBillingController extends Controller
     public function overridePayment(Request $request, string $uuid): JsonResponse
     {
         $actor = $request->user();
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
-            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        if (! UserAuthorizationService::hasPlatformPermission($actor, 'platform.billing.manage')) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform billing authorization required.'], 403);
         }
 
         if ($denied = $this->requireFreshBillingReauth($request, $actor)) {

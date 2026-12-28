@@ -1,8 +1,15 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Traits\ResolvesTenantContext;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -10,10 +17,15 @@ use Illuminate\Support\Facades\DB;
  * [BD-0015] Bank & Payment Gateway Settlement Reconciliation Controller.
  *
  * @ticket BD-0015
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Http/Controllers/Api/V1/ReconciliationController.php
+ *
  * @table reconciliations, reconciliation_exceptions
+ *
  * @entry-point POST /api/v1/reconciliation/run, GET /api/v1/reconciliation/batches
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -23,7 +35,7 @@ use Illuminate\Support\Facades\DB;
  */
 class ReconciliationController extends Controller
 {
-    use \App\Traits\ResolvesTenantContext;
+    use ResolvesTenantContext;
 
     /**
      * Run batch reconciliation audit comparing internal payments vs gateway settlements
@@ -36,7 +48,7 @@ class ReconciliationController extends Controller
     private function runBatch(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $batchCode = 'REC-BATCH-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4));
+        $batchCode = 'REC-BATCH-'.date('Ymd').'-'.strtoupper(substr(uniqid(), -4));
 
         // If external settlement records or statement lines are provided, run classifier
         if ($request->has('settlement_records') || $request->has('lines')) {
@@ -69,12 +81,12 @@ class ReconciliationController extends Controller
                 $mismatchCount++;
                 $totalDiscrepancy += $discrepancy;
 
-                $exceptionType = !$isPaid ? 'missing_at_provider' : 'amount_mismatch';
+                $exceptionType = ! $isPaid ? 'missing_at_provider' : 'amount_mismatch';
 
                 $rawExceptions[] = [
                     'tenant_id' => $dbTenantId,
                     'payment_id' => $attempt->payment_id,
-                    'merchant_reference' => $attempt->merchant_reference ?? ('PAY-' . strtoupper(substr(uniqid(), -6))),
+                    'merchant_reference' => $attempt->merchant_reference ?? ('PAY-'.strtoupper(substr(uniqid(), -6))),
                     'expected_amount' => $expectedAmount,
                     'actual_amount' => $actualAmount,
                     'discrepancy_amount' => $discrepancy,
@@ -142,7 +154,7 @@ class ReconciliationController extends Controller
         $dbTenantId = ($tenantId !== null && $tenantId !== 'all') ? $tenantId : null;
         $provider = strtolower((string) ($request->input('provider') ?? 'aba_payway'));
         $defaultFeeRate = (float) ($request->input('fee_rate') ?? ($provider === 'bakong' ? 0.0025 : 0.0080)); // 0.25% Bakong, 0.8% ABA
-        $batchCode = 'REC-CLS-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4));
+        $batchCode = 'REC-CLS-'.date('Ymd').'-'.strtoupper(substr(uniqid(), -4));
 
         $records = $request->input('settlement_records') ?? $request->input('lines') ?? [];
 
@@ -203,19 +215,19 @@ class ReconciliationController extends Controller
 
             // Search internal attempt strictly scoped to tenant
             $attempt = null;
-            if (!empty($ref)) {
+            if (! empty($ref)) {
                 $attempt = DB::table('payment_attempts')
                     ->when($tenantId !== 'all', fn ($q) => $q->where('tenant_id', $tenantId))
                     ->where('merchant_reference', $ref)
                     ->first();
             }
-            if (!$attempt && !empty($hash)) {
+            if (! $attempt && ! empty($hash)) {
                 $attempt = DB::table('payment_attempts')
                     ->when($tenantId !== 'all', fn ($q) => $q->where('tenant_id', $tenantId))
                     ->where('provider_transaction_id', $hash)
                     ->first();
             }
-            if (!$attempt && is_numeric($ref)) {
+            if (! $attempt && is_numeric($ref)) {
                 $attempt = DB::table('payment_attempts')
                     ->when($tenantId !== 'all', fn ($q) => $q->where('tenant_id', $tenantId))
                     ->where(fn ($q) => $q->where('id', $ref)->orWhere('payment_id', $ref))
@@ -229,7 +241,7 @@ class ReconciliationController extends Controller
                     ->when($tenantId !== 'all', fn ($q) => $q->where('tenant_id', $tenantId))
                     ->where('id', $attempt->payment_id)
                     ->first();
-            } elseif (!empty($ref)) {
+            } elseif (! empty($ref)) {
                 $payment = DB::table('payments')
                     ->when($tenantId !== 'all', fn ($q) => $q->where('tenant_id', $tenantId))
                     ->where('reference_number', $ref)
@@ -237,7 +249,7 @@ class ReconciliationController extends Controller
             }
 
             // 1. Check missing_internally
-            if (!$attempt && !$payment) {
+            if (! $attempt && ! $payment) {
                 $missingInternallyCount++;
                 $discrepancy = $externalAmount;
                 $totalDiscrepancy += $discrepancy;
@@ -245,7 +257,7 @@ class ReconciliationController extends Controller
                 $rawExceptions[] = [
                     'tenant_id' => $dbTenantId,
                     'payment_id' => null,
-                    'merchant_reference' => $ref ?: ('EXT-' . strtoupper(substr(uniqid(), -6))),
+                    'merchant_reference' => $ref ?: ('EXT-'.strtoupper(substr(uniqid(), -6))),
                     'expected_amount' => 0.00,
                     'actual_amount' => $externalAmount,
                     'discrepancy_amount' => $discrepancy,
@@ -255,6 +267,7 @@ class ReconciliationController extends Controller
                     'created_at' => now(),
                     'updated_at' => now(),
                 ];
+
                 continue;
             }
 
@@ -280,6 +293,7 @@ class ReconciliationController extends Controller
                     'created_at' => now(),
                     'updated_at' => now(),
                 ];
+
                 continue;
             }
 
@@ -302,6 +316,7 @@ class ReconciliationController extends Controller
                     'created_at' => now(),
                     'updated_at' => now(),
                 ];
+
                 continue;
             }
 
@@ -330,6 +345,7 @@ class ReconciliationController extends Controller
                         'created_at' => now(),
                         'updated_at' => now(),
                     ];
+
                     continue;
                 }
             }
@@ -364,7 +380,7 @@ class ReconciliationController extends Controller
         }
 
         // Update matched bank statement lines within tenant scope
-        if (!empty($matchedLineIds)) {
+        if (! empty($matchedLineIds)) {
             DB::table('bank_statement_lines')
                 ->when($tenantId !== 'all', fn ($q) => $q->where('tenant_id', $tenantId))
                 ->whereIn('id', $matchedLineIds)
@@ -412,28 +428,28 @@ class ReconciliationController extends Controller
             $query->where('re.tenant_id', $tenantId);
         }
 
-        if (!empty($status) && $status !== 'all') {
+        if (! empty($status) && $status !== 'all') {
             $query->where('re.status', $status);
         }
 
-        if (!empty($type) && $type !== 'all') {
+        if (! empty($type) && $type !== 'all') {
             $query->where('re.exception_type', $type);
         }
 
         $exceptions = $query->select(
-                're.id',
-                're.reconciliation_id',
-                're.payment_id',
-                're.merchant_reference',
-                're.expected_amount',
-                're.actual_amount',
-                're.discrepancy_amount',
-                're.exception_type',
-                're.status',
-                're.notes',
-                're.created_at',
-                'r.batch_code'
-            )
+            're.id',
+            're.reconciliation_id',
+            're.payment_id',
+            're.merchant_reference',
+            're.expected_amount',
+            're.actual_amount',
+            're.discrepancy_amount',
+            're.exception_type',
+            're.status',
+            're.notes',
+            're.created_at',
+            'r.batch_code'
+        )
             ->orderBy('re.created_at', 'desc')
             ->paginate(min(100, max(1, (int) $request->query('per_page', 50))));
 
@@ -484,14 +500,14 @@ class ReconciliationController extends Controller
         ]);
 
         $exception = DB::table('reconciliation_exceptions')->where('id', $id)->first();
-        if (!$exception) {
+        if (! $exception) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Reconciliation exception item not found.',
             ], 404);
         }
 
-        $this->authorizeTenantResource($exception->tenant_id, $request, 'ReconciliationException');
+        $this->authorizeTenantResource($exception->tenant_id, $request, 'ReconciliationException', 'platform.reconciliation.manage');
 
         DB::table('reconciliation_exceptions')->where('id', $id)->update([
             'status' => $validated['status'],
@@ -503,7 +519,7 @@ class ReconciliationController extends Controller
 
         return response()->json([
             'status' => 'success',
-            'message' => 'Reconciliation exception updated to ' . $validated['status'] . '.',
+            'message' => 'Reconciliation exception updated to '.$validated['status'].'.',
         ]);
     }
 }

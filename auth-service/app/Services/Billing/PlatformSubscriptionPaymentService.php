@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: End-to-End Platform Subscription Checkout & Billing Flow
+ */
+
 namespace App\Services\Billing;
 
 use App\Http\Controllers\Security\AuditLogController;
@@ -99,7 +105,8 @@ class PlatformSubscriptionPaymentService
         int $planId,
         PaymentProviderAccount $providerAccount,
         ?int $actorId = null,
-        ?string $promoCode = null
+        ?string $promoCode = null,
+        ?string $billingCycle = null
     ): array {
         $plan = DB::table('subscription_plans')
             ->where('id', $planId)
@@ -120,9 +127,18 @@ class PlatformSubscriptionPaymentService
             ->values()
             ->all();
 
-        return DB::transaction(function () use ($tenant, $plan, $planModules, $providerAccount, $actorId, $promoCode) {
+        $resolvedCycle = in_array($billingCycle, ['monthly', 'annual'], true)
+            ? $billingCycle
+            : (string) ($plan->billing_cycle ?? 'monthly');
+
+        return DB::transaction(function () use ($tenant, $plan, $planModules, $providerAccount, $actorId, $promoCode, $resolvedCycle) {
             $now = now();
-            $basePriceCents = (int) round(((float) ($plan->price ?? 0)) * 100);
+            $features = json_decode((string) ($plan->features_json ?? ''), true) ?: [];
+            $monthlyPrice = (float) ($plan->price ?? 0);
+            $effectiveBasePrice = $resolvedCycle === 'annual'
+                ? (float) ($features['price_annual'] ?? ($monthlyPrice * 10))
+                : $monthlyPrice;
+            $basePriceCents = (int) round($effectiveBasePrice * 100);
             $planCurrency = strtoupper((string) ($plan->currency ?? 'USD'));
             $discountCents = 0;
             $promo = null;
@@ -191,7 +207,7 @@ class PlatformSubscriptionPaymentService
                 'promo_code_id' => $promo?->id,
                 'plan_name' => $plan->slug ?? $plan->name,
                 'status' => 'pending',
-                'billing_cycle' => $plan->billing_cycle ?? 'monthly',
+                'billing_cycle' => $resolvedCycle,
                 'agreed_price' => $finalPrice,
                 'discount_amount' => $discountAmount,
                 'price' => $finalPrice,

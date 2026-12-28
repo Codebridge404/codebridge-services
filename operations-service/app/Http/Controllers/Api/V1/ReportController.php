@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
@@ -61,7 +67,7 @@ class ReportController extends Controller
     public function sales(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
 
         $startDate = $request->query('start_date', now()->startOfMonth()->toDateString());
         $endDate = $request->query('end_date', now()->toDateString());
@@ -215,7 +221,7 @@ class ReportController extends Controller
     public function shifts(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
         $perPage = min(100, max(1, (int) $request->query('per_page', 30)));
 
         $query = DB::table('shifts as s')
@@ -266,7 +272,7 @@ class ReportController extends Controller
     public function tax(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
 
         $startDate = $request->query('start_date', now()->startOfMonth()->toDateString());
         $endDate = $request->query('end_date', now()->toDateString());
@@ -297,7 +303,7 @@ class ReportController extends Controller
     public function export(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
 
         $range = $request->validate([
             'start_date' => ['nullable', 'date_format:Y-m-d'],
@@ -382,7 +388,7 @@ class ReportController extends Controller
     public function taxAudit(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
 
         $startDate = $request->query('from_date', $request->query('start_date', now()->startOfMonth()->toDateString()));
         $endDate = $request->query('to_date', $request->query('end_date', now()->toDateString()));
@@ -575,7 +581,7 @@ class ReportController extends Controller
     public function queueTaxAudit(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
 
         $startDate = $request->input('from_date', $request->input('start_date', now()->startOfMonth()->toDateString()));
         $endDate = $request->input('to_date', $request->input('end_date', now()->toDateString()));

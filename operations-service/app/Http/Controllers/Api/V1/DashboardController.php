@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
@@ -12,14 +18,20 @@ use Illuminate\Support\Facades\DB;
  * [BD-0094] Real-time Operations KPI Analytics & Store Executive Metrics Controller
  *
  * @ticket BD-0094
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Http/Controllers/Api/V1/DashboardController.php
+ *
  * @related-model App\Models\Order, App\Models\Payment, App\Models\Product
+ *
  * @entry-point DashboardController::summary(), salesVelocity(), topSellingProducts()
+ *
  * @routes
  *  - GET /api/v1/dashboard/summary
  *  - GET /api/v1/dashboard/velocity
  *  - GET /api/v1/dashboard/top-products
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -47,23 +59,23 @@ class DashboardController extends Controller
     public function summary(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
         $outletId = $request->query('outlet_id');
         $this->assertOutletBelongsToTenant($outletId, $tenantId, $isSuperAdminAll);
 
         // 1. Total Sales (Strictly tenant-scoped)
         $salesQuery = DB::table('sales')->where('status', 'completed');
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $salesQuery->where('tenant_id', $tenantId);
         }
-        if (!empty($outletId)) {
+        if (! empty($outletId)) {
             $salesQuery->where('outlet_id', $outletId);
         }
         $totalSales = (float) $salesQuery->sum('grand_total');
 
         // 2. Total Sales Returns (Strictly tenant-scoped)
         $totalSalesReturn = (float) DB::table('refunds')
-            ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
+            ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
             ->sum('amount');
 
         $totalExpenses = (float) DB::table('expenses')
@@ -72,24 +84,24 @@ class DashboardController extends Controller
 
         // 3. Low Stock Count (Strictly tenant-scoped)
         $lowStockQuery = DB::table('inventory_balances')->where('on_hand', '<=', 10);
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $lowStockQuery->where('tenant_id', $tenantId);
         }
-        if (!empty($outletId)) {
+        if (! empty($outletId)) {
             $lowStockQuery->where('outlet_id', $outletId);
         }
         $lowStockCount = $lowStockQuery->count();
 
         // 4. Total Customers, Suppliers & Orders Count (Strictly tenant-scoped)
         $totalCustomers = DB::table('customers')
-            ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
+            ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
             ->count();
         $totalOrders = DB::table('sales')
-            ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
-            ->when(!empty($outletId), fn ($q) => $q->where('outlet_id', $outletId))
+            ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
+            ->when(! empty($outletId), fn ($q) => $q->where('outlet_id', $outletId))
             ->count();
         $totalSuppliers = DB::table('suppliers')
-            ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
+            ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
             ->count();
 
         return response()->json([
@@ -118,15 +130,15 @@ class DashboardController extends Controller
                     'suppliers' => $totalSuppliers,
                     'customers' => $totalCustomers,
                     'orders' => $totalOrders,
-                ]
-            ]
+                ],
+            ],
         ]);
     }
 
     public function widgets(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
         $outletId = $request->query('outlet_id');
         $this->assertOutletBelongsToTenant($outletId, $tenantId, $isSuperAdminAll);
 
@@ -151,10 +163,10 @@ class DashboardController extends Controller
             ->orderByDesc('sales_count')
             ->limit(5);
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $topSellingQuery->where('s.tenant_id', $tenantId);
         }
-        if (!empty($outletId)) {
+        if (! empty($outletId)) {
             $topSellingQuery->where('s.outlet_id', $outletId);
         }
 
@@ -168,10 +180,10 @@ class DashboardController extends Controller
             ->orderBy('ib.on_hand', 'asc')
             ->limit(5);
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $lowStockQuery->where('ib.tenant_id', $tenantId);
         }
-        if (!empty($outletId)) {
+        if (! empty($outletId)) {
             $lowStockQuery->where('ib.outlet_id', $outletId);
         }
 
@@ -193,10 +205,10 @@ class DashboardController extends Controller
             ->orderByDesc('s.created_at')
             ->limit(10);
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $recentSalesQuery->where('s.tenant_id', $tenantId);
         }
-        if (!empty($outletId)) {
+        if (! empty($outletId)) {
             $recentSalesQuery->where('s.outlet_id', $outletId);
         }
 
@@ -215,10 +227,10 @@ class DashboardController extends Controller
             ->orderByDesc('spent')
             ->limit(5);
 
-        if (!$isSuperAdminAll) {
+        if (! $isSuperAdminAll) {
             $topCustomersQuery->where('s.tenant_id', $tenantId);
         }
-        if (!empty($outletId)) {
+        if (! empty($outletId)) {
             $topCustomersQuery->where('s.outlet_id', $outletId);
         }
 
@@ -231,14 +243,14 @@ class DashboardController extends Controller
                 'low_stock' => $lowStockProducts,
                 'recent_sales' => $recentSales,
                 'top_customers' => $topCustomers,
-            ]
+            ],
         ]);
     }
 
     public function charts(Request $request)
     {
         $tenantId = $this->getTenantId($request, true);
-        $isSuperAdminAll = ($tenantId === 'all' && TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()));
+        $isSuperAdminAll = ($tenantId === 'all' && (TenantAuthorizationService::hasPlatformSuperAdminRole($request->user()) || TenantAuthorizationService::requestHasPlatformPermission($request, 'platform.reports.view')));
         $outletId = $request->query('outlet_id');
         $this->assertOutletBelongsToTenant($outletId, $tenantId, $isSuperAdminAll);
 
@@ -251,8 +263,8 @@ class DashboardController extends Controller
         $yearlySales = DB::table('sales')
             ->where('status', 'completed')
             ->whereBetween('created_at', [$yearStart, $yearEnd])
-            ->when(!$isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
-            ->when(!empty($outletId), fn ($q) => $q->where('outlet_id', $outletId))
+            ->when(! $isSuperAdminAll, fn ($q) => $q->where('tenant_id', $tenantId))
+            ->when(! empty($outletId), fn ($q) => $q->where('outlet_id', $outletId))
             ->select('grand_total', 'created_at')
             ->get();
 
@@ -298,8 +310,8 @@ class DashboardController extends Controller
             ->join('products as p', 'sl.product_id', '=', 'p.id')
             ->leftJoin('categories as c', 'p.category_id', '=', 'c.id')
             ->where('s.status', '!=', 'cancelled')
-            ->when(!$isSuperAdminAll, fn ($q) => $q->where('s.tenant_id', $tenantId))
-            ->when(!empty($outletId), fn ($q) => $q->where('s.outlet_id', $outletId))
+            ->when(! $isSuperAdminAll, fn ($q) => $q->where('s.tenant_id', $tenantId))
+            ->when(! empty($outletId), fn ($q) => $q->where('s.outlet_id', $outletId))
             ->select(
                 DB::raw("COALESCE(c.name, 'General') as name"),
                 DB::raw('SUM(sl.subtotal) as sales')
@@ -313,7 +325,7 @@ class DashboardController extends Controller
         $topCategories = $categoriesQuery->map(function ($cat) use ($totalCatSales) {
             return [
                 'name' => $cat->name,
-                'percentage' => $totalCatSales > 0 ? round(((float)$cat->sales / $totalCatSales) * 100, 1) : 0,
+                'percentage' => $totalCatSales > 0 ? round(((float) $cat->sales / $totalCatSales) * 100, 1) : 0,
                 'sales' => (float) $cat->sales,
             ];
         });
@@ -324,7 +336,7 @@ class DashboardController extends Controller
                 'sales_purchases' => $salesPurchasesChart,
                 'sales_statics' => $salesStatics,
                 'top_categories' => $topCategories,
-            ]
+            ],
         ]);
     }
 }

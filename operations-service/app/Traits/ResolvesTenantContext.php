@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Traits;
 
 use App\Services\TenantAuthorizationService;
@@ -18,9 +24,8 @@ trait ResolvesTenantContext
      * Resolve and validate tenant context from authenticated user or request parameters.
      * Enforces strict tenant boundaries: users cannot access or spoof another tenant's data.
      *
-     * @param Request $request
-     * @param bool $requireTenant Whether a non-null tenant is required (aborts 401/403 if missing).
-     * @return string|null
+     * @param  bool  $requireTenant  Whether a non-null tenant is required (aborts 401/403 if missing).
+     *
      * @throws HttpException
      */
     protected function getTenantId(Request $request, bool $requireTenant = false): ?string
@@ -73,12 +78,11 @@ trait ResolvesTenantContext
      * Verify that an existing resource belongs to the current tenant context.
      * Only platform-wide super_admin may operate across tenant boundaries.
      *
-     * @param string|int|null $resourceTenantId
-     * @param Request $request
-     * @param string $resourceName
+     * @param  string|int|null  $resourceTenantId
+     *
      * @throws HttpException
      */
-    protected function authorizeTenantResource($resourceTenantId, Request $request, string $resourceName = 'Resource'): void
+    protected function authorizeTenantResource($resourceTenantId, Request $request, string $resourceName = 'Resource', ?string $platformPermission = null): void
     {
         $user = $request->user();
         if ($user) {
@@ -94,7 +98,15 @@ trait ResolvesTenantContext
                 abort((int) ($context['status'] ?? 403), (string) ($context['message'] ?? 'Access denied.'));
             }
 
-            if (!empty($context['is_platform_super_admin'])) {
+            if (! empty($context['is_platform_super_admin'])) {
+                return;
+            }
+
+            if (
+                $platformPermission !== null
+                && ! empty($context['is_platform_operator'])
+                && TenantAuthorizationService::hasPlatformPermission($context, $platformPermission)
+            ) {
                 return;
             }
         }

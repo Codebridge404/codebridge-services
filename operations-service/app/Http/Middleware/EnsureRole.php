@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Http\Middleware;
 
 use App\Services\TenantAuthorizationService;
@@ -11,12 +17,18 @@ use Symfony\Component\HttpFoundation\Response;
  * [BD-0113] Operations Role-Based Access Control Enforcement Middleware
  *
  * @ticket BD-0113
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Http/Middleware/EnsureRole.php
+ *
  * @related-model App\Services\TenantAuthorizationService
+ *
  * @entry-point EnsureRole::handle()
+ *
  * @routes
  *  - Middleware: role:role_name
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -31,14 +43,14 @@ class EnsureRole
     /**
      * Handle an incoming request.
      *
-     * @param  \Closure(Request): (Response)  $next
+     * @param  Closure(Request): (Response)  $next
      * @param  string  ...$roles
      */
     public function handle(Request $request, Closure $next, ...$roles): Response
     {
         $user = $request->user();
 
-        if (!$user) {
+        if (! $user) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Unauthenticated.',
@@ -67,7 +79,7 @@ class EnsureRole
         $primaryRole = (string) ($context['role'] ?? 'user');
         $isSuperAdmin = (bool) ($context['is_super_admin'] ?? false);
 
-        if (!empty($context['tenant_id']) && empty($user->pendingTenantId)) {
+        if (! empty($context['tenant_id']) && empty($user->pendingTenantId)) {
             $user->pendingTenantId = (string) $context['tenant_id'];
         }
         $user->scopedRoles = $scopedRoles;
@@ -75,14 +87,44 @@ class EnsureRole
         $user->isPlatformSuperAdmin = (bool) ($context['is_platform_super_admin'] ?? false);
         $user->resolvedSuperAdmin = $isSuperAdmin;
 
-        if (!TenantAuthorizationService::roleGrantsAccess($scopedRoles, $roles, $isSuperAdmin)) {
-            return response()->json([
-                'status' => 'error',
-                'code' => 'ROLE_FORBIDDEN',
-                'message' => 'Forbidden. Your role [' . $primaryRole . '] does not have access to this resource.',
-            ], 403);
+        if (! TenantAuthorizationService::roleGrantsAccess($scopedRoles, $roles, $isSuperAdmin)) {
+            if (! $this->platformOperatorGrantsRouteAccess($request, $context, $roles)) {
+                return response()->json([
+                    'status' => 'error',
+                    'code' => 'ROLE_FORBIDDEN',
+                    'message' => 'Forbidden. Your role ['.$primaryRole.'] does not have access to this resource.',
+                ], 403);
+            }
         }
 
         return $next($request);
+    }
+
+    /**
+     * Allow verified platform operators (e.g. platform_billing) with matching platform permissions
+     * to access reconciliation and platform reporting routes that allow super_admin.
+     *
+     * @param  array<string, mixed>  $context
+     * @param  array<int, string>  $requiredRoles
+     */
+    protected function platformOperatorGrantsRouteAccess(Request $request, array $context, array $requiredRoles): bool
+    {
+        if (empty($context['is_platform_operator']) || ! in_array('super_admin', $requiredRoles, true)) {
+            return false;
+        }
+
+        if ($request->is('api/v1/reconciliation') || $request->is('api/v1/reconciliation/*')) {
+            return TenantAuthorizationService::hasPlatformPermission($context, 'platform.reconciliation.manage');
+        }
+
+        if (
+            $request->is('api/v1/reports')
+            || $request->is('api/v1/reports/*')
+            || $request->is('api/v1/admin/dashboard/*')
+        ) {
+            return TenantAuthorizationService::hasPlatformPermission($context, 'platform.reports.view');
+        }
+
+        return false;
     }
 }

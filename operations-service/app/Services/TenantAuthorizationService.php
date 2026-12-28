@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Services;
 
 use App\Models\User;
@@ -428,7 +434,8 @@ class TenantAuthorizationService
             if ($cachedUserId === $currentUserId || $currentUserId === '') {
                 $cachedScope = $cached['requested_tenant_scope'] ?? null;
                 $cachedTenant = $cached['tenant_id'] ?? null;
-                $isPlatformCached = ! empty($cached['is_platform_super_admin']);
+                $isPlatformCached = ! empty($cached['is_platform_super_admin'])
+                    || ! empty($cached['is_platform_operator']);
                 if (! $requireTenant || $cachedTenant !== null || $cachedScope === 'all' || $isPlatformCached) {
                     return $cached;
                 }
@@ -490,8 +497,19 @@ class TenantAuthorizationService
                     $roles = ['user'];
                 }
 
-                $isPlatform = (bool) ($data['is_platform_super_admin'] ?? false);
-                if ($requireTenant && $tenantId === null && $scope !== 'all' && ! $isPlatform) {
+                $isSuperAdmin = (bool) ($data['is_super_admin'] ?? false);
+                $isPlatformSuperAdmin = (bool) ($data['is_platform_super_admin'] ?? false);
+                $isPlatformOperator = array_key_exists('is_platform_operator', $data)
+                    ? (bool) $data['is_platform_operator']
+                    : ($isPlatformSuperAdmin || ($data['scope'] ?? null) === 'platform');
+                $authScope = is_string($data['scope'] ?? null) && in_array($data['scope'], ['platform', 'tenant'], true)
+                    ? $data['scope']
+                    : (($isPlatformSuperAdmin || $isPlatformOperator) && $tenantId === null ? 'platform' : 'tenant');
+                $platformPermissions = is_array($data['platform_permissions'] ?? null)
+                    ? array_values(array_filter($data['platform_permissions'], 'is_string'))
+                    : (($isPlatformSuperAdmin || $isSuperAdmin) ? ['*'] : []);
+
+                if ($requireTenant && $tenantId === null && $scope !== 'all' && ! $isPlatformSuperAdmin && ! $isPlatformOperator) {
                     return [
                         'authorized' => false,
                         'status' => 403,
@@ -514,8 +532,11 @@ class TenantAuthorizationService
                     'outlet_uuid' => $data['outlet_uuid'] ?? null,
                     'role' => $data['role'] ?? $roles[0],
                     'roles' => $roles,
-                    'is_super_admin' => (bool) ($data['is_super_admin'] ?? false),
-                    'is_platform_super_admin' => (bool) ($data['is_platform_super_admin'] ?? false),
+                    'scope' => $authScope,
+                    'is_super_admin' => $isSuperAdmin,
+                    'is_platform_super_admin' => $isPlatformSuperAdmin,
+                    'is_platform_operator' => $isPlatformOperator,
+                    'platform_permissions' => $platformPermissions,
                     'permissions' => is_array($data['permissions'] ?? null) ? $data['permissions'] : [],
                     'enabled_modules' => is_array($data['enabled_modules'] ?? null) ? $data['enabled_modules'] : null,
                     'disabled_modules' => is_array($data['disabled_modules'] ?? null) ? $data['disabled_modules'] : null,
@@ -644,10 +665,15 @@ class TenantAuthorizationService
         ];
 
         $isPlatformSuperAdmin = self::hasPlatformSuperAdminRole($subject, $connection);
+        $platformOperatorInfo = $isPlatformSuperAdmin
+            ? ['is_platform_operator' => true, 'roles' => ['super_admin'], 'platform_permissions' => ['*']]
+            : self::resolvePlatformOperatorFromAuthDb($subject, $jwtPayload, $connection, $hasRbac);
+        $isPlatformOperator = (bool) $platformOperatorInfo['is_platform_operator'];
+
         $requestedScope = $parsedRequest['scope'];
         $requestedTenantId = ($requestedScope !== null && $requestedScope !== 'all') ? $requestedScope : null;
 
-        if ($requestedScope === 'all' && ! $isPlatformSuperAdmin) {
+        if ($requestedScope === 'all' && ! $isPlatformSuperAdmin && ! $isPlatformOperator) {
             return [
                 'authorized' => false,
                 'status' => 403,
@@ -693,8 +719,11 @@ class TenantAuthorizationService
                     'outlet_uuid' => null,
                     'role' => 'super_admin',
                     'roles' => ['super_admin'],
+                    'scope' => 'platform',
                     'is_super_admin' => true,
                     'is_platform_super_admin' => true,
+                    'is_platform_operator' => true,
+                    'platform_permissions' => ['*'],
                     'permissions' => ['*'],
                     'db_user' => $dbUser,
                     'source' => 'auth_db',
@@ -735,9 +764,84 @@ class TenantAuthorizationService
                 'outlet_uuid' => null,
                 'role' => 'super_admin',
                 'roles' => $roles,
+                'scope' => $effectiveTenantId === null ? 'platform' : 'tenant',
                 'is_super_admin' => true,
                 'is_platform_super_admin' => true,
+                'is_platform_operator' => true,
+                'platform_permissions' => ['*'],
                 'permissions' => ['*'],
+                'db_user' => $dbUser,
+                'source' => 'auth_db',
+            ];
+        }
+
+        // 1b. Explicit Platform Operator handling (non-super_admin internal staff)
+        if ($isPlatformOperator) {
+            $effectiveTenantId = $requestedTenantId ?? $explicitUserTenant;
+            $tenant = null;
+            $platformRoles = ! empty($platformOperatorInfo['roles'])
+                ? self::sortRoleSlugs($platformOperatorInfo['roles'])
+                : ['platform_operator'];
+            $platformPermissions = $platformOperatorInfo['platform_permissions'];
+
+            if ($requestedScope === 'all') {
+                return [
+                    'authorized' => true,
+                    'status' => 200,
+                    'code' => 'OK',
+                    'message' => 'Authorized.',
+                    'user_id' => (int) $dbUser->id,
+                    'tenant_id' => null,
+                    'tenant_status' => null,
+                    'requested_tenant_scope' => 'all',
+                    'membership_status' => 'platform',
+                    'outlet_id' => null,
+                    'outlet_uuid' => null,
+                    'role' => $platformRoles[0],
+                    'roles' => $platformRoles,
+                    'scope' => 'platform',
+                    'is_super_admin' => false,
+                    'is_platform_super_admin' => false,
+                    'is_platform_operator' => true,
+                    'platform_permissions' => $platformPermissions,
+                    'permissions' => is_array($jwtPayload['permissions'] ?? null) ? $jwtPayload['permissions'] : [],
+                    'db_user' => $dbUser,
+                    'source' => 'auth_db',
+                ];
+            }
+
+            if ($effectiveTenantId !== null && SchemaGuard::hasTable('tenants', $connection)) {
+                $tenant = DB::connection($connection)->table('tenants')->where('id', $effectiveTenantId)->first();
+                if ($requestedTenantId !== null && ! $tenant) {
+                    return [
+                        'authorized' => false,
+                        'status' => 404,
+                        'code' => 'TENANT_NOT_FOUND',
+                        'message' => 'Requested workspace tenant was not found.',
+                    ];
+                }
+            }
+
+            return [
+                'authorized' => true,
+                'status' => 200,
+                'code' => 'OK',
+                'message' => 'Authorized.',
+                'user_id' => (int) $dbUser->id,
+                'tenant_id' => $effectiveTenantId,
+                'tenant_status' => $tenant->status ?? null,
+                'requested_tenant_scope' => null,
+                'membership_status' => 'platform',
+                'outlet_id' => isset($jwtPayload['outlet_id']) ? (int) $jwtPayload['outlet_id'] : (isset($dbUser->outlet_id) ? (int) $dbUser->outlet_id : null),
+                'outlet_uuid' => null,
+                'role' => $platformRoles[0],
+                'roles' => $platformRoles,
+                'scope' => $effectiveTenantId === null ? 'platform' : 'tenant',
+                'is_super_admin' => false,
+                'is_platform_super_admin' => false,
+                'is_platform_operator' => true,
+                'platform_permissions' => $platformPermissions,
+                'permissions' => is_array($jwtPayload['permissions'] ?? null) ? $jwtPayload['permissions'] : [],
                 'db_user' => $dbUser,
                 'source' => 'auth_db',
             ];
@@ -780,8 +884,11 @@ class TenantAuthorizationService
                     'outlet_uuid' => null,
                     'role' => 'user',
                     'roles' => ['user'],
+                    'scope' => 'tenant',
                     'is_super_admin' => false,
                     'is_platform_super_admin' => false,
+                    'is_platform_operator' => false,
+                    'platform_permissions' => [],
                     'permissions' => [],
                     'db_user' => $dbUser,
                     'source' => 'auth_db',
@@ -857,11 +964,120 @@ class TenantAuthorizationService
             'outlet_uuid' => null,
             'role' => $primaryRole,
             'roles' => $roles,
+            'scope' => 'tenant',
             'is_super_admin' => $isTenantScopedSuperAdmin,
             'is_platform_super_admin' => false,
+            'is_platform_operator' => false,
+            'platform_permissions' => [],
             'permissions' => is_array($jwtPayload['permissions'] ?? null) ? $jwtPayload['permissions'] : [],
             'db_user' => $dbUser,
             'source' => 'auth_db',
+        ];
+    }
+
+    /**
+     * Resolve non-super_admin platform operator roles and permissions from auth_db or JWT claims.
+     *
+     * @param  array<string, mixed>|null  $jwtPayload
+     * @return array{is_platform_operator: bool, roles: list<string>, platform_permissions: list<string>}
+     */
+    protected static function resolvePlatformOperatorFromAuthDb(
+        object $subject,
+        ?array $jwtPayload,
+        string $connection,
+        bool $hasRbac
+    ): array {
+        $roles = [];
+        $platformPermissions = [];
+        $isOperator = false;
+
+        if ($hasRbac && ! empty($subject->id)) {
+            try {
+                $roleQuery = DB::connection($connection)
+                    ->table('user_roles as ur')
+                    ->join('roles as r', 'ur.role_id', '=', 'r.id')
+                    ->where('ur.user_id', $subject->id)
+                    ->whereNull('ur.tenant_id')
+                    ->where('r.slug', '!=', 'super_admin');
+
+                if (SchemaGuard::hasColumn('user_roles', 'is_active', $connection)) {
+                    $roleQuery->where('ur.is_active', true);
+                }
+                if (SchemaGuard::hasColumn('roles', 'tenant_id', $connection)) {
+                    $roleQuery->whereNull('r.tenant_id');
+                }
+                if (SchemaGuard::hasColumn('roles', 'is_active', $connection)) {
+                    $roleQuery->where(function ($q) {
+                        $q->where('r.is_active', true)->orWhereNull('r.is_active');
+                    });
+                }
+
+                $platformRoleRows = $roleQuery->get(['r.id', 'r.slug']);
+                if ($platformRoleRows->isNotEmpty()) {
+                    $isOperator = true;
+                    $roleIds = [];
+                    foreach ($platformRoleRows as $row) {
+                        if (is_string($row->slug) && trim($row->slug) !== '') {
+                            $roles[] = trim($row->slug);
+                        }
+                        if (! empty($row->id)) {
+                            $roleIds[] = $row->id;
+                        }
+                    }
+
+                    if (
+                        ! empty($roleIds)
+                        && SchemaGuard::hasTable('role_permissions', $connection)
+                        && SchemaGuard::hasTable('permissions', $connection)
+                    ) {
+                        $permCol = SchemaGuard::hasColumn('permissions', 'slug', $connection)
+                            ? 'p.slug'
+                            : (SchemaGuard::hasColumn('permissions', 'name', $connection) ? 'p.name' : null);
+
+                        if ($permCol !== null) {
+                            $dbPerms = DB::connection($connection)
+                                ->table('role_permissions as rp')
+                                ->join('permissions as p', 'rp.permission_id', '=', 'p.id')
+                                ->whereIn('rp.role_id', $roleIds)
+                                ->pluck($permCol)
+                                ->all();
+
+                            foreach ($dbPerms as $perm) {
+                                if (is_string($perm) && trim($perm) !== '') {
+                                    $platformPermissions[] = trim($perm);
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (\Throwable) {
+                // Fall back to JWT claims below when optional RBAC tables are unavailable
+            }
+        }
+
+        if ($jwtPayload !== null) {
+            if (! empty($jwtPayload['is_platform_operator']) || ($jwtPayload['scope'] ?? null) === 'platform') {
+                $isOperator = true;
+            }
+            if (is_array($jwtPayload['platform_permissions'] ?? null)) {
+                foreach ($jwtPayload['platform_permissions'] as $perm) {
+                    if (is_string($perm) && trim($perm) !== '') {
+                        $platformPermissions[] = trim($perm);
+                    }
+                }
+                if (! empty($platformPermissions)) {
+                    $isOperator = true;
+                }
+            }
+            if ($isOperator && empty($roles) && is_string($jwtPayload['role'] ?? null) && trim($jwtPayload['role']) !== '') {
+                $roles[] = trim($jwtPayload['role']);
+            }
+        }
+
+        return [
+            'is_platform_operator' => $isOperator,
+            'roles' => self::sortRoleSlugs($roles),
+            'platform_permissions' => array_values(array_unique($platformPermissions)),
         ];
     }
 
@@ -889,12 +1105,24 @@ class TenantAuthorizationService
         $boundTenant = $claimTenantId ?? self::normalizeTenantId($user?->pendingTenantId ?? ($rawAttributes['tenant_id'] ?? null));
         $isPlatformSuperAdmin = $rawRole === 'super_admin' && $boundTenant === null;
         $isSuperAdmin = $rawRole === 'super_admin';
+        $jwtPlatformPermissions = is_array($jwtPayload['platform_permissions'] ?? null)
+            ? array_values(array_filter($jwtPayload['platform_permissions'], 'is_string'))
+            : [];
+        $isPlatformOperator = $isPlatformSuperAdmin
+            || $isSuperAdmin
+            || ! empty($jwtPayload['is_platform_operator'])
+            || ($jwtPayload['scope'] ?? null) === 'platform'
+            || ! empty($jwtPlatformPermissions)
+            || str_starts_with($rawRole, 'platform_');
+        $platformPermissions = ($isPlatformSuperAdmin || $isSuperAdmin)
+            ? ['*']
+            : $jwtPlatformPermissions;
 
         $requestedScope = $parsedRequest['scope'];
         $requestedTenantId = ($requestedScope !== null && $requestedScope !== 'all') ? $requestedScope : null;
 
         if ($requestedScope === 'all') {
-            if (! $isPlatformSuperAdmin && ! $isSuperAdmin) {
+            if (! $isPlatformSuperAdmin && ! $isSuperAdmin && ! $isPlatformOperator) {
                 return [
                     'authorized' => false,
                     'status' => 403,
@@ -902,6 +1130,8 @@ class TenantAuthorizationService
                     'message' => 'Access denied: Cross-tenant queries are restricted to super administrators.',
                 ];
             }
+
+            $allRoles = ($isPlatformSuperAdmin || $isSuperAdmin) ? ['super_admin'] : self::sortRoleSlugs([$rawRole]);
 
             return [
                 'authorized' => true,
@@ -915,16 +1145,19 @@ class TenantAuthorizationService
                 'membership_status' => 'platform',
                 'outlet_id' => isset($jwtPayload['outlet_id']) ? (int) $jwtPayload['outlet_id'] : ($user?->outlet_id ?? null),
                 'outlet_uuid' => null,
-                'role' => 'super_admin',
-                'roles' => ['super_admin'],
-                'is_super_admin' => true,
+                'role' => $allRoles[0] ?? 'super_admin',
+                'roles' => $allRoles,
+                'scope' => 'platform',
+                'is_super_admin' => $isSuperAdmin,
                 'is_platform_super_admin' => $isPlatformSuperAdmin,
-                'permissions' => is_array($jwtPayload['permissions'] ?? null) ? $jwtPayload['permissions'] : ['*'],
+                'is_platform_operator' => true,
+                'platform_permissions' => $platformPermissions,
+                'permissions' => is_array($jwtPayload['permissions'] ?? null) ? $jwtPayload['permissions'] : ($isSuperAdmin ? ['*'] : []),
                 'source' => 'sqlite_stateless_test',
             ];
         }
 
-        if ($boundTenant !== null && $requestedTenantId !== null && $requestedTenantId !== $boundTenant && ! $isPlatformSuperAdmin) {
+        if ($boundTenant !== null && $requestedTenantId !== null && $requestedTenantId !== $boundTenant && ! $isPlatformSuperAdmin && ! $isPlatformOperator) {
             return [
                 'authorized' => false,
                 'status' => 403,
@@ -933,11 +1166,11 @@ class TenantAuthorizationService
             ];
         }
 
-        $effectiveTenantId = $isPlatformSuperAdmin
+        $effectiveTenantId = ($isPlatformSuperAdmin || $isPlatformOperator)
             ? ($requestedTenantId ?? $boundTenant)
             : ($boundTenant ?? $requestedTenantId);
 
-        if ($effectiveTenantId === null && $requireTenant && ! $isPlatformSuperAdmin && ! $isSuperAdmin) {
+        if ($effectiveTenantId === null && $requireTenant && ! $isPlatformSuperAdmin && ! $isSuperAdmin && ! $isPlatformOperator) {
             // Preserve legacy test harness default tenant '1' solely when schema-less SQLite tests omit tenant_id
             $effectiveTenantId = '1';
         }
@@ -946,6 +1179,10 @@ class TenantAuthorizationService
         if (empty($roles)) {
             $roles = ['user'];
         }
+
+        $authScope = is_string($jwtPayload['scope'] ?? null) && in_array($jwtPayload['scope'], ['platform', 'tenant'], true)
+            ? $jwtPayload['scope']
+            : (($isPlatformSuperAdmin || $isPlatformOperator) && $effectiveTenantId === null ? 'platform' : 'tenant');
 
         return [
             'authorized' => true,
@@ -956,16 +1193,80 @@ class TenantAuthorizationService
             'tenant_id' => $effectiveTenantId,
             'tenant_status' => null,
             'requested_tenant_scope' => null,
-            'membership_status' => null,
+            'membership_status' => $isPlatformOperator ? 'platform' : null,
             'outlet_id' => isset($jwtPayload['outlet_id']) ? (int) $jwtPayload['outlet_id'] : ($user?->outlet_id ?? null),
             'outlet_uuid' => null,
             'role' => $roles[0],
             'roles' => $roles,
+            'scope' => $authScope,
             'is_super_admin' => $isSuperAdmin,
             'is_platform_super_admin' => $isPlatformSuperAdmin,
+            'is_platform_operator' => $isPlatformOperator,
+            'platform_permissions' => $platformPermissions,
             'permissions' => is_array($jwtPayload['permissions'] ?? null) ? $jwtPayload['permissions'] : [],
             'source' => 'sqlite_stateless_test',
         ];
+    }
+
+    /**
+     * Evaluate whether a resolved authorization context grants a specific platform permission.
+     * Supports wildcard `*` and prefix wildcards such as `platform.billing.*`.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    public static function hasPlatformPermission(array $context, string $permission): bool
+    {
+        if (! empty($context['is_super_admin']) || ! empty($context['is_platform_super_admin'])) {
+            return true;
+        }
+
+        $required = trim($permission);
+        if ($required === '') {
+            return false;
+        }
+
+        $grantedList = $context['platform_permissions'] ?? [];
+        if (! is_array($grantedList) || empty($grantedList)) {
+            return false;
+        }
+
+        foreach ($grantedList as $granted) {
+            if (! is_string($granted)) {
+                continue;
+            }
+
+            $candidate = trim($granted);
+            if ($candidate === '') {
+                continue;
+            }
+
+            if ($candidate === '*' || $candidate === $required) {
+                return true;
+            }
+
+            if (str_ends_with($candidate, '*')) {
+                $prefix = substr($candidate, 0, -1);
+                if ($prefix !== '' && str_starts_with($required, $prefix)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Convenience helper for controllers to check whether the current request's resolved
+     * authorization context grants a platform permission.
+     */
+    public static function requestHasPlatformPermission(Request $request, string $permission): bool
+    {
+        $context = $request->attributes->get('auth_context');
+        if (! is_array($context) || empty($context['authorized'])) {
+            return false;
+        }
+
+        return self::hasPlatformPermission($context, $permission);
     }
 
     /**

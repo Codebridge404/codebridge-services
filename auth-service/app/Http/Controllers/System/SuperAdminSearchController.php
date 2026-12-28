@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Http\Controllers\System;
 
 use App\Http\Controllers\Controller;
@@ -23,11 +29,11 @@ class SuperAdminSearchController extends Controller
     public function index(Request $request): JsonResponse
     {
         $actor = $request->user();
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
+        if (! UserAuthorizationService::hasPlatformPermission($actor, 'platform.dashboard.view')) {
             return response()->json([
                 'success' => false,
                 'code' => 'FORBIDDEN',
-                'message' => 'Platform super admin authorization required.',
+                'message' => 'Platform control plane authorization required.',
             ], 403);
         }
 

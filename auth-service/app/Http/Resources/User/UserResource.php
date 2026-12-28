@@ -2,12 +2,14 @@
 
 /**
  * Author: Antigravity Team
- * Date: 2026-12-07
- * Task: Super Admin QA Fixes — Expose outlet_name and role_name in UserResource
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
  */
 
 namespace App\Http\Resources\User;
 
+use App\Services\UserAuthorizationService;
+use Database\Seeders\PlatformOperatorRbacSeeder;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Illuminate\Support\Facades\DB;
@@ -49,11 +51,25 @@ class UserResource extends JsonResource
             $roleRecord = DB::table('roles')->where('slug', $roleSlug)->first();
         }
 
-        // Resolve parent_role (super_admin, organization, employee)
+        $isPlatformOperator = is_object($this->resource)
+            ? UserAuthorizationService::isPlatformOperator($this->resource)
+            : ($roleSlug === 'super_admin' || in_array($roleSlug, UserAuthorizationService::PLATFORM_OPERATOR_ROLE_SLUGS, true));
+
+        $platformPermissions = is_object($this->resource)
+            ? UserAuthorizationService::getPlatformPermissions($this->resource)
+            : ($roleSlug === 'super_admin'
+                ? ['*']
+                : (PlatformOperatorRbacSeeder::DEFAULT_ROLE_PERMISSIONS[$roleSlug] ?? []));
+
+        $scope = $isPlatformOperator ? 'platform' : 'tenant';
+
+        // Resolve parent_role (super_admin, platform_operator, organization, employee)
         $parentRole = $roleRecord?->parent_role;
         if (! $parentRole) {
             if ($roleSlug === 'super_admin') {
                 $parentRole = 'super_admin';
+            } elseif ($isPlatformOperator) {
+                $parentRole = 'platform_operator';
             } elseif (in_array($roleSlug, ['organization', 'admin', 'administrator', 'owner'])) {
                 $parentRole = 'organization';
             } else {
@@ -63,7 +79,9 @@ class UserResource extends JsonResource
 
         // Resolve granular permissions
         $permissions = [];
-        if ($parentRole === 'super_admin' || $parentRole === 'organization') {
+        if ($isPlatformOperator) {
+            $permissions = $platformPermissions;
+        } elseif ($parentRole === 'super_admin' || $parentRole === 'organization') {
             $permissions = ['*'];
         } elseif ($roleRecord) {
             $permissions = DB::table('role_permissions')
@@ -162,6 +180,11 @@ class UserResource extends JsonResource
             'avatar_url' => $avatarUrl !== null ? (string) $avatarUrl : null,
             'role' => (string) ($role ?? 'employee'),
             'role_name' => $roleName !== null ? (string) $roleName : null,
+            'parent_role' => $parentRole,
+            'scope' => $scope,
+            'is_platform_operator' => $isPlatformOperator,
+            'permissions' => $permissions,
+            'platform_permissions' => $platformPermissions,
             'is_active' => (bool) data_get($this->resource, 'is_active', true),
             'email_verified_at' => $emailVerifiedAt !== null ? (string) $emailVerifiedAt : null,
             'is_email_verified' => ! is_null($emailVerifiedAt),

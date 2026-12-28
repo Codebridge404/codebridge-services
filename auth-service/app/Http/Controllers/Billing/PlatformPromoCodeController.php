@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Author: Antigravity Team
+ * Date: 2026-12-27
+ * Task: Platform Operator Control Plane & Internal Staff RBAC
+ */
+
 namespace App\Http\Controllers\Billing;
 
 use App\Http\Controllers\Controller;
@@ -16,8 +22,8 @@ class PlatformPromoCodeController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($request->user())) {
-            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        if (! UserAuthorizationService::hasPlatformPermission($request->user(), 'platform.promos.manage')) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform promo management authorization required.'], 403);
         }
 
         $query = PlatformPromoCode::query()->orderByDesc('id');
@@ -49,8 +55,8 @@ class PlatformPromoCodeController extends Controller
     public function store(Request $request): JsonResponse
     {
         $actor = $request->user();
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
-            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        if (! UserAuthorizationService::hasPlatformPermission($actor, 'platform.promos.manage')) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform promo management authorization required.'], 403);
         }
 
         if (is_string($request->input('code'))) {
@@ -105,8 +111,8 @@ class PlatformPromoCodeController extends Controller
 
     public function show(Request $request, string $id): JsonResponse
     {
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($request->user())) {
-            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        if (! UserAuthorizationService::hasPlatformPermission($request->user(), 'platform.promos.manage')) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform promo management authorization required.'], 403);
         }
 
         $promo = $this->findPromo($id);
@@ -120,8 +126,8 @@ class PlatformPromoCodeController extends Controller
     public function update(Request $request, string $id): JsonResponse
     {
         $actor = $request->user();
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
-            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        if (! UserAuthorizationService::hasPlatformPermission($actor, 'platform.promos.manage')) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform promo management authorization required.'], 403);
         }
 
         $promo = $this->findPromo($id);
@@ -179,8 +185,8 @@ class PlatformPromoCodeController extends Controller
     public function destroy(Request $request, string $id): JsonResponse
     {
         $actor = $request->user();
-        if (! UserAuthorizationService::hasPlatformSuperAdminRole($actor)) {
-            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform super admin authorization required.'], 403);
+        if (! UserAuthorizationService::hasPlatformPermission($actor, 'platform.promos.manage')) {
+            return response()->json(['success' => false, 'code' => 'FORBIDDEN', 'message' => 'Platform promo management authorization required.'], 403);
         }
 
         $promo = $this->findPromo($id);
