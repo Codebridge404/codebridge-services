@@ -46,19 +46,22 @@ class UserResource extends JsonResource
     {
         $roleSlug = data_get($this->resource, 'role_slug') ?: data_get($this->resource, 'role');
         $roleId = data_get($this->resource, 'role_id');
+        $isStandaloneModel = $this->resource instanceof User;
 
         $roleRecord = null;
-        if ($roleId) {
-            $roleRecord = DB::table('roles')->where('id', $roleId)->first();
-        } elseif ($roleSlug) {
-            $roleRecord = DB::table('roles')->where('slug', $roleSlug)->first();
+        if ($isStandaloneModel) {
+            if ($roleId) {
+                $roleRecord = DB::table('roles')->where('id', $roleId)->first();
+            } elseif ($roleSlug) {
+                $roleRecord = DB::table('roles')->where('slug', $roleSlug)->first();
+            }
         }
 
-        $isPlatformOperator = is_object($this->resource)
+        $isPlatformOperator = $isStandaloneModel
             ? UserAuthorizationService::isPlatformOperator($this->resource)
             : ($roleSlug === 'super_admin' || in_array($roleSlug, UserAuthorizationService::PLATFORM_OPERATOR_ROLE_SLUGS, true));
 
-        $platformPermissions = is_object($this->resource)
+        $platformPermissions = $isStandaloneModel
             ? UserAuthorizationService::getPlatformPermissions($this->resource)
             : ($roleSlug === 'super_admin'
                 ? ['*']
@@ -67,7 +70,7 @@ class UserResource extends JsonResource
         $scope = $isPlatformOperator ? 'platform' : 'tenant';
 
         // Resolve parent_role (super_admin, platform_operator, organization, employee)
-        $parentRole = $roleRecord?->parent_role;
+        $parentRole = $roleRecord?->parent_role ?? data_get($this->resource, 'parent_role');
         if (! $parentRole) {
             if ($roleSlug === 'super_admin') {
                 $parentRole = 'super_admin';
@@ -80,13 +83,13 @@ class UserResource extends JsonResource
             }
         }
 
-        // Resolve granular permissions
+        // Resolve granular permissions (only query pivot table for standalone User models to avoid N+1 on directory listings)
         $permissions = [];
         if ($isPlatformOperator) {
             $permissions = $platformPermissions;
         } elseif ($parentRole === 'super_admin' || $parentRole === 'organization') {
             $permissions = ['*'];
-        } elseif ($roleRecord) {
+        } elseif ($isStandaloneModel && $roleRecord) {
             $permissions = DB::table('role_permissions')
                 ->join('permissions', 'permissions.id', '=', 'role_permissions.permission_id')
                 ->where('role_permissions.role_id', $roleRecord->id)
