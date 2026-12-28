@@ -73,12 +73,12 @@ class RoleController extends Controller
     private function scopeRoles(Builder $query, ?int $tenantId): void
     {
         abort_unless($tenantId !== null && $tenantId > 0, 403);
-        $query->where(fn ($q) => $q->where('is_system', true)
-            ->orWhere('tenant_id', $tenantId)->orWhere('company_id', $tenantId));
-        // Both the canonical owner and the legacy alias must agree when populated.
-        foreach (['tenant_id', 'company_id'] as $column) {
-            $query->where(fn ($q) => $q->whereNull($column)->orWhere($column, $tenantId));
-        }
+        UserAuthorizationService::scopeVisibleRoles(
+            query: $query,
+            tenantId: $tenantId,
+            isPlatformSuperAdmin: false,
+            excludeSuperAdmin: false
+        );
     }
 
     public function store(StoreRoleRequest $request)
@@ -363,7 +363,10 @@ class RoleController extends Controller
 
     private function assignablePermissions(Request $request): array
     {
-        $permissionIds = array_values(array_unique($request->input('permission_ids') ?? []));
+        $permissionIds = array_values(array_unique(array_map(
+            'intval',
+            $request->input('permission_ids') ?? []
+        )));
         if (! UserAuthorizationService::hasPlatformSuperAdminRole($request->user())) {
             $reserved = DB::table('permissions')->whereIn('id', $permissionIds)
                 ->where(fn ($query) => $query->whereRaw("LOWER(slug) LIKE 'platform.%'")

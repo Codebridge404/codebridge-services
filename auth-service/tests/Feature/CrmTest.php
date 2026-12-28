@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Auth\User;
+use App\Models\Organization\Tenant;
 use App\Models\System\Permission;
 use App\Models\System\Role;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -68,7 +69,9 @@ class CrmTest extends TestCase
 
     public function test_scoped_pipeline_permission_allows_an_assigned_user_to_manage_crm(): void
     {
+        $tenantId = Tenant::create(['name' => 'Sales team', 'slug' => (string) Str::uuid(), 'status' => 'active'])->id;
         $role = Role::create([
+            'tenant_id' => $tenantId,
             'uuid' => (string) Str::uuid(),
             'name' => 'Sales representative',
             'slug' => 'sales_representative',
@@ -80,7 +83,7 @@ class CrmTest extends TestCase
             ['name' => 'crm.leads.manage'],
         );
         $role->permissions()->attach($permission);
-        $user = User::factory()->inWorkspace()->create(['role_id' => $role->id]);
+        $user = User::factory()->create(['tenant_id' => $tenantId, 'role_id' => $role->id]);
         $otherUser = User::factory()->inWorkspace()->create();
         DB::table('deals')->insert(['tenant_id' => $otherUser->tenant_id, 'title' => 'Other workspace', 'value' => 25]);
 

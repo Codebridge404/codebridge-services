@@ -238,6 +238,11 @@ class LogRequestActivity
             }
 
             $route = $request->route();
+            $routeUri = $route?->uri();
+            $sanitizedPath = (is_string($routeUri) && $routeUri !== '')
+                ? ltrim($routeUri, '/')
+                : ltrim((string) preg_replace('#(email/verify/[^/]+/)[^/]+#', '$1[redacted]', $request->path()), '/');
+            $routeName = $route?->getName();
 
             ApiRequestLog::create([
                 'uuid' => (string) Str::uuid(),
@@ -251,8 +256,8 @@ class LogRequestActivity
                 'environment' => config('app.env', 'production'),
                 'instance_name' => gethostname() ?: 'auth-node-1',
                 'method' => strtoupper($request->method()),
-                'path' => substr(preg_replace('#(email/verify/[^/]+/)[^/]+#', '$1[redacted]', $request->path()), 0, 500),
-                'route_name' => $route?->getName(),
+                'path' => substr($sanitizedPath, 0, 500),
+                'route_name' => (is_string($routeName) && ! str_starts_with($routeName, 'scramble.')) ? $routeName : null,
                 'route_params' => $this->sanitizeInput($route?->parameters() ?? []),
                 'query_params' => $request->is('api/v1/super-admin/smoke-tests/*') ? [] : $this->sanitizeInput($request->query()),
                 'request_data' => count($requestData) > 0 ? $requestData : null,

@@ -1137,21 +1137,87 @@ HTML;
         ]);
     }
 
+    private function normalizeEndpointPath(?string $rawPath): string
+    {
+        $clean = trim((string) strtok((string) $rawPath, '?'));
+        $clean = '/'.ltrim($clean, '/');
+
+        // Collapse UUIDs and numeric IDs in legacy raw paths into normalized route placeholders
+        $clean = (string) preg_replace(
+            '#/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=/|$)#i',
+            '/{uuid}',
+            $clean
+        );
+        $clean = (string) preg_replace('#/(\d+)(?=/|$)#', '/{id}', $clean);
+
+        return $clean === '' ? '/' : $clean;
+    }
+
     private function aggregateByRoute($query): array
     {
-        $path = "COALESCE(NULLIF(route_name, ''), path)";
+        $rows = (clone $query)
+            ->select(['method', 'path', 'service_name', 'duration_ms'])
+            ->get();
 
-        return (clone $query)->select('method')
-            ->selectRaw("$path as display_path, COUNT(*) as total, AVG(duration_ms) as avg_ms, MAX(duration_ms) as max_ms")
-            ->groupBy('method')->groupByRaw($path)->orderByDesc('max_ms')->get()
-            ->map(fn ($row) => [
-                'route' => strtoupper($row->method).' '.$row->display_path,
-                'method' => strtoupper($row->method),
-                'path' => $row->display_path,
-                'count' => (int) $row->total,
-                'avg_duration_ms' => round($row->avg_ms, 1),
-                'max_duration_ms' => (int) $row->max_ms,
-            ])->all();
+        $groups = [];
+        foreach ($rows as $row) {
+            if ($row->duration_ms === null || ! is_numeric($row->duration_ms)) {
+                continue;
+            }
+            $duration = (float) $row->duration_ms;
+            if ($duration <= 0) {
+                continue;
+            }
+
+            $method = strtoupper((string) ($row->method ?: 'GET'));
+            $normalizedPath = $this->normalizeEndpointPath($row->path);
+            $serviceName = (string) ($row->service_name ?: 'auth-service');
+            $groupKey = "{$serviceName}|{$method}|{$normalizedPath}";
+
+            if (! isset($groups[$groupKey])) {
+                $groups[$groupKey] = [
+                    'method' => $method,
+                    'path' => $normalizedPath,
+                    'service_name' => $serviceName,
+                    'durations' => [],
+                ];
+            }
+
+            $groups[$groupKey]['durations'][] = $duration;
+        }
+
+        $aggregated = [];
+        foreach ($groups as $group) {
+            $durations = $group['durations'];
+            sort($durations, SORT_NUMERIC);
+            $count = count($durations);
+            $avgMs = round(array_sum($durations) / $count, 1);
+            $maxMs = (int) round(max($durations));
+            $p95Index = max(0, (int) ceil(0.95 * $count) - 1);
+            $p95Ms = round($durations[$p95Index], 1);
+
+            $aggregated[] = [
+                'route' => $group['method'].' '.$group['path'],
+                'method' => $group['method'],
+                'path' => $group['path'],
+                'service_name' => $group['service_name'],
+                'request_count' => $count,
+                'count' => $count,
+                'avg_ms' => $avgMs,
+                'avg_duration_ms' => $avgMs,
+                'p95_ms' => $p95Ms,
+                'max_ms' => $maxMs,
+                'max_duration_ms' => $maxMs,
+            ];
+        }
+
+        usort($aggregated, static function (array $a, array $b): int {
+            return ($b['avg_ms'] <=> $a['avg_ms'])
+                ?: ($b['max_ms'] <=> $a['max_ms'])
+                ?: ($b['request_count'] <=> $a['request_count']);
+        });
+
+        return $aggregated;
     }
 
     /**
@@ -1159,11 +1225,64 @@ HTML;
      */
     public function slowQueries(Request $request): JsonResponse
     {
-        $thresholdMs = max(50, min(60000, (int) $request->query('threshold_ms', 500)));
+        $request->validate([
+            'threshold_ms' => ['nullable', 'integer', 'min:1', 'max:60000'],
+            'limit' => ['nullable', 'integer', 'min:1', 'max:200'],
+            'tenant_id' => ['nullable', 'integer', 'min:1'],
+            'service' => ['nullable', 'string', 'max:120'],
+            'service_name' => ['nullable', 'string', 'max:120'],
+            'path' => ['nullable', 'string', 'max:200'],
+            'from_date' => ['nullable', 'date'],
+            'from' => ['nullable', 'date'],
+            'to_date' => ['nullable', 'date'],
+            'to' => ['nullable', 'date'],
+            'include_docs' => ['nullable', 'boolean'],
+        ]);
+
+        $thresholdMs = max(1, min(60000, (int) $request->query('threshold_ms', 500)));
         $limit = max(1, min(200, (int) $request->query('limit', 50)));
 
-        $query = DB::table('api_request_logs')->where('created_at', '>=', now()->subDays(7))
-            ->where('duration_ms', '>=', $thresholdMs)
+        $query = DB::table('api_request_logs')
+            ->whereNotNull('duration_ms')
+            ->where('duration_ms', '>', 0)
+            ->where('duration_ms', '>=', $thresholdMs);
+
+        $fromDate = $request->query('from_date') ?: $request->query('from');
+        $toDate = $request->query('to_date') ?: $request->query('to');
+
+        if ($fromDate) {
+            $query->where('created_at', '>=', Carbon::parse((string) $fromDate)->startOfDay());
+        }
+        if ($toDate) {
+            $query->where('created_at', '<=', Carbon::parse((string) $toDate)->endOfDay());
+        }
+        if (! $fromDate && ! $toDate) {
+            $query->where('created_at', '>=', now()->subDays(7));
+        }
+
+        // Exclude Scramble documentation routes from API slowest-endpoint metrics by default
+        if (! $request->boolean('include_docs')) {
+            $query->where(function ($q): void {
+                $q->whereNull('route_name')
+                    ->orWhere('route_name', 'not like', 'scramble.%');
+            })->where('path', 'not like', 'docs/api%')
+                ->where('path', 'not like', '/docs/api%');
+        }
+
+        if ($request->filled('tenant_id')) {
+            $query->where('tenant_id', (int) $request->query('tenant_id'));
+        }
+
+        $serviceFilter = $request->query('service') ?: $request->query('service_name');
+        if (is_string($serviceFilter) && trim($serviceFilter) !== '') {
+            $query->where('service_name', trim($serviceFilter));
+        }
+
+        if ($request->filled('path')) {
+            $query->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [SchemaGuard::containsLikePattern((string) $request->query('path'))]);
+        }
+
+        $items = (clone $query)
             ->select([
                 'id',
                 'uuid',
@@ -1178,22 +1297,27 @@ HTML;
                 'duration_ms',
                 'error_code',
                 'created_at',
-            ]);
+            ])
+            ->orderByDesc('duration_ms')
+            ->orderByDesc('id')
+            ->limit($limit)
+            ->get()
+            ->map(function ($row) {
+                $row->path = $this->normalizeEndpointPath($row->path);
+                $row->duration_ms = (int) $row->duration_ms;
 
-        if ($request->filled('tenant_id')) {
-            $query->where('tenant_id', (int) $request->query('tenant_id'));
-        }
-        if ($request->filled('path')) {
-            $query->whereRaw("LOWER(path) LIKE ? ESCAPE '!'", [SchemaGuard::containsLikePattern((string) $request->query('path'))]);
-        }
+                return $row;
+            });
 
-        $items = (clone $query)->orderByDesc('duration_ms')->orderByDesc('id')->limit($limit)->get();
+        $byRoute = $this->aggregateByRoute($query);
+        $services = collect($byRoute)->pluck('service_name')->filter()->unique()->sort()->values()->all();
 
         return response()->json([
             'success' => true,
             'data' => [
                 'items' => $items,
-                'by_route' => $this->aggregateByRoute($query),
+                'by_route' => $byRoute,
+                'services' => $services,
                 'threshold_ms' => $thresholdMs,
             ],
         ]);

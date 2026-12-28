@@ -8,6 +8,7 @@
 
 namespace App\Http\Resources\User;
 
+use App\Models\Auth\User;
 use App\Services\UserAuthorizationService;
 use Database\Seeders\PlatformOperatorRbacSeeder;
 use Illuminate\Http\Request;
@@ -31,6 +32,8 @@ class UserResource extends JsonResource
      *     phone: string|null,
      *     avatar_url: string|null,
      *     role: string,
+     *     role_name: string|null,
+     *     preferred_language: string,
      *     is_active: bool,
      *     email_verified_at: string|null,
      *     is_email_verified: bool,
@@ -145,9 +148,21 @@ class UserResource extends JsonResource
 
         $tenantId = data_get($this->resource, 'tenant_id');
         $tenantName = data_get($this->resource, 'tenant_name') ?: data_get($this->resource, 'company_name');
-        if (! $tenantName && $tenantId) {
-            $tenantRecord = DB::table('tenants')->where('id', $tenantId)->first();
-            $tenantName = $tenantRecord?->name;
+        $roleName = data_get($this->resource, 'role_name');
+        $role = data_get($this->resource, 'role');
+
+        // Only standalone models need lookups. Directory queries supply both names.
+        if ($this->resource instanceof User) {
+            if (! $roleName) {
+                $roleId = $this->resource->role_id;
+                $roles = UserAuthorizationService::rolesForTenant($tenantId);
+                $roleName = $roleId
+                    ? $roles->where('id', $roleId)->value('name')
+                    : $roles->where('slug', $role)->value('name');
+            }
+            if (! $tenantName && $tenantId) {
+                $tenantName = DB::table('tenants')->where('id', $tenantId)->value('name');
+            }
         }
 
         $id = data_get($this->resource, 'id');
@@ -155,12 +170,10 @@ class UserResource extends JsonResource
         $outletUuid = data_get($this->resource, 'outlet_uuid');
         $outletId = data_get($this->resource, 'outlet_id');
         $outletName = data_get($this->resource, 'outlet_name');
-        $roleName = data_get($this->resource, 'role_name') ?: $roleRecord?->name;
         $name = data_get($this->resource, 'name');
         $email = data_get($this->resource, 'email');
         $phone = data_get($this->resource, 'phone');
         $avatarUrl = data_get($this->resource, 'avatar_url');
-        $role = data_get($this->resource, 'role');
         $emailVerifiedAt = data_get($this->resource, 'email_verified_at');
         $createdAt = data_get($this->resource, 'created_at');
         $updatedAt = data_get($this->resource, 'updated_at');

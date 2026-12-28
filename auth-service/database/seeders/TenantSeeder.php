@@ -33,26 +33,26 @@ class TenantSeeder extends Seeder
         // 2. Seed Platform Core Workspace (Internal HQ)
         // =========================================================================
         $platformTenant = DB::table('tenants')->where('slug', 'codebridge-platform')->first();
-        if (!$platformTenant) {
+        if (! $platformTenant) {
             $platformTenantId = DB::table('tenants')->insertGetId([
-                'uuid'          => (string) Str::uuid(),
+                'uuid' => (string) Str::uuid(),
                 'owner_user_id' => $superAdmin?->id,
-                'name'          => 'CodeBridges Platform',
-                'slug'          => 'codebridge-platform',
-                'company_code'  => 'CB-0001',
-                'client_tier'   => 'enterprise_org',
-                'status'        => 'active',
-                'email'         => 'platform@codebridges.io',
-                'phone'         => '+855 12 345 678',
-                'address'       => 'Phnom Penh, Cambodia',
-                'country'       => 'KH',
-                'currency'      => 'USD',
-                'max_outlets'   => 999,
+                'name' => 'CodeBridges Platform',
+                'slug' => 'codebridge-platform',
+                'company_code' => 'CB-0001',
+                'client_tier' => 'enterprise_org',
+                'status' => 'active',
+                'email' => 'platform@codebridges.io',
+                'phone' => '+855 12 345 678',
+                'address' => 'Phnom Penh, Cambodia',
+                'country' => 'KH',
+                'currency' => 'USD',
+                'max_outlets' => 999,
                 'max_registers' => 999,
-                'max_users'     => 9999,
+                'max_users' => 9999,
                 'trial_ends_at' => null,
-                'created_at'    => $now,
-                'updated_at'    => $now,
+                'created_at' => $now,
+                'updated_at' => $now,
             ]);
         } else {
             $platformTenantId = $platformTenant->id;
@@ -112,42 +112,40 @@ class TenantSeeder extends Seeder
         // =========================================================================
         // 3. Seed Demo Organization Workspace (Sunny Cafe Phnom Penh)
         // =========================================================================
-        // 3.1 Organization Admin User
+        // 3.1 Organization Admin User (assign tenant-scoped role after tenant_users membership exists)
         $orgAdmin = User::updateOrCreate(
             ['email' => 'admin@sunnycafe.kh'],
             [
                 'name' => 'Sunny Cafe Admin',
                 'password' => Hash::make('Password123!'),
                 'phone' => '+855 23 999 888',
-                'role' => 'organization',
-                'role_id' => $roleMap['organization'] ?? ($roleMap['admin'] ?? null),
                 'is_active' => true,
             ]
         );
 
         // 3.2 Tenant record
         $bizTenant = DB::table('tenants')->where('slug', 'sunny-cafe-pp')->first();
-        if (!$bizTenant) {
+        if (! $bizTenant) {
             $bizTenantId = DB::table('tenants')->insertGetId([
-                'uuid'          => (string) Str::uuid(),
+                'uuid' => (string) Str::uuid(),
                 'owner_user_id' => $orgAdmin->id,
-                'name'          => 'Sunny Cafe Phnom Penh',
-                'slug'          => 'sunny-cafe-pp',
-                'company_code'  => 'CB-0002',
-                'client_tier'   => 'business_runner',
-                'status'        => 'active',
-                'email'         => 'admin@sunnycafe.kh',
-                'phone'         => '+855 23 999 888',
-                'address'       => '#45 Street 315, Toul Kork, Phnom Penh',
-                'country'       => 'KH',
-                'currency'      => 'USD',
+                'name' => 'Sunny Cafe Phnom Penh',
+                'slug' => 'sunny-cafe-pp',
+                'company_code' => 'CB-0002',
+                'client_tier' => 'business_runner',
+                'status' => 'active',
+                'email' => 'admin@sunnycafe.kh',
+                'phone' => '+855 23 999 888',
+                'address' => '#45 Street 315, Toul Kork, Phnom Penh',
+                'country' => 'KH',
+                'currency' => 'USD',
                 'business_type' => 'cafe_qsr',
-                'max_outlets'   => 5,
+                'max_outlets' => 5,
                 'max_registers' => 10,
-                'max_users'     => 25,
+                'max_users' => 25,
                 'trial_ends_at' => $now->copy()->addDays(14),
-                'created_at'    => $now,
-                'updated_at'    => $now,
+                'created_at' => $now,
+                'updated_at' => $now,
             ]);
         } else {
             $bizTenantId = $bizTenant->id;
@@ -157,7 +155,7 @@ class TenantSeeder extends Seeder
             ]);
         }
 
-        // 3.3 Link Org Admin to Sunny Cafe in tenant_users
+        // 3.3 Link Org Admin to Sunny Cafe in tenant_users, then assign tenant-scoped role
         DB::table('tenant_users')->updateOrInsert(
             ['tenant_id' => $bizTenantId, 'user_id' => $orgAdmin->id],
             ['status' => 'active', 'joined_at' => $now, 'created_at' => $now, 'updated_at' => $now]
@@ -166,11 +164,17 @@ class TenantSeeder extends Seeder
             ->where('tenant_id', $bizTenantId)
             ->where('user_id', $orgAdmin->id)
             ->value('id');
+        $this->syncTenantScopedRole(
+            $orgAdmin->id,
+            $bizTenantId,
+            $roleMap['organization'] ?? ($roleMap['admin'] ?? null),
+            $now
+        );
 
         // 3.4 Seed Main Branch Outlet in outlets
         $outletUuid = (string) Str::uuid();
         $existingOutlet = DB::table('outlets')->where('tenant_id', $bizTenantId)->where('code', 'TK-01')->first();
-        if (!$existingOutlet) {
+        if (! $existingOutlet) {
             $outletId = DB::table('outlets')->insertGetId([
                 'uuid' => $outletUuid,
                 'tenant_id' => $bizTenantId,
@@ -206,13 +210,11 @@ class TenantSeeder extends Seeder
                 'name' => 'Dara - Head Cashier',
                 'password' => Hash::make('Password123!'),
                 'phone' => '+855 12 888 777',
-                'role' => 'cashier',
-                'role_id' => $roleMap['cashier'] ?? null,
                 'is_active' => true,
             ]
         );
 
-        // Cashier tenant membership
+        // Cashier tenant membership, then assign tenant-scoped cashier role
         DB::table('tenant_users')->updateOrInsert(
             ['tenant_id' => $bizTenantId, 'user_id' => $cashierUser->id],
             ['status' => 'active', 'joined_at' => $now, 'created_at' => $now, 'updated_at' => $now]
@@ -221,6 +223,12 @@ class TenantSeeder extends Seeder
             ->where('tenant_id', $bizTenantId)
             ->where('user_id', $cashierUser->id)
             ->value('id');
+        $this->syncTenantScopedRole(
+            $cashierUser->id,
+            $bizTenantId,
+            $roleMap['cashier'] ?? null,
+            $now
+        );
 
         if ($cashierMembershipId && Schema::hasTable('tenant_user_outlets')) {
             DB::table('tenant_user_outlets')->updateOrInsert(
@@ -249,26 +257,26 @@ class TenantSeeder extends Seeder
         $subscriptionId = null;
         if (Schema::hasTable('tenant_subscriptions')) {
             $existingSub = DB::table('tenant_subscriptions')->where('tenant_id', $bizTenantId)->first();
-            if (!$existingSub) {
+            if (! $existingSub) {
                 $subscriptionId = DB::table('tenant_subscriptions')->insertGetId([
-                    'uuid'          => (string) Str::uuid(),
-                    'tenant_id'     => $bizTenantId,
-                    'plan_id'       => $proPlan?->id,
-                    'plan_name'     => 'Pro / Business Runner',
+                    'uuid' => (string) Str::uuid(),
+                    'tenant_id' => $bizTenantId,
+                    'plan_id' => $proPlan?->id,
+                    'plan_name' => 'Pro / Business Runner',
                     'billing_cycle' => 'monthly',
-                    'price'         => 29.00,
-                    'agreed_price'  => 29.00,
-                    'currency'      => 'USD',
-                    'status'        => 'active',
-                    'starts_at'     => $now,
-                    'expires_at'    => $now->copy()->addMonths(1),
+                    'price' => 29.00,
+                    'agreed_price' => 29.00,
+                    'currency' => 'USD',
+                    'status' => 'active',
+                    'starts_at' => $now,
+                    'expires_at' => $now->copy()->addMonths(1),
                     'trial_ends_at' => $now->copy()->addDays(14),
-                    'max_outlets'   => 5,
+                    'max_outlets' => 5,
                     'max_registers' => 10,
-                    'max_users'     => 25,
-                    'notes'         => 'Verified SME Business Runner subscription with NBC Bakong KHQR.',
-                    'created_at'    => $now,
-                    'updated_at'    => $now,
+                    'max_users' => 25,
+                    'notes' => 'Verified SME Business Runner subscription with NBC Bakong KHQR.',
+                    'created_at' => $now,
+                    'updated_at' => $now,
                 ]);
             } else {
                 $subscriptionId = $existingSub->id;
@@ -319,6 +327,54 @@ class TenantSeeder extends Seeder
                     'updated_at' => $now,
                 ]
             );
+        }
+    }
+
+    /**
+     * Idempotently assign a tenant-scoped role in user_roles and remove any
+     * legacy unscoped (tenant_id IS NULL) rows left by earlier seed runs.
+     */
+    private function syncTenantScopedRole(int $userId, int $tenantId, ?int $roleId, mixed $now): void
+    {
+        if (! $roleId || ! Schema::hasTable('user_roles')) {
+            return;
+        }
+
+        // Remove stale unscoped role rows for tenant demo accounts
+        DB::table('user_roles')
+            ->where('user_id', $userId)
+            ->whereNull('tenant_id')
+            ->delete();
+
+        // Deactivate any other role assignments for this tenant
+        DB::table('user_roles')
+            ->where('user_id', $userId)
+            ->where('tenant_id', $tenantId)
+            ->where('role_id', '!=', $roleId)
+            ->update(['is_active' => false, 'updated_at' => $now]);
+
+        $existing = DB::table('user_roles')
+            ->where('user_id', $userId)
+            ->where('tenant_id', $tenantId)
+            ->where('role_id', $roleId)
+            ->first();
+
+        if ($existing) {
+            DB::table('user_roles')
+                ->where('id', $existing->id)
+                ->update([
+                    'is_active' => true,
+                    'updated_at' => $now,
+                ]);
+        } else {
+            DB::table('user_roles')->insert([
+                'user_id' => $userId,
+                'role_id' => $roleId,
+                'tenant_id' => $tenantId,
+                'is_active' => true,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
         }
     }
 }

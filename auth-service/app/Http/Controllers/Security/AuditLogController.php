@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\AuditLog\AuditLogResource;
 use App\Models\Security\AuditLog;
 use App\Services\UserAuthorizationService;
+use App\Support\SchemaGuard;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -43,29 +45,84 @@ class AuditLogController extends Controller
      */
     public function index(Request $request)
     {
+        $request->validate([
+            'module' => ['nullable', 'string', 'max:64'],
+            'action' => ['nullable', 'string', 'max:100'],
+            'tenant_id' => ['nullable', 'integer', 'min:1'],
+            'from_date' => ['nullable', 'date'],
+            'to_date' => ['nullable', 'date'],
+            'search' => ['nullable', 'string', 'max:200'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+
         $user = $request->user();
+        $isPlatformSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($user);
+        $tenantId = $user?->tenant_id ? (int) $user->tenant_id : null;
+
+        if (! $isPlatformSuperAdmin && ! $tenantId) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'TENANT_CONTEXT_REQUIRED',
+                'message' => 'A valid tenant context is required to view audit logs.',
+            ], 403);
+        }
+
         $module = $request->query('module');
 
         $query = DB::table('audit_logs as a')
             ->leftJoin('users as u', 'a.user_id', '=', 'u.id');
 
-        if ($user && ! UserAuthorizationService::hasPlatformSuperAdminRole($user) && ! empty($user->tenant_id)) {
-            $query->where('a.tenant_id', $user->tenant_id);
+        if (! $isPlatformSuperAdmin) {
+            $query->where('a.tenant_id', $tenantId);
+        } elseif ($request->filled('tenant_id')) {
+            $query->where('a.tenant_id', $request->integer('tenant_id'));
         }
 
         if (! empty($module) && $module !== 'all') {
             $query->where('a.module', $module);
         }
 
-        $logs = $query->select(
+        if ($request->filled('action')) {
+            $query->where('a.action', $request->input('action'));
+        }
+
+        if ($request->filled('from_date')) {
+            $query->where('a.created_at', '>=', Carbon::parse($request->input('from_date'))->startOfDay());
+        }
+
+        if ($request->filled('to_date')) {
+            $query->where('a.created_at', '<=', Carbon::parse($request->input('to_date'))->endOfDay());
+        }
+
+        if ($request->filled('search')) {
+            $search = SchemaGuard::containsLikePattern($request->input('search'));
+            $query->where(function ($q) use ($search) {
+                $q->whereRaw("LOWER(a.action) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(a.module) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(COALESCE(u.name, '')) LIKE ? ESCAPE '!'", [$search])
+                    ->orWhereRaw("LOWER(COALESCE(a.ip_address, '')) LIKE ? ESCAPE '!'", [$search]);
+            });
+        }
+
+        $perPage = min(max($request->integer('per_page', 100), 1), 100);
+        $paginator = $query->select(
             'a.*',
             'u.name as user_name'
-        )->orderBy('a.created_at', 'desc')->limit(100)->get();
+        )->orderBy('a.created_at', 'desc')
+            ->orderBy('a.id', 'desc')
+            ->paginate($perPage);
 
-        return $this->successResponse(
-            data: AuditLogResource::collection($logs),
-            message: 'Audit logs retrieved successfully.'
-        );
+        return response()->json([
+            'status' => 'success',
+            'data' => AuditLogResource::collection($paginator->items()),
+            'meta' => [
+                'current_page' => $paginator->currentPage(),
+                'last_page' => $paginator->lastPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+            ],
+            'message' => 'Audit logs retrieved successfully.',
+        ]);
     }
 
     /**

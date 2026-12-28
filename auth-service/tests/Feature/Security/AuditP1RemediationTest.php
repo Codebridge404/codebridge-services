@@ -46,6 +46,7 @@ class AuditP1RemediationTest extends TestCase
         $roleId = DB::table('roles')->where('slug', $role)->value('id') ?? DB::table('roles')->insertGetId([
             'slug' => $role,
             'name' => ucfirst($role),
+            'is_system' => true,
             'parent_role' => in_array($role, ['admin', 'organization', 'owner']) ? 'organization' : ($role === 'super_admin' ? 'super_admin' : 'employee'),
             'created_at' => now(),
             'updated_at' => now(),

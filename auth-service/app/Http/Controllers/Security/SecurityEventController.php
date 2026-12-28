@@ -5,7 +5,9 @@ namespace App\Http\Controllers\Security;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\SecurityEvent\SecurityEventResource;
 use App\Models\Security\SecurityEvent;
+use App\Services\IpThreatDefenseService;
 use App\Services\UserAuthorizationService;
+use App\Support\SchemaGuard;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -27,8 +29,23 @@ class SecurityEventController extends Controller
     {
         $this->authorize('viewAny', SecurityEvent::class);
 
+        $request->validate([
+            'tenant_id' => ['nullable', 'integer', 'min:1'],
+            'severity' => ['nullable', 'string', 'max:32'],
+            'event_type' => ['nullable', 'string', 'max:100'],
+            'outcome' => ['nullable', 'string', 'max:50'],
+            'rule_code' => ['nullable', 'string', 'max:100'],
+            'status_code' => ['nullable', 'integer', 'min:100', 'max:599'],
+            'from_date' => ['nullable', 'date'],
+            'from' => ['nullable', 'date'],
+            'to_date' => ['nullable', 'date'],
+            'to' => ['nullable', 'date'],
+            'search' => ['nullable', 'string', 'max:200'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+
         $user = $request->user();
-        $isSuperAdmin = UserAuthorizationService::isSuperAdmin($user);
+        $isSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($user);
 
         $query = SecurityEvent::with(['user:id,name,email', 'tenant:id,name']);
 
@@ -81,7 +98,7 @@ class SecurityEventController extends Controller
 
         // Full-text search
         if ($request->filled('search')) {
-            $search = \App\Support\SchemaGuard::containsLikePattern($request->input('search'));
+            $search = SchemaGuard::containsLikePattern($request->input('search'));
             $query->where(function ($q) use ($search) {
                 $q->whereRaw("LOWER(summary) LIKE ? ESCAPE '!'", [$search])
                     ->orWhereRaw("LOWER(ip_address) LIKE ? ESCAPE '!'", [$search])
@@ -117,8 +134,12 @@ class SecurityEventController extends Controller
     {
         $this->authorize('viewAny', SecurityEvent::class);
 
+        $request->validate([
+            'tenant_id' => ['nullable', 'integer', 'min:1'],
+        ]);
+
         $user = $request->user();
-        $isSuperAdmin = UserAuthorizationService::isSuperAdmin($user);
+        $isSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($user);
 
         $baseQuery = DB::table('security_events');
 
@@ -183,7 +204,7 @@ class SecurityEventController extends Controller
     public function show(Request $request, string $id): JsonResponse
     {
         $user = $request->user();
-        $isSuperAdmin = UserAuthorizationService::isSuperAdmin($user);
+        $isSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($user);
 
         $query = SecurityEvent::with(['user:id,name,email', 'tenant:id,name']);
 
@@ -230,8 +251,8 @@ class SecurityEventController extends Controller
     {
         $this->authorize('manageSettings', SecurityEvent::class);
 
-        $settings = \App\Services\IpThreatDefenseService::getSettings();
-        $banned = \App\Services\IpThreatDefenseService::getBannedIps();
+        $settings = IpThreatDefenseService::getSettings();
+        $banned = IpThreatDefenseService::getBannedIps();
 
         return response()->json([
             'status' => 'success',
@@ -257,7 +278,7 @@ class SecurityEventController extends Controller
             'ban_duration_minutes' => 'nullable|integer|min:1|max:10080',
         ]);
 
-        $updated = \App\Services\IpThreatDefenseService::updateSettings($validated);
+        $updated = IpThreatDefenseService::updateSettings($validated);
 
         return response()->json([
             'status' => 'success',
@@ -274,7 +295,7 @@ class SecurityEventController extends Controller
     {
         $this->authorize('viewBannedIps', SecurityEvent::class);
 
-        $banned = \App\Services\IpThreatDefenseService::getBannedIps();
+        $banned = IpThreatDefenseService::getBannedIps();
 
         return response()->json([
             'status' => 'success',
@@ -302,7 +323,7 @@ class SecurityEventController extends Controller
         $duration = $validated['duration_minutes'] ?? 60;
         $reason = $validated['reason'] ?? 'Manual ban by security administrator';
 
-        $banInfo = \App\Services\IpThreatDefenseService::banIp(
+        $banInfo = IpThreatDefenseService::banIp(
             ip: $ip,
             durationMinutes: $duration,
             reason: $reason,
@@ -330,7 +351,7 @@ class SecurityEventController extends Controller
         ]);
 
         $ip = $validated['ip'];
-        \App\Services\IpThreatDefenseService::unbanIp($ip);
+        IpThreatDefenseService::unbanIp($ip);
 
         return response()->json([
             'status' => 'success',
@@ -338,4 +359,3 @@ class SecurityEventController extends Controller
         ]);
     }
 }
-

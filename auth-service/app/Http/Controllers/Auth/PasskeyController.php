@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class PasskeyController extends Controller
 {
@@ -569,6 +570,18 @@ class PasskeyController extends Controller
                 ],
             ],
         ], 200, ['Content-Type' => 'application/json']);
+    }
+
+    /**
+     * Local-only Passkey interactive test harness page.
+     *
+     * @unauthenticated
+     */
+    public function testPage(): BinaryFileResponse
+    {
+        abort_unless(app()->environment('local'), 404);
+
+        return response()->file(resource_path('passkey-test.html'));
     }
 
     /**

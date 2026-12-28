@@ -108,6 +108,7 @@ class JwtAuthenticationTest extends TestCase
         DB::table('roles')->insertOrIgnore([
             'tenant_id' => null,
             'name' => 'Supervisor',
+            'is_system' => true,
             'slug' => 'supervisor',
             'created_at' => now(),
             'updated_at' => now(),

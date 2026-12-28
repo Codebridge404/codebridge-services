@@ -2,8 +2,8 @@
 
 namespace App\Policies;
 
-use App\Models\System\Role;
 use App\Models\Auth\User;
+use App\Models\System\Role;
 use App\Services\UserAuthorizationService;
 
 class RolePolicy
@@ -33,17 +33,8 @@ class RolePolicy
      */
     public function view(User $user, Role $role): bool
     {
-        if ($role->tenant_id === null && $role->company_id === null) {
-            return ! empty($user->tenant_id) || UserAuthorizationService::isSuperAdmin($user);
-        }
-
-        if (empty($user->tenant_id)) {
-            return false;
-        }
-
-        $roleTenant = $role->tenant_id ?? $role->company_id;
-
-        return (int) $user->tenant_id === (int) $roleTenant;
+        return $this->viewAny($user)
+            && UserAuthorizationService::roleVisibleToTenant($role, $user->tenant_id);
     }
 
     /**
@@ -59,18 +50,8 @@ class RolePolicy
      */
     public function update(User $user, Role $role): bool
     {
-        // System roles (tenant_id is null) can only be updated by Platform Super Admin (handled by before())
-        if ($role->tenant_id === null && $role->company_id === null) {
-            return false;
-        }
-
-        if (empty($user->tenant_id)) {
-            return false;
-        }
-
-        $roleTenant = $role->tenant_id ?? $role->company_id;
-
-        return (int) $user->tenant_id === (int) $roleTenant
+        return ($role->tenant_id !== null || $role->company_id !== null)
+            && $this->view($user, $role)
             && UserAuthorizationService::isTenantAdmin($user);
     }
 
@@ -79,19 +60,6 @@ class RolePolicy
      */
     public function delete(User $user, Role $role): bool
     {
-        // System roles cannot be deleted by tenant administrators
-        if ($role->tenant_id === null && $role->company_id === null) {
-            return false;
-        }
-
-        if (empty($user->tenant_id)) {
-            return false;
-        }
-
-        $roleTenant = $role->tenant_id ?? $role->company_id;
-
-        return (int) $user->tenant_id === (int) $roleTenant
-            && UserAuthorizationService::isTenantAdmin($user);
+        return $this->update($user, $role);
     }
 }
-

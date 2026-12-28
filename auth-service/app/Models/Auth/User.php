@@ -410,7 +410,7 @@ class User extends Authenticatable implements MustVerifyEmail
         if ($this->relationLoaded('roles')) {
             $tenantId = $this->tenant_id;
             $matchingRoles = $this->roles->filter(function ($role) use ($tenantId) {
-                if (! $role->pivot->is_active) {
+                if (! $role->pivot->is_active || ! UserAuthorizationService::roleVisibleToTenant($role, $tenantId)) {
                     return false;
                 }
                 if ($role->slug === 'super_admin' && $role->pivot->tenant_id === null && $role->tenant_id === null) {
@@ -469,7 +469,7 @@ class User extends Authenticatable implements MustVerifyEmail
         if ($this->relationLoaded('roles')) {
             $tenantId = $this->tenant_id;
             $matchingRoles = $this->roles->filter(function ($role) use ($tenantId) {
-                if (! $role->pivot->is_active) {
+                if (! $role->pivot->is_active || ! UserAuthorizationService::roleVisibleToTenant($role, $tenantId)) {
                     return false;
                 }
                 if ($role->slug === 'super_admin' && $role->pivot->tenant_id === null && $role->tenant_id === null) {
@@ -662,11 +662,19 @@ class User extends Authenticatable implements MustVerifyEmail
      */
     public function sendEmailVerificationNotification(): void
     {
-        $verificationUrl = $this->createEmailVerificationUrl();
-        $code = str_pad((string) random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
-        Cache::put("auth:email_verify_code:{$this->id}", $code, now()->addMinutes(15));
+        $this->dispatchVerificationLink($this->createEmailVerificationUrl());
+    }
 
+    public function dispatchVerificationLink(string $verificationUrl): Carbon
+    {
+        $code = (string) random_int(100000, 999999);
         $this->notify(new VerifyEmailNotification($verificationUrl, $code));
+
+        // A failed dispatch must leave the previously emailed code usable.
+        $expiresAt = now()->addMinutes(15);
+        Cache::put("auth:email_verify_code:{$this->id}", $code, $expiresAt);
+
+        return $expiresAt;
     }
 
     /**
@@ -719,6 +727,7 @@ class User extends Authenticatable implements MustVerifyEmail
         $tenantId = $this->tenant_id;
 
         return $this->roles()->wherePivot('is_active', true)
+            ->whereIn('roles.id', UserAuthorizationService::rolesForTenant($tenantId)->select('id'))
             ->where(function ($query) use ($tenantId) {
                 if ($tenantId) {
                     $query->where('user_roles.tenant_id', $tenantId)

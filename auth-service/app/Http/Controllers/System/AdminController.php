@@ -10,10 +10,11 @@ namespace App\Http\Controllers\System;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\User\UserResource;
-use App\Models\System\Role;
-use App\Models\Organization\Tenant;
 use App\Models\Auth\User;
+use App\Models\Organization\Tenant;
+use App\Models\System\Role;
 use App\Services\UserAuthorizationService;
+use App\Services\UserDirectory;
 use App\Support\SchemaGuard;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -32,7 +33,7 @@ class AdminController extends Controller
     protected function resolveCallerContext(Request $request): ?array
     {
         $currentUser = $request->user();
-        if (!$currentUser) {
+        if (! $currentUser) {
             return null;
         }
 
@@ -44,7 +45,7 @@ class AdminController extends Controller
             false
         );
 
-        return !empty($context['authorized']) ? $context : null;
+        return ! empty($context['authorized']) ? $context : null;
     }
 
     /**
@@ -55,7 +56,7 @@ class AdminController extends Controller
     {
         $currentUser = $request->user();
         $context = $this->resolveCallerContext($request);
-        if (!$context) {
+        if (! $context) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Forbidden. Your role does not have administrative dashboard privileges.',
@@ -65,11 +66,11 @@ class AdminController extends Controller
         $role = $context['role'] ?? 'user';
         $tenantId = $context['tenant_id'] ?? $currentUser?->tenant_id;
 
-        if (!empty($context['is_platform_super_admin'])) {
+        if (! empty($context['is_platform_super_admin'])) {
             return $this->superAdminDashboard();
         }
 
-        if (!empty($context['is_super_admin']) || in_array($role, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
+        if (! empty($context['is_super_admin']) || in_array($role, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
             return $this->organizationAdminDashboard($currentUser, $tenantId);
         }
 
@@ -125,17 +126,17 @@ class AdminController extends Controller
             'scope' => 'platform',
             'data' => [
                 'overview' => [
-                    'total_tenants'  => $totalTenants,
+                    'total_tenants' => $totalTenants,
                     'active_tenants' => $activeTenants,
-                    'trial_tenants'  => $trialTenants,
-                    'total_users'    => $totalUsers,
-                    'active_users'   => $activeUsers,
-                    'total_outlets'  => $totalOutlets,
-                    'total_roles'    => $totalRoles,
+                    'trial_tenants' => $trialTenants,
+                    'total_users' => $totalUsers,
+                    'active_users' => $activeUsers,
+                    'total_outlets' => $totalOutlets,
+                    'total_roles' => $totalRoles,
                 ],
                 'tier_breakdown' => $tierBreakdown,
                 'recent_tenants' => $recentTenants,
-                'recent_activity'=> $recentLogs,
+                'recent_activity' => $recentLogs,
             ],
         ]);
     }
@@ -193,20 +194,20 @@ class AdminController extends Controller
             'scope' => 'tenant',
             'data' => [
                 'tenant' => [
-                    'id'          => $tenant?->id,
-                    'uuid'        => $tenant?->uuid,
-                    'name'        => $tenant?->name,
-                    'slug'        => $tenant?->slug,
+                    'id' => $tenant?->id,
+                    'uuid' => $tenant?->uuid,
+                    'name' => $tenant?->name,
+                    'slug' => $tenant?->slug,
                     'client_tier' => $tier,
-                    'status'      => $tenant?->status ?? 'active',
+                    'status' => $tenant?->status ?? 'active',
                 ],
                 'quotas' => [
-                    'users_current'   => $activeStaffCount,
-                    'users_limit'     => $maxUsers,
+                    'users_current' => $activeStaffCount,
+                    'users_limit' => $maxUsers,
                     'users_remaining' => max(0, $maxUsers - $activeStaffCount),
                     'outlets_current' => $outletsCount,
-                    'outlets_limit'   => $maxOutlets,
-                    'outlets_remaining'=> max(0, $maxOutlets - $outletsCount),
+                    'outlets_limit' => $maxOutlets,
+                    'outlets_remaining' => max(0, $maxOutlets - $outletsCount),
                 ],
                 'subscription' => $subscription,
                 'recent_staff' => $recentStaff,
@@ -256,13 +257,13 @@ class AdminController extends Controller
             'scope' => 'outlet',
             'data' => [
                 'outlet' => $outlet ? [
-                    'id'        => $outlet->id,
-                    'uuid'      => $outlet->uuid,
-                    'name'      => $outlet->name,
-                    'code'      => $outlet->code ?? null,
+                    'id' => $outlet->id,
+                    'uuid' => $outlet->uuid,
+                    'name' => $outlet->name,
+                    'code' => $outlet->code ?? null,
                     'is_active' => (bool) $outlet->is_active,
                 ] : null,
-                'staff_count'     => $outletStaffCount,
+                'staff_count' => $outletStaffCount,
                 'active_pos_pins' => $activePinsCount,
             ],
         ]);
@@ -274,48 +275,11 @@ class AdminController extends Controller
      */
     public function users(Request $request)
     {
-        $currentUser = $request->user();
-        $context = $this->resolveCallerContext($request);
-        if (!$context) {
-            return response()->json(['status' => 'error', 'message' => 'Unauthorized.'], 403);
-        }
-
-        $callerRole = $context['role'] ?? 'user';
-        $callerTenantId = $context['tenant_id'] ?? $currentUser?->tenant_id;
-        $isPlatformSuperAdmin = !empty($context['is_platform_super_admin']);
-
-        $query = DB::table('users as u')
-            ->leftJoin('tenant_users as tu', 'u.id', '=', 'tu.user_id')
-            ->leftJoin('tenants as t', 'tu.tenant_id', '=', 't.id')
-            ->leftJoin('tenant_user_outlets as tuo', 'tu.id', '=', 'tuo.tenant_user_id')
-            ->leftJoin('outlets as o', 'tuo.outlet_uuid', '=', 'o.uuid')
-            ->leftJoin('user_roles as ur', function ($j) {
-                $j->on('u.id', '=', 'ur.user_id')
-                    ->where('ur.is_active', true)
-                    ->where(function ($q) {
-                        $q->whereColumn('ur.tenant_id', 'tu.tenant_id')
-                            ->orWhereNull('ur.tenant_id');
-                    });
-            })
-            ->leftJoin('roles as r', 'ur.role_id', '=', 'r.id');
-
-        // Enforce Role Hierarchy Scoping
-        if ($isPlatformSuperAdmin) {
-            // Super Admin can optionally filter by tenant_id
-            if ($request->filled('tenant_id')) {
-                $query->where('tu.tenant_id', $request->tenant_id);
-            }
-        } elseif (!empty($context['is_super_admin']) || in_array($callerRole, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
-            // Organization Admin strictly limited to their own workspace
-            $query->where('tu.tenant_id', $callerTenantId);
-        } elseif (in_array($callerRole, ['outlet_manager', 'supervisor', 'store_manager'], true)) {
-            // Store Manager strictly limited to their own outlet
-            $query->where('tu.tenant_id', $callerTenantId);
-            $callerOutletUuid = $context['outlet_uuid'] ?? null;
-            abort_unless($callerOutletUuid, 403, 'An assigned outlet is required.');
-            $query->where('tuo.outlet_uuid', $callerOutletUuid)->where('tuo.is_active', true);
-        } else {
-            return response()->json(['status' => 'error', 'message' => 'Unauthorized.'], 403);
+        $context = $request->attributes->get('auth_context', []);
+        $query = UserDirectory::query($context, $request->attributes->get('target_tenant_id'));
+        $callerRole = $context['role'];
+        if ($context['is_platform_super_admin'] && $request->filled('tenant_id')) {
+            $query->where('tu.tenant_id', $request->tenant_id);
         }
 
         // Optional role filter
@@ -328,32 +292,14 @@ class AdminController extends Controller
             $q = SchemaGuard::escapeLike(trim((string) $request->q));
             $query->where(function ($w) use ($q) {
                 $w->where('u.name', 'like', "%{$q}%")
-                  ->orWhere('u.email', 'like', "%{$q}%")
-                  ->orWhere('u.phone', 'like', "%{$q}%");
+                    ->orWhere('u.email', 'like', "%{$q}%")
+                    ->orWhere('u.phone', 'like', "%{$q}%");
             });
         }
 
         $perPage = min(100, max(1, (int) $request->query('per_page', 50)));
-        $idPaginator = (clone $query)
-            ->select('u.id')
-            ->groupBy(['u.id', 'u.created_at'])
-            ->orderBy('u.created_at', 'desc')
-            ->paginate($perPage);
-
-        $pageIds = collect($idPaginator->items())->pluck('id')->all();
-        $users = empty($pageIds)
-            ? collect()
-            : $query->whereIn('u.id', $pageIds)
-                ->select(
-                    'u.id', 'u.uuid', 'u.name', 'u.email', 'u.phone', 'u.avatar_url', 'u.is_active',
-                    'tu.tenant_id', 't.name as tenant_name',
-                    DB::raw("COALESCE(r.slug, 'user') as role"),
-                    DB::raw('r.name as role_name'),
-                    DB::raw('COALESCE(o.id, NULL) as outlet_id'),
-                    DB::raw('COALESCE(tuo.outlet_uuid, NULL) as outlet_uuid'),
-                    'o.name as outlet_name',
-                    'u.created_at', 'u.updated_at'
-                )->distinct()->orderBy('u.created_at', 'desc')->get()->unique('id')->values();
+        $idPaginator = UserDirectory::ids($query)->paginate($perPage);
+        $users = UserDirectory::rows($query, $idPaginator->pluck('id')->all());
 
         return response()->json([
             'status' => 'success',
@@ -377,35 +323,30 @@ class AdminController extends Controller
     {
         $currentUser = $request->user();
         $context = $this->resolveCallerContext($request);
-        if (!$context) {
+        if (! $context) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized.'], 403);
         }
 
         $callerRole = $context['role'] ?? 'user';
         $callerTenantId = $context['tenant_id'] ?? $currentUser?->tenant_id;
-        $isPlatformSuperAdmin = !empty($context['is_platform_super_admin']);
+        $isPlatformSuperAdmin = ! empty($context['is_platform_super_admin']);
 
         $query = DB::table('roles');
 
         if ($isPlatformSuperAdmin) {
             // Super Admin can view and assign all system and tenant roles
             $roles = $query->orderBy('is_system', 'desc')->orderBy('name', 'asc')->get();
-        } elseif (!empty($context['is_super_admin']) || in_array($callerRole, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
+        } elseif (! empty($context['is_super_admin']) || in_array($callerRole, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
             // Organization Admin can assign staff roles within their tenant, excluding super_admin
-            $query->where('slug', '!=', 'super_admin');
-            if ($callerTenantId) {
-                $query->where(function ($q) use ($callerTenantId) {
-                    $q->where(function ($sysQ) {
-                        $sysQ->whereNull('tenant_id')->whereNull('company_id');
-                    })->orWhere('tenant_id', $callerTenantId)
-                      ->orWhere('company_id', $callerTenantId);
-                });
-            }
+            UserAuthorizationService::scopeVisibleRoles($query, $callerTenantId ? (int) $callerTenantId : null, false, true);
             $roles = $query->orderBy('name', 'asc')->get();
         } elseif (in_array($callerRole, ['outlet_manager', 'supervisor', 'store_manager'], true)) {
-            // Store Manager can only assign store staff roles
+            // Store Manager / Supervisor can only assign permitted store staff roles within their tenant
             $allowedStaff = ['cashier', 'supervisor', 'employee', 'user'];
-            $roles = $query->whereIn('slug', $allowedStaff)->orderBy('name', 'asc')->get();
+            UserAuthorizationService::scopeVisibleRoles($query, $callerTenantId ? (int) $callerTenantId : null, false, true);
+            $roles = $query->whereIn('slug', $allowedStaff)
+                ->orderBy('name', 'asc')
+                ->get();
         } else {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized.'], 403);
         }
@@ -425,13 +366,13 @@ class AdminController extends Controller
     {
         $currentUser = $request->user();
         $context = $this->resolveCallerContext($request);
-        if (!$context) {
+        if (! $context) {
             return response()->json(['status' => 'error', 'message' => 'Forbidden.'], 403);
         }
 
         $callerRole = $context['role'] ?? 'user';
         $callerTenantId = $context['tenant_id'] ?? $currentUser?->tenant_id;
-        $isPlatformSuperAdmin = !empty($context['is_platform_super_admin']);
+        $isPlatformSuperAdmin = ! empty($context['is_platform_super_admin']);
 
         if ($isPlatformSuperAdmin) {
             $query = DB::table('tenants')->orderBy('created_at', 'desc');
@@ -457,8 +398,9 @@ class AdminController extends Controller
             ]);
         }
 
-        if (!empty($context['is_super_admin']) || in_array($callerRole, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
+        if (! empty($context['is_super_admin']) || in_array($callerRole, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
             $tenant = $callerTenantId ? DB::table('tenants')->where('id', $callerTenantId)->first() : null;
+
             return response()->json([
                 'status' => 'success',
                 'data' => $tenant ? [$tenant] : [],
@@ -474,15 +416,27 @@ class AdminController extends Controller
      */
     public function auditLogs(Request $request)
     {
+        $request->validate([
+            'tenant_id' => ['nullable', 'integer', 'min:1'],
+        ]);
+
         $currentUser = $request->user();
         $context = $this->resolveCallerContext($request);
-        if (!$context) {
+        if (! $context) {
             return response()->json(['status' => 'error', 'message' => 'Forbidden.'], 403);
         }
 
         $callerRole = $context['role'] ?? 'user';
         $callerTenantId = $context['tenant_id'] ?? $currentUser?->tenant_id;
-        $isPlatformSuperAdmin = !empty($context['is_platform_super_admin']);
+        $isPlatformSuperAdmin = ! empty($context['is_platform_super_admin']);
+
+        if (! $isPlatformSuperAdmin && empty($callerTenantId)) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'TENANT_CONTEXT_REQUIRED',
+                'message' => 'A valid tenant context is required to view audit logs.',
+            ], 403);
+        }
 
         $query = DB::table('audit_logs as al')
             ->leftJoin('users as u', 'al.user_id', '=', 'u.id')
@@ -490,12 +444,12 @@ class AdminController extends Controller
 
         if ($isPlatformSuperAdmin) {
             if ($request->filled('tenant_id')) {
-                $query->where('al.tenant_id', $request->tenant_id);
+                $query->where('al.tenant_id', $request->integer('tenant_id'));
             }
-        } elseif (!empty($context['is_super_admin']) || in_array($callerRole, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
-            $query->where('al.tenant_id', $callerTenantId);
+        } elseif (! empty($context['is_super_admin']) || in_array($callerRole, UserAuthorizationService::ADMIN_ROLE_SLUGS, true)) {
+            $query->where('al.tenant_id', (int) $callerTenantId);
         } elseif (in_array($callerRole, ['outlet_manager', 'supervisor', 'store_manager'], true)) {
-            $query->where('al.tenant_id', $callerTenantId)->where('al.user_id', $currentUser->id);
+            $query->where('al.tenant_id', (int) $callerTenantId)->where('al.user_id', $currentUser->id);
         } else {
             return response()->json(['status' => 'error', 'message' => 'Forbidden.'], 403);
         }
@@ -514,4 +468,3 @@ class AdminController extends Controller
         ]);
     }
 }
-

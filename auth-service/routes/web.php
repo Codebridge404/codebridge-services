@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Auth\PasskeyController;
 use App\Http\Controllers\HealthController;
 use Illuminate\Support\Facades\Route;
 
@@ -35,16 +36,7 @@ Route::get('/.well-known/apple-app-site-association', function () {
     ], 200, ['Content-Type' => 'application/json']);
 });
 
-Route::get('/docs/api/passkey-test', function () {
-    abort_unless(app()->environment('local'), 404);
-
-    return response()->file(resource_path('passkey-test.html'));
-});
-
-Route::get('/docs/passkey-test', function () {
-    abort_unless(app()->environment('local'), 404);
-
-    return response()->file(resource_path('passkey-test.html'));
-});
-
-
+if (app()->environment(['local', 'testing'])) {
+    Route::get('/docs/api/passkey-test', [PasskeyController::class, 'testPage']);
+    Route::get('/docs/passkey-test', [PasskeyController::class, 'testPage']);
+}
