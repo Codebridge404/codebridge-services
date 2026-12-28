@@ -34,7 +34,7 @@ Schedule::command('backup:database-encrypted --destination=minio')->dailyAt('02:
 // SaaS Subscription Renewal & Trial Expiration Alerts
 Schedule::command('subscription:check-renewals')->dailyAt('08:00')->withoutOverlapping();
 Schedule::command('subscription:trial-rollover')->hourly()->withoutOverlapping();
-Schedule::command('billing:reconcile-subscriptions')->hourly()->withoutOverlapping();
+Schedule::command('billing:reconcile-subscriptions --grace-days=14')->hourly()->withoutOverlapping();
 
 // Horizon queue metrics snapshot for supervisor monitoring
 Schedule::command('horizon:snapshot')->everyFiveMinutes()->withoutOverlapping();

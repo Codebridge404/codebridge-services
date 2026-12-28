@@ -7,6 +7,7 @@
  */
 
 use App\Http\Controllers\Billing\PlatformBillingController;
+use App\Http\Controllers\System\SuperAdminPlatformController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -34,6 +35,7 @@ Route::middleware(['auth:sanctum', 'pos_scope', 'workspace', 'api_rate_limit:sta
 // Platform Billing Operations (Platform Billing Operators & Super Admin)
 Route::middleware(['auth:sanctum', 'pos_scope', 'platform_permission:platform.billing.manage', 'api_rate_limit:standard'])->prefix('super-admin/billing')->group(function () {
     Route::get('/providers', [PlatformBillingController::class, 'listProviders']);
+    Route::get('/payments', [SuperAdminPlatformController::class, 'listOrders']);
     Route::post('/payments/{uuid}/override', [PlatformBillingController::class, 'overridePayment']);
 });
 

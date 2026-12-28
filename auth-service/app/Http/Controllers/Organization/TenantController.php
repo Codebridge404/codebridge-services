@@ -28,7 +28,6 @@ use App\Services\TenantAccess;
 use App\Services\UserAuthorizationService;
 use App\Support\SchemaGuard;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
@@ -1398,7 +1397,7 @@ class TenantController extends Controller
             }
         }
 
-        Cache::forget(ModuleEntitlementService::TENANT_CACHE_PREFIX.$tenantId);
+        app(ModuleEntitlementService::class)->invalidateTenantCache($tenantId);
 
         return $finalModules;
     }
