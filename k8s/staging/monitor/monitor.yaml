@@ -34,6 +34,7 @@ spec:
     metadata:
       labels: {app: cb-monitor}
     spec:
+      hostNetwork: false
       automountServiceAccountToken: false
       nodeSelector: {kubernetes.io/os: linux}
       securityContext:
@@ -79,6 +80,8 @@ spec:
             - --collector.filesystem.mount-points-exclude=^/.+
             - --collector.stat
             - --collector.thermal_zone
+            - --collector.textfile
+            - --collector.textfile.directory=/textfile
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -88,9 +91,12 @@ spec:
             limits: {cpu: 200m, memory: 128Mi}
           volumeMounts:
             - {name: host, mountPath: /host, readOnly: true}
+            - {name: textfile, mountPath: /textfile, readOnly: true}
       volumes:
         - name: host
           hostPath: {path: /, type: Directory}
+        - name: textfile
+          hostPath: {path: /var/lib/node_exporter/textfile, type: DirectoryOrCreate}
         - name: data
           emptyDir: {sizeLimit: 1Gi}
         - name: config

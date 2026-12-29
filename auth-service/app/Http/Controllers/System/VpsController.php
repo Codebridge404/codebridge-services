@@ -16,7 +16,9 @@ final class VpsController
             return response()->json(['demo' => true, 'at' => now()->toIso8601String(), 'name' => 'cb-staging-01',
                 'os' => 'Ubuntu 24.04', 'cores' => 2, 'cpu' => random_int(17, 45), 'ram' => 43, 'disk' => 26,
                 'memory' => 8589934592, 'storage' => 107374182400, 'uptime' => 1280000,
-                'rx' => 420000, 'tx' => 98000, 'temp' => null], 200, $headers);
+                'rx' => 420000, 'tx' => 98000,
+                'rx_display' => $this->formatSpeed(420000), 'tx_display' => $this->formatSpeed(98000),
+                'temp' => null], 200, $headers);
         }
         $url = rtrim((string) config('vps.url'), '/');
         $node = (string) config('vps.instance');
@@ -49,8 +51,9 @@ final class VpsController
             'storage' => "node_filesystem_size_bytes{{$disk}}",
             'disk' => "100*(1-node_filesystem_avail_bytes{{$disk}}/node_filesystem_size_bytes{{$disk}})",
             'uptime' => "time()-node_boot_time_seconds{{$s}}",
-            'rx' => "sum(rate(node_network_receive_bytes_total{{$net}}[2m]))",
-            'tx' => "sum(rate(node_network_transmit_bytes_total{{$net}}[2m]))",
+            'rx' => "sum(rate(cb_host_network_receive_bytes_total{{$net}}[2m])) or sum(rate(node_network_receive_bytes_total{{$net}}[2m]))",
+            'tx' => "sum(rate(cb_host_network_transmit_bytes_total{{$net}}[2m])) or sum(rate(node_network_transmit_bytes_total{{$net}}[2m]))",
+            'net_fresh' => "max(cb_host_network_sample_timestamp_seconds{{$net}})",
             'temp' => "max(node_thermal_zone_temp{{$s},type=~\"x86_pkg_temp|cpu-thermal|cpu_thermal\"})",
             'fresh' => "timestamp(up{{$s}} == 1)",
         ];
@@ -84,9 +87,41 @@ final class VpsController
         if (abs(time() - ($values['fresh'] ?? 0)) > 90 || empty($values['name'])) {
             throw new \RuntimeException('Missing or stale node sample');
         }
+        if (array_key_exists('net_fresh', $values)) {
+            $netFresh = $values['net_fresh'];
+            if ($netFresh !== null && abs(time() - (float) $netFresh) > 90) {
+                if (array_key_exists('rx', $values)) {
+                    $values['rx'] = null;
+                }
+                if (array_key_exists('tx', $values)) {
+                    $values['tx'] = null;
+                }
+            }
+            unset($values['net_fresh']);
+        }
+        if (array_key_exists('rx', $values)) {
+            $values['rx'] = $values['rx'] !== null ? max(0.0, (float) $values['rx']) : null;
+            $values['rx_display'] = $this->formatSpeed($values['rx']);
+        }
+        if (array_key_exists('tx', $values)) {
+            $values['tx'] = $values['tx'] !== null ? max(0.0, (float) $values['tx']) : null;
+            $values['tx_display'] = $this->formatSpeed($values['tx']);
+        }
         $values['at'] = gmdate('c', (int) $values['fresh']);
         unset($values['fresh']);
 
         return ['demo' => false] + $values;
+    }
+
+    public function formatSpeed(?float $bytesPerSec): ?string
+    {
+        if ($bytesPerSec === null || ! is_finite($bytesPerSec) || $bytesPerSec < 0) {
+            return null;
+        }
+        if ($bytesPerSec >= 1048576) {
+            return number_format($bytesPerSec / 1048576, 2, '.', '').' MB/s';
+        }
+
+        return number_format($bytesPerSec / 1024, 2, '.', '').' KB/s';
     }
 }
