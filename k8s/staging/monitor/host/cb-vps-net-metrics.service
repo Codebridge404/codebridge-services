@@ -1,0 +1,19 @@
+[Unit]
+Description=CodeBridge VPS Host Network Metrics Collector (Node Exporter Textfile)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cb-vps-net-metrics.sh
+Environment=VPS_NET_IFACE=eth0
+Environment=VPS_TEXTFILE_DIR=/var/lib/node_exporter/textfile
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/node_exporter/textfile
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+LockPersonality=true
