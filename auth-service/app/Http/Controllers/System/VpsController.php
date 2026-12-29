@@ -76,7 +76,7 @@ final class VpsController
                 continue;
             }
             $values[$key] = match ($key) {
-                'name' => $labels['nodename'] ?? null,
+                'name' => config('vps.node_name') ?: ($labels['nodename'] ?? null),
                 'os' => $labels['pretty_name'] ?? $labels['name'] ?? null,
                 default => round((float) $value, 2),
             };

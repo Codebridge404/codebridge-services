@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 8s
+scrape_configs:
+  - job_name: node
+    static_configs:
+      - targets: ['127.0.0.1:9100']
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'node_(uname_info|os_info|cpu_seconds_total|memory_(MemTotal|MemAvailable)_bytes|filesystem_(size|avail)_bytes|boot_time_seconds|network_(receive|transmit)_bytes_total|thermal_zone_temp)'
+        action: keep
