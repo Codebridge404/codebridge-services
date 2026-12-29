@@ -1,0 +1,97 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cb-monitor
+spec:
+  podSelector:
+    matchLabels: {app: cb-monitor}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: auth-service}
+      ports: [{protocol: TCP, port: 9090}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cb-monitor
+spec:
+  type: ClusterIP
+  selector: {app: cb-monitor}
+  ports: [{port: 9090, targetPort: 9090, name: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cb-monitor
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: cb-monitor}
+  template:
+    metadata:
+      labels: {app: cb-monitor}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {kubernetes.io/os: linux}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: prometheus
+          image: quay.io/prometheus/prometheus:v3.13.7
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=6h
+            - --storage.tsdb.retention.size=256MB
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports: [{name: http, containerPort: 9090}]
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus, readOnly: true}
+            - {name: data, mountPath: /prometheus}
+        - name: node-exporter
+          image: quay.io/prometheus/node-exporter:v1.13.1
+          args:
+            - --web.listen-address=127.0.0.1:9100
+            - --path.rootfs=/host
+            - --path.procfs=/host/proc
+            - --path.sysfs=/host/sys
+            - --collector.disable-defaults
+            - --collector.uname
+            - --collector.os
+            - --collector.cpu
+            - --collector.meminfo
+            - --collector.filesystem
+            - --collector.filesystem.mount-points-exclude=^/.+
+            - --collector.stat
+            - --collector.thermal_zone
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          volumeMounts:
+            - {name: host, mountPath: /host, readOnly: true}
+      volumes:
+        - name: host
+          hostPath: {path: /, type: Directory}
+        - name: data
+          emptyDir: {sizeLimit: 1Gi}
+        - name: config
+          configMap: {name: cb-prometheus}
