@@ -19,7 +19,7 @@ class RestrictPosSession
         if ($isPos) {
             // POS sessions may identify the cashier, end the session, or authorize a supervisor PIN.
             // Administrative, workspace, and account-security APIs require full authentication.
-            $posLookup = $request->isMethod('GET') && in_array($request->path(), ['api/v1/customers', 'api/v1/outlets', 'api/v1/auth/authorize-context'], true);
+            $posLookup = $request->isMethod('GET') && in_array($request->path(), ['api/v1/customers', 'api/v1/outlets', 'api/v1/auth/authorize-context', 'api/v1/billing/entitlements'], true);
             $isAllowed = $posLookup || ($request->isMethod('GET') && $request->is('api/v1/auth/waitstaff/*/active')) || in_array($request->path(), [
                 'api/v1/me', 'api/v1/auth/logout', 'api/v1/auth/verify-pin',
             ], true);

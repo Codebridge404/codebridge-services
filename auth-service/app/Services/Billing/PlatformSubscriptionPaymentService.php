@@ -260,6 +260,22 @@ class PlatformSubscriptionPaymentService
                     }
                 }
 
+                // Prevent duplicate open pending payments for the same tenant & module (both initial checkout and renewals)
+                $hasPendingDuplicate = DB::table('tenant_subscriptions as ts')
+                    ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
+                    ->join('subscription_payments as sp', 'sp.tenant_subscription_id', '=', 'ts.id')
+                    ->where('ts.tenant_id', $tenant->id)
+                    ->where('ts.plan_type', 'module')
+                    ->whereIn('ts.status', ['pending', 'active', 'past_due', 'suspended'])
+                    ->where('se.module_id', $selectedModule)
+                    ->where('sp.status', 'pending')
+                    ->where(fn ($q) => $q->whereNull('sp.expires_at')->orWhere('sp.expires_at', '>', $now))
+                    ->exists();
+
+                if ($hasPendingDuplicate) {
+                    throw new \InvalidArgumentException('A pending checkout already exists for this module.');
+                }
+
                 // Renew/reactivate existing individual subscription for this module when plan_id & billing_cycle match
                 $existingModuleSub = DB::table('tenant_subscriptions as ts')
                     ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
@@ -277,21 +293,6 @@ class PlatformSubscriptionPaymentService
                     && strtolower((string) $existingModuleSub->billing_cycle) === strtolower($resolvedCycle)
                 ) {
                     $subId = (int) $existingModuleSub->id;
-                } else {
-                    $hasPendingDuplicate = DB::table('tenant_subscriptions as ts')
-                        ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
-                        ->join('subscription_payments as sp', 'sp.tenant_subscription_id', '=', 'ts.id')
-                        ->where('ts.tenant_id', $tenant->id)
-                        ->where('ts.plan_type', 'module')
-                        ->where('ts.status', 'pending')
-                        ->where('se.module_id', $selectedModule)
-                        ->where('sp.status', 'pending')
-                        ->where(fn ($q) => $q->whereNull('sp.expires_at')->orWhere('sp.expires_at', '>', $now))
-                        ->exists();
-
-                    if ($hasPendingDuplicate) {
-                        throw new \InvalidArgumentException('A pending checkout already exists for this module.');
-                    }
                 }
             } elseif ($planType === 'family') {
                 $hasPendingFamilyPayment = DB::table('tenant_subscriptions as ts')

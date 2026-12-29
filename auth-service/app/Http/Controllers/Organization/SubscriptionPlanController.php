@@ -30,57 +30,100 @@ class SubscriptionPlanController extends Controller
         }
         $rows = $query->get();
 
-        // Count each tenant once: prefer latest active tenant_subscriptions.plan_name, else first active plan matching client_tier
-        $tenants = DB::table('tenants')->select('id', 'client_tier')->get();
-        $latestSubsByTenant = DB::table('tenant_subscriptions')
-            ->where('status', 'active')
-            ->orderByDesc('created_at')
-            ->get()
-            ->unique('tenant_id')
-            ->keyBy('tenant_id');
-
-        $planCountMap = [];
+        // Map plans by ID, slug, name, and tier_code so active subscriptions always resolve accurately
+        $planCountSets = [];
+        $planBySlug = [];
         $planByName = [];
+        $planPriceById = [];
+        $planIsActiveById = [];
         $firstPlanByTier = [];
 
         foreach ($rows as $row) {
+            $planId = (int) $row->id;
             $features = json_decode((string) $row->features_json, true) ?: [];
             $tierCode = (string) ($features['tier_code'] ?? $row->slug);
-            $planByName[strtolower((string) $row->name)] = (int) $row->id;
+            $planBySlug[strtolower((string) $row->slug)] = $planId;
+            $planByName[strtolower((string) $row->name)] = $planId;
+            $planPriceById[$planId] = (float) $row->price;
+            $planIsActiveById[$planId] = (bool) $row->is_active;
             if ($row->is_active && ! isset($firstPlanByTier[$tierCode])) {
-                $firstPlanByTier[$tierCode] = (int) $row->id;
+                $firstPlanByTier[$tierCode] = $planId;
             }
-            $planCountMap[(int) $row->id] = 0;
+            $planCountSets[$planId] = [];
         }
 
-        foreach ($tenants as $tenant) {
-            $sub = $latestSubsByTenant->get($tenant->id);
-            $matchedPlanId = null;
-            if ($sub && ! empty($sub->plan_name)) {
-                $matchedPlanId = $planByName[strtolower((string) $sub->plan_name)] ?? null;
-            }
-            if (! $matchedPlanId && ! empty($tenant->client_tier)) {
-                $matchedPlanId = $firstPlanByTier[$tenant->client_tier] ?? null;
-            }
-            if ($matchedPlanId !== null && isset($planCountMap[$matchedPlanId])) {
-                $planCountMap[$matchedPlanId]++;
-            }
-        }
+        $tenants = DB::table('tenants')->select('id', 'client_tier')->get();
+        $validTenantIds = $tenants->pluck('id')->map(fn ($id) => (int) $id)->flip();
+        $tenantsWithAnySub = DB::table('tenant_subscriptions')
+            ->distinct()
+            ->pluck('tenant_id')
+            ->map(fn ($id) => (int) $id)
+            ->flip();
+        $activeSubs = DB::table('tenant_subscriptions')
+            ->whereIn('status', ['active', 'past_due'])
+            ->orderByDesc('id')
+            ->get();
 
-        $totalSubscribers = 0;
+        $subscribedTenantIds = [];
         $estimatedMrr = 0.0;
 
-        $plans = $rows->map(function ($row) use ($planCountMap, &$totalSubscribers, &$estimatedMrr) {
+        foreach ($activeSubs as $sub) {
+            $tenantId = (int) $sub->tenant_id;
+            if (! isset($validTenantIds[$tenantId])) {
+                continue;
+            }
+
+            $matchedPlanId = null;
+            if (! empty($sub->plan_id) && isset($planCountSets[(int) $sub->plan_id])) {
+                $matchedPlanId = (int) $sub->plan_id;
+            } elseif (! empty($sub->plan_name)) {
+                $key = strtolower((string) $sub->plan_name);
+                $matchedPlanId = $planBySlug[$key] ?? $planByName[$key] ?? null;
+            }
+
+            if ($matchedPlanId === null) {
+                continue;
+            }
+
+            $planCountSets[$matchedPlanId][$tenantId] = true;
+
+            if ($planIsActiveById[$matchedPlanId] ?? false) {
+                $subscribedTenantIds[$tenantId] = true;
+                $subPrice = $sub->price !== null ? (float) $sub->price : ($planPriceById[$matchedPlanId] ?? 0.0);
+                $cycle = strtolower((string) ($sub->billing_cycle ?? 'monthly'));
+                $monthlyEquivalent = match ($cycle) {
+                    'annual', 'yearly' => $subPrice / 12,
+                    'quarterly' => $subPrice / 3,
+                    default => $subPrice,
+                };
+                $estimatedMrr += $monthlyEquivalent;
+            }
+        }
+
+        // Legacy fallback ONLY for tenants with zero tenant_subscriptions contract history
+        foreach ($tenants as $tenant) {
+            $tenantId = (int) $tenant->id;
+            if (isset($tenantsWithAnySub[$tenantId]) || empty($tenant->client_tier)) {
+                continue;
+            }
+            $matchedPlanId = $firstPlanByTier[$tenant->client_tier] ?? null;
+            if ($matchedPlanId !== null && isset($planCountSets[$matchedPlanId])) {
+                $planCountSets[$matchedPlanId][$tenantId] = true;
+                if ($planIsActiveById[$matchedPlanId] ?? false) {
+                    $subscribedTenantIds[$tenantId] = true;
+                    $estimatedMrr += ($planPriceById[$matchedPlanId] ?? 0.0);
+                }
+            }
+        }
+
+        $totalSubscribers = count($subscribedTenantIds);
+
+        $plans = $rows->map(function ($row) use ($planCountSets) {
             $features = json_decode((string) $row->features_json, true) ?: [];
             $tierCode = (string) ($features['tier_code'] ?? $row->slug);
-            $activeTenants = (int) ($planCountMap[(int) $row->id] ?? 0);
+            $activeTenants = count($planCountSets[(int) $row->id] ?? []);
             $priceMonthly = (float) $row->price;
             $priceAnnual = (float) ($features['price_annual'] ?? ($priceMonthly * 10));
-
-            if ($row->is_active) {
-                $totalSubscribers += $activeTenants;
-                $estimatedMrr += ($activeTenants * $priceMonthly);
-            }
 
             return [
                 'id' => (int) $row->id,
@@ -160,10 +203,10 @@ class SubscriptionPlanController extends Controller
         }
     }
 
-    protected function validateModuleKeysForPlanType(?string $planType, array $moduleKeys): array
+    protected function validateModuleKeysForPlanType(?string $planType, array $moduleKeys, bool $isActive = true): array
     {
         $normalized = array_values(array_unique(array_map('strval', $moduleKeys)));
-        if ($planType !== 'module' || empty($normalized) || ! Schema::hasTable('platform_modules')) {
+        if ($planType !== 'module' || ! Schema::hasTable('platform_modules')) {
             return $normalized;
         }
 
@@ -173,6 +216,16 @@ class SubscriptionPlanController extends Controller
             ->pluck('id')
             ->map(fn ($id) => (string) $id)
             ->all();
+
+        if (empty($normalized)) {
+            if ($isActive && ! empty($activePaid)) {
+                throw ValidationException::withMessages([
+                    'module_keys' => 'An active individual module plan must include at least one active paid business module.',
+                ]);
+            }
+
+            return $normalized;
+        }
 
         foreach ($normalized as $key) {
             if (! in_array($key, $activePaid, true)) {
@@ -279,8 +332,16 @@ class SubscriptionPlanController extends Controller
 
         $priceMonthly = (float) $validated['priceMonthly'];
         $priceAnnual = (float) ($validated['priceAnnual'] ?? ($priceMonthly * 10));
-        $planType = $validated['plan_type'] ?? null;
-        $moduleKeys = $this->validateModuleKeysForPlanType($planType, $validated['module_keys'] ?? []);
+        $isActive = (bool) ($validated['is_active'] ?? true);
+        $rawModuleKeys = $validated['module_keys'] ?? [];
+        if (array_key_exists('plan_type', $validated)) {
+            $planType = $validated['plan_type'];
+        } elseif ($isActive && $priceMonthly > 0) {
+            $planType = count($rawModuleKeys) === 1 ? 'module' : 'family';
+        } else {
+            $planType = null;
+        }
+        $moduleKeys = $this->validateModuleKeysForPlanType($planType, $rawModuleKeys, $isActive);
 
         $id = DB::transaction(function () use ($validated, $slug, $priceMonthly, $priceAnnual, $planType, $moduleKeys) {
             $planId = DB::table('subscription_plans')->insertGetId([
@@ -364,10 +425,13 @@ class SubscriptionPlanController extends Controller
             $features['modules_included'] = $validated['modulesIncluded'] ?? [];
         }
         $resolvedPlanType = array_key_exists('plan_type', $validated) ? $validated['plan_type'] : ($plan->plan_type ?? null);
+        $resolvedIsActive = array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : (bool) $plan->is_active;
         $shouldSyncPivot = array_key_exists('module_keys', $validated);
-        $moduleKeys = [];
+        $effectiveModuleKeys = $shouldSyncPivot
+            ? ($validated['module_keys'] ?? [])
+            : array_values($features['module_keys'] ?? []);
+        $moduleKeys = $this->validateModuleKeysForPlanType($resolvedPlanType, $effectiveModuleKeys, $resolvedIsActive);
         if ($shouldSyncPivot) {
-            $moduleKeys = $this->validateModuleKeysForPlanType($resolvedPlanType, $validated['module_keys'] ?? []);
             $features['module_keys'] = $moduleKeys;
         }
 

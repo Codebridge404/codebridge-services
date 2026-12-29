@@ -133,6 +133,7 @@ Route::prefix('super-admin')->group(function () {
     // Infrastructure Telemetry & Diagnostics Read (DevOps + Super Admin)
     Route::middleware('platform_permission:platform.telemetry.view|platform.infra.manage')->group(function () {
         Route::get('/infrastructure/telemetry', [TelemetryController::class, 'index']);
+        Route::get('/infrastructure/server', \App\Http\Controllers\System\VpsController::class);
         Route::get('/infrastructure/storage', [TelemetryController::class, 'storageConfig']);
         Route::get('/infrastructure/queues', [QueueMonitorController::class, 'index']);
         Route::get('/infrastructure/backups', [SuperAdminPlatformController::class, 'listBackups']);

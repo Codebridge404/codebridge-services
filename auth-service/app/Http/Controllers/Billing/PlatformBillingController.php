@@ -92,21 +92,44 @@ class PlatformBillingController extends Controller
         $outletsUsed = Schema::hasTable('outlets')
             ? (int) DB::table('outlets')->where('tenant_id', (int) $tenantId)->count()
             : 0;
-        $staffUsed = Schema::hasTable('users')
-            ? (int) DB::table('users')->where('tenant_id', (int) $tenantId)->where('is_active', true)->count()
-            : 0;
+        $staffUsed = 0;
+        if (Schema::hasTable('tenant_users')) {
+            $staffUsed = (int) DB::table('tenant_users')
+                ->where('tenant_id', (int) $tenantId)
+                ->where('status', 'active')
+                ->count();
+        } elseif (Schema::hasTable('users') && Schema::hasColumn('users', 'tenant_id')) {
+            $staffUsed = (int) DB::table('users')
+                ->where('tenant_id', (int) $tenantId)
+                ->where('is_active', true)
+                ->count();
+        }
         $enabledModulesCount = Schema::hasTable('tenant_modules')
             ? (int) DB::table('tenant_modules')->where('tenant_id', (int) $tenantId)->where('is_active', true)->count()
             : 0;
 
+        $effectiveSubscription = DB::table('tenant_subscriptions')
+            ->where('tenant_id', (int) $tenantId)
+            ->whereIn('status', ['active', 'past_due'])
+            ->orderByDesc('id')
+            ->first();
+
         $usage = [
             'outlets_used' => $outletsUsed,
-            'max_outlets' => (int) ($subscription->max_outlets ?? $tenant?->max_outlets ?? 1),
+            'max_outlets' => (int) ($tenant?->max_outlets ?? $effectiveSubscription?->max_outlets ?? 1),
             'staff_used' => $staffUsed,
-            'max_staff' => (int) ($subscription->max_users ?? $tenant?->max_users ?? 5),
-            'max_registers' => (int) ($subscription->max_registers ?? $tenant?->max_registers ?? 2),
+            'max_staff' => (int) ($tenant?->max_users ?? $effectiveSubscription?->max_users ?? 5),
+            'max_registers' => (int) ($tenant?->max_registers ?? $effectiveSubscription?->max_registers ?? 2),
             'enabled_modules_count' => $enabledModulesCount,
         ];
+
+        $pendingLimits = ($subscription && ($subscription->status ?? null) === 'pending')
+            ? [
+                'max_outlets' => (int) ($subscription->max_outlets ?? $usage['max_outlets']),
+                'max_staff' => (int) ($subscription->max_users ?? $usage['max_staff']),
+                'max_registers' => (int) ($subscription->max_registers ?? $usage['max_registers']),
+            ]
+            : null;
 
         $subscriptions = $this->currentSubscriptions((int) $tenantId);
 
@@ -119,6 +142,28 @@ class PlatformBillingController extends Controller
                 'payments' => $payments,
                 'billing_events' => $events,
                 'usage' => $usage,
+                'pending_limits' => $pendingLimits,
+            ],
+        ]);
+    }
+
+    /**
+     * Staff-accessible module entitlement matrix without financial/payment history.
+     * GET /api/v1/billing/entitlements
+     */
+    public function showEntitlements(Request $request): JsonResponse
+    {
+        $tenantId = $this->getTenantId($request);
+        if (! $tenantId) {
+            return response()->json(['success' => false, 'message' => 'Tenant context is required.'], 422);
+        }
+
+        $subscriptions = $this->currentSubscriptions((int) $tenantId);
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'module_access' => $this->moduleAccessMatrix((int) $tenantId, $subscriptions),
             ],
         ]);
     }
