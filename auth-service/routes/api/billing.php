@@ -22,6 +22,8 @@ Route::post('/billing/webhooks/{providerUuid}', [PlatformBillingController::clas
 
 // Authenticated Tenant Billing Routes
 Route::middleware(['auth:sanctum', 'pos_scope', 'workspace', 'api_rate_limit:standard'])->prefix('billing')->group(function () {
+    // Staff-accessible module entitlement check (no financial/payment history exposed)
+    Route::get('/entitlements', [PlatformBillingController::class, 'showEntitlements']);
     Route::get('/providers', [PlatformBillingController::class, 'listTenantProviders'])
         ->middleware('role:super_admin,organization,admin,accountant');
     Route::get('/subscription', [PlatformBillingController::class, 'showSubscription'])
