@@ -22,3 +22,7 @@ resources:
   - ingress.yaml
   - phpmyadmin.yaml
   - db-backup-cronjob.yaml
+  - monitor
+
+patches:
+  - path: monitor/auth-patch.yaml

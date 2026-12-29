@@ -16,7 +16,7 @@ spec:
             - name: VPS_NODE_INSTANCE
               value: "127.0.0.1:9100"
             - name: VPS_ADMIN_IDS
-              value: ""
+              value: "19"
             - name: VPS_NODE_NAME
               valueFrom:
                 fieldRef:
