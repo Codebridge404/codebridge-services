@@ -84,6 +84,9 @@ Route::middleware('auth_throttle:10,1')->group(function () {
 Route::middleware(['auth:sanctum', 'pos_scope'])->group(function () {
     require __DIR__.'/sessions.php';
     Route::get('/auth/authorize-context', [AuthController::class, 'authorizeContext']);
+    Route::get('/auth/organizations', [AuthController::class, 'organizations']);
+    Route::post('/auth/switch-organization', [AuthController::class, 'switchOrganization'])
+        ->middleware('throttle:30,1');
     Route::get('/me', [AuthController::class, 'me']);
     Route::patch('/me/language', [AuthController::class, 'updateLanguagePreference']);
     Route::match(['put', 'post'], '/auth/profile', [AuthController::class, 'update']);

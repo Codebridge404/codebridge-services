@@ -40,6 +40,7 @@ use App\Services\ModuleEntitlementService;
 use App\Services\PinService;
 use App\Services\SharedSecurityStateService;
 use App\Services\TwoFactorService;
+use App\Services\UserAuthorizationService;
 use App\Support\SchemaGuard;
 use Dedoc\Scramble\Attributes\Response as OpenApiResponse;
 use Illuminate\Http\Request;
@@ -1838,7 +1839,7 @@ class AuthController extends Controller
         if ($rawRequestedTenant !== null && $rawRequestedTenant !== '') {
             $trimmedTenant = trim((string) $rawRequestedTenant);
             if ($trimmedTenant === 'all') {
-                if (! \App\Services\UserAuthorizationService::hasPlatformSuperAdminRole($user)) {
+                if (! UserAuthorizationService::hasPlatformSuperAdminRole($user)) {
                     $recordDenied('Non-super-admin requested cross-tenant wildcard scope', 403);
 
                     return response()->json([
@@ -1864,7 +1865,7 @@ class AuthController extends Controller
         }
 
         $claimTenantId = $request->attributes->get('jwt_tenant_id');
-        $context = \App\Services\UserAuthorizationService::resolveAuthorizationContext(
+        $context = UserAuthorizationService::resolveAuthorizationContext(
             $user,
             $requestedTenantId,
             is_numeric($claimTenantId) ? (int) $claimTenantId : null,
@@ -1938,6 +1939,194 @@ class AuthController extends Controller
         return $this->successResponse(
 
             extra: [
+                'user' => new UserResource($user),
+            ]
+        );
+    }
+
+    /**
+     * List all active organizations the authenticated user belongs to.
+     * GET /api/v1/auth/organizations
+     */
+    public function organizations(Request $request)
+    {
+        $user = $request->user();
+        if (! $user) {
+            return $this->unauthorizedResponse();
+        }
+
+        $memberships = DB::table('tenant_users as tu')
+            ->join('tenants as t', 't.id', '=', 'tu.tenant_id')
+            ->where('tu.user_id', $user->id)
+            ->where('tu.status', 'active')
+            ->where(function ($q) {
+                $q->whereNull('t.status')
+                    ->orWhereNotIn('t.status', ['suspended', 'deleted']);
+            })
+            ->select([
+                't.id',
+                't.uuid',
+                't.name',
+                't.slug',
+                't.logo_url',
+                't.status as tenant_status',
+                'tu.status as membership_status',
+            ])
+            ->orderBy('t.name')
+            ->get();
+
+        $tenantIds = $memberships->pluck('id')->all();
+        $rolesByTenant = [];
+        if (! empty($tenantIds)) {
+            $roleRows = DB::table('user_roles as ur')
+                ->join('roles as r', 'r.id', '=', 'ur.role_id')
+                ->where('ur.user_id', $user->id)
+                ->where('ur.is_active', true)
+                ->whereIn('ur.tenant_id', $tenantIds)
+                ->select(['ur.tenant_id', 'r.slug', 'r.name'])
+                ->get();
+
+            foreach ($roleRows as $row) {
+                $tid = (int) $row->tenant_id;
+                $rolesByTenant[$tid][] = ['slug' => $row->slug, 'name' => $row->name];
+            }
+        }
+
+        $activeTenantId = $user->tenant_id ? (int) $user->tenant_id : null;
+
+        $data = $memberships->map(function ($m) use ($rolesByTenant, $activeTenantId) {
+            $tid = (int) $m->id;
+            $roleEntries = $rolesByTenant[$tid] ?? [];
+            $sortedSlugs = UserAuthorizationService::sortRoleSlugs(array_column($roleEntries, 'slug'));
+            $primarySlug = $sortedSlugs[0] ?? 'employee';
+            $primaryName = collect($roleEntries)->firstWhere('slug', $primarySlug)['name'] ?? ucfirst(str_replace('_', ' ', $primarySlug));
+
+            return [
+                'id' => $tid,
+                'uuid' => $m->uuid ?? null,
+                'name' => $m->name,
+                'slug' => $m->slug ?? null,
+                'logo_url' => $m->logo_url ?? null,
+                'role_slug' => $primarySlug,
+                'role_name' => $primaryName,
+                'is_active' => $activeTenantId !== null && $tid === $activeTenantId,
+            ];
+        })->values()->all();
+
+        return $this->successResponse(
+            data: $data,
+            extra: [
+                'active_tenant_id' => $activeTenantId,
+            ]
+        );
+    }
+
+    /**
+     * Switch the authenticated user's active organization context and issue a tenant-scoped JWT.
+     * POST /api/v1/auth/switch-organization
+     */
+    public function switchOrganization(Request $request)
+    {
+        $user = $request->user();
+        if (! $user) {
+            return $this->unauthorizedResponse();
+        }
+
+        $validated = $request->validate([
+            'tenant_id' => ['required', 'integer', 'exists:tenants,id'],
+        ]);
+
+        $targetTenantId = (int) $validated['tenant_id'];
+        $isSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($user);
+
+        if (! $isSuperAdmin) {
+            $hasMembership = DB::table('tenant_users')
+                ->where('user_id', $user->id)
+                ->where('tenant_id', $targetTenantId)
+                ->where('status', 'active')
+                ->exists();
+
+            if (! $hasMembership) {
+                return $this->forbiddenResponse('You do not have active membership in the requested organization.');
+            }
+        }
+
+        $tenant = DB::table('tenants')->where('id', $targetTenantId)->first();
+        if (! $tenant || in_array(strtolower((string) ($tenant->status ?? '')), ['suspended', 'deleted'], true)) {
+            return $this->errorResponse('The selected organization is unavailable.', 422);
+        }
+
+        $user->requestTenantId = $targetTenantId;
+        $user->pendingTenantId = $targetTenantId;
+        $user->unsetRelation('roles');
+
+        $client = $request->attributes->get('api_client');
+        if (! $client) {
+            $clientKey = $request->header('X-Client-Key') ?? $request->header('X-App-Key') ?? $request->input('client_key');
+            if ($clientKey) {
+                $client = ApiClient::where('client_key', $clientKey)->active()->first();
+            }
+            if (! $client) {
+                $client = ApiClient::where('client_key', 'client_web_admin_cb2026')->first() ?? ApiClient::first();
+            }
+            if (! $client) {
+                $client = ApiClient::create([
+                    'name' => 'Default Platform Client',
+                    'client_key' => 'client_web_admin_cb2026',
+                    'client_type' => 'first_party',
+                    'is_active' => true,
+                ]);
+            }
+        }
+
+        $sessionPermissions = method_exists($user, 'getAllPermissions')
+            ? $user->getAllPermissions()->pluck('name')->values()->toArray()
+            : [];
+
+        /** @var DeviceSessionService $deviceSessionService */
+        $deviceSessionService = app(DeviceSessionService::class);
+        $sessionBundle = $deviceSessionService->createAuthenticatedSession(
+            user: $user,
+            client: $client,
+            request: $request,
+            tenantId: $targetTenantId,
+            permissions: $sessionPermissions,
+            amr: ['pwd'],
+            createPat: true
+        );
+
+        /** @var JwtService $jwtService */
+        $jwtService = app(JwtService::class);
+
+        $user->tenant_name = $tenant->name;
+        $user->company_name = $tenant->name;
+        $user->tenant_logo_url = $tenant->logo_url ?? null;
+        $user->logo_url = $tenant->logo_url ?? null;
+
+        $this->recordAuditLog(
+            action: 'auth.switch_organization',
+            module: 'auth',
+            entityType: 'tenant',
+            entityId: (string) $targetTenantId,
+            details: "User {$user->email} switched active organization to {$tenant->name}",
+            userId: $user->id,
+            userName: $user->name,
+            tenantId: $targetTenantId
+        );
+
+        return $this->successResponse(
+            message: 'Switched organization successfully.',
+            headers: [
+                'Cache-Control' => 'no-store',
+                'Pragma' => 'no-cache',
+            ],
+            extra: [
+                'access_token' => $sessionBundle['access_token'],
+                'refresh_token' => $sessionBundle['refresh_token'],
+                'session_id' => $sessionBundle['session']->uuid,
+                'session_uuid' => $sessionBundle['session']->uuid,
+                'token_type' => 'Bearer',
+                'expires_in' => $jwtService->getTtlSeconds(),
                 'user' => new UserResource($user),
             ]
         );

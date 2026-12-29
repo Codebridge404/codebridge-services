@@ -52,6 +52,8 @@ class UserAuthorizationService
         'supervisor' => 17,
         'store_manager' => 18,
         'accountant' => 19,
+        'hr_manager' => 19,
+        'crm_manager' => 19,
         'inventory_clerk' => 20,
         'cashier' => 21,
         'meeting_organizer' => 22,

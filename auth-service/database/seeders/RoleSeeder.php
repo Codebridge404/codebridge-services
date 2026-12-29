@@ -8,9 +8,13 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 /**
+ * Author: Antigravity Team
+ * Date: 2026-12-29
+ * Task: All-Module Department Roles & Dual-Hat Governance (add hr_manager, crm_manager)
+ *
  * [BD-0091] System & Organization Roles Seeder.
  * Seeds standard 3-tier hierarchy roles (Super Admin, Organization, Employees)
- * and default job function sub-roles for Enterprise Multi-Tenant POS.
+ * and default job function sub-roles across all Enterprise ERP modules.
  */
 class RoleSeeder extends Seeder
 {
@@ -93,6 +97,20 @@ class RoleSeeder extends Seeder
                 'is_system' => true,
             ],
             [
+                'name' => 'HR Manager',
+                'slug' => 'hr_manager',
+                'parent_role' => 'employee',
+                'description' => 'Human Resources Manager overseeing employee directory, departments, attendance, leave approvals, payroll, and HR documents.',
+                'is_system' => true,
+            ],
+            [
+                'name' => 'CRM & Sales Manager',
+                'slug' => 'crm_manager',
+                'parent_role' => 'employee',
+                'description' => 'CRM & Sales Manager overseeing leads, deals pipeline, customer loyalty tiers, gift cards, and store credits.',
+                'is_system' => true,
+            ],
+            [
                 'name' => 'Employee',
                 'slug' => 'employee',
                 'parent_role' => 'employee',
@@ -119,7 +137,7 @@ class RoleSeeder extends Seeder
                 $payload['is_active'] = true;
             }
 
-            if (!$existing) {
+            if (! $existing) {
                 $payload['created_at'] = now();
                 if ($hasUuidCol) {
                     $payload['uuid'] = (string) Str::uuid();
@@ -135,4 +153,3 @@ class RoleSeeder extends Seeder
         }
     }
 }
-

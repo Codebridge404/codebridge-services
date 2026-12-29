@@ -33,11 +33,27 @@ class RoleAndPermissionSeeder extends Seeder
             'HRM' => [
                 'hrm.employees.view' => 'View employee profiles and organization structure',
                 'hrm.employees.manage' => 'Create, edit, and assign employee PIN codes & departments',
+                'hrm.payroll.manage' => 'Calculate, review, and post monthly payroll runs',
+                'hrm.leaves.approve' => 'Approve or reject employee leave requests',
+                'hrm.attendance.manage' => 'Manage attendance logs, shift rosters, and QR kiosks',
+                'hrm.documents.manage' => 'Manage HR contracts, policies, and employee documents vault',
+                'hrm.reports.view' => 'View statutory HR, NSSF, and ToS compliance reports',
+                'hrm.settings.manage' => 'Configure HR policies, holidays, and payroll rules',
+            ],
+            'CRM' => [
+                'crm.view' => 'View CRM leads, deals, and customer loyalty profiles',
+                'crm.leads.manage' => 'Create, assign, and qualify CRM leads and activities',
+                'crm.deals.manage' => 'Manage sales pipeline deals and stage conversions',
+                'crm.loyalty.manage' => 'Manage customer loyalty tiers, gift cards, and store credit',
             ],
             'Finance' => [
                 'finance.reconciliation' => 'Perform daily ABA Bakong settlement reconciliation',
                 'finance.expenses' => 'Create and review company expense and income ledgers',
                 'finance.bank_accounts' => 'Manage company bank accounts and settlement targets',
+                'finance.journals' => 'Post and reverse double-entry general ledger journal vouchers',
+                'finance.invoices' => 'Create, issue, and record payments on customer AR invoices',
+                'finance.bills' => 'Record and pay vendor AP bills and cost allocations',
+                'finance.coa' => 'Manage Chart of Accounts and fixed asset registries',
             ],
             'Meetings' => [
                 'meetings.view' => 'View workspace calendar and scheduled meetings',
@@ -134,9 +150,36 @@ class RoleAndPermissionSeeder extends Seeder
                 'name' => 'Finance Accountant',
                 'slug' => 'accountant',
                 'parent_role' => 'employee',
-                'description' => 'Finance Specialist performing daily Bakong settlement reconciliation, expense ledgers, and margin analytics.',
+                'description' => 'Finance Specialist performing daily Bakong settlement reconciliation, GL journals, AR/AP, and margin analytics.',
                 'is_system' => true,
-                'permissions' => ['finance.reconciliation', 'finance.expenses', 'finance.bank_accounts', 'reports.sales', 'reports.financial'],
+                'permissions' => [
+                    'finance.reconciliation', 'finance.expenses', 'finance.bank_accounts',
+                    'finance.journals', 'finance.invoices', 'finance.bills', 'finance.coa',
+                    'reports.sales', 'reports.financial',
+                ],
+            ],
+            [
+                'name' => 'HR Manager',
+                'slug' => 'hr_manager',
+                'parent_role' => 'employee',
+                'description' => 'Human Resources Manager overseeing employee directory, departments, attendance, leave approvals, payroll, and HR documents.',
+                'is_system' => true,
+                'permissions' => [
+                    'hrm.employees.view', 'hrm.employees.manage', 'hrm.payroll.manage',
+                    'hrm.leaves.approve', 'hrm.attendance.manage', 'hrm.documents.manage',
+                    'hrm.reports.view', 'hrm.settings.manage', 'meetings.view',
+                ],
+            ],
+            [
+                'name' => 'CRM & Sales Manager',
+                'slug' => 'crm_manager',
+                'parent_role' => 'employee',
+                'description' => 'CRM & Sales Manager overseeing leads, deals pipeline, customer loyalty tiers, gift cards, and store credits.',
+                'is_system' => true,
+                'permissions' => [
+                    'crm.view', 'crm.leads.manage', 'crm.deals.manage', 'crm.loyalty.manage',
+                    'reports.sales', 'meetings.view',
+                ],
             ],
             [
                 'name' => 'Meeting Coordinator',
@@ -182,7 +225,7 @@ class RoleAndPermissionSeeder extends Seeder
                 $insertData['parent_role'] = $roleInfo['parent_role'];
             }
 
-            if (!$existingRole) {
+            if (! $existingRole) {
                 $insertData['company_id'] = null;
                 $insertData['created_at'] = now();
                 $roleId = DB::table('roles')->insertGetId($insertData);
@@ -206,7 +249,7 @@ class RoleAndPermissionSeeder extends Seeder
         // 3. Reconcile Existing Users to 3 Parent Roles & map their role_id
         $roleRecordMap = DB::table('roles')->pluck('id', 'slug')->toArray();
 
-        if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'role')) {
+        if (Schema::hasColumn('users', 'role')) {
             // Map Admin/Owner users to parent role 'organization'
             $orgRoleId = $roleRecordMap['organization'] ?? ($roleRecordMap['admin'] ?? null);
             DB::table('users')->whereIn('role', ['admin', 'administrator', 'owner'])->update([
@@ -215,7 +258,7 @@ class RoleAndPermissionSeeder extends Seeder
             ]);
 
             // Map Staff users to parent role 'employee' and attach sub-role ID
-            $staffSubRoles = ['cashier', 'inventory_clerk', 'accountant', 'meeting_organizer', 'outlet_manager', 'supervisor', 'user', 'customer'];
+            $staffSubRoles = ['cashier', 'inventory_clerk', 'accountant', 'hr_manager', 'crm_manager', 'meeting_organizer', 'outlet_manager', 'supervisor', 'user', 'customer'];
             foreach ($staffSubRoles as $subSlug) {
                 $matchedRoleId = $roleRecordMap[$subSlug] ?? ($roleRecordMap['employee'] ?? null);
                 DB::table('users')->where('role', $subSlug)->update([

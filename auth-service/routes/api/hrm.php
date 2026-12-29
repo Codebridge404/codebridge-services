@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Route;
 
 Route::prefix('hrm')->group(function () {
     // Employee Self-Service (ESS) — strictly scoped to authenticated employee's own records
-    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin,outlet_manager,supervisor,accountant,inventory_clerk,cashier,employee,meeting_organizer')->group(function () {
+    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin,outlet_manager,supervisor,accountant,hr_manager,crm_manager,inventory_clerk,cashier,employee,meeting_organizer,platform_ops,platform_billing,platform_support,platform_devops,platform_auditor')->group(function () {
         Route::get('/me/profile', [HrmEssAndReviewController::class, 'myProfile']);
         Route::get('/me/payslips', [HrmEssAndReviewController::class, 'myPayslips']);
         Route::get('/me/payslips/{id}/html', [HrmEssAndReviewController::class, 'myPayslipHtml'])->whereNumber('id');
@@ -29,7 +29,7 @@ Route::prefix('hrm')->group(function () {
     });
 
     // HR Managers, Admins & Outlet Managers
-    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin,outlet_manager,supervisor,accountant')->group(function () {
+    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin,hr_manager,outlet_manager,supervisor,accountant')->group(function () {
         // Phase 1: Settings, Holidays, Leaves
         Route::get('/settings', [HrmPolicyHolidayLeaveController::class, 'getSettings']);
         Route::get('/leaves', [HrmPolicyHolidayLeaveController::class, 'listLeaves']);
@@ -58,7 +58,7 @@ Route::prefix('hrm')->group(function () {
     });
 
     // HR Operations Mutations (Leaves, Schedules, Documents, Advances, Draft Payroll, Reviews)
-    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin,outlet_manager,accountant')->group(function () {
+    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin,hr_manager,outlet_manager,accountant')->group(function () {
         Route::patch('/leaves/{id}/approve', [HrmPolicyHolidayLeaveController::class, 'approveLeave'])->whereNumber('id');
         Route::patch('/leaves/{id}/reject', [HrmPolicyHolidayLeaveController::class, 'rejectLeave'])->whereNumber('id');
 
@@ -82,8 +82,8 @@ Route::prefix('hrm')->group(function () {
         Route::post('/alerts/dispatch-expiring', [HrmEssAndReviewController::class, 'dispatchExpiringAlerts']);
     });
 
-    // High-Privilege Org Admin / Owner Only Mutations (Settings, Holidays, Payroll Approve/Post, Provision, Offboard)
-    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin')->group(function () {
+    // High-Privilege Org Admin / HR Manager Mutations (Settings, Holidays, Payroll Approve/Post, Provision, Offboard)
+    Route::middleware('role:super_admin,organization,organization_owner,owner,admin,tenant_admin,hr_manager')->group(function () {
         Route::put('/settings', [HrmPolicyHolidayLeaveController::class, 'updateSettings']);
         Route::post('/holidays', [HrmPolicyHolidayLeaveController::class, 'storeHoliday']);
         Route::post('/holidays/import-preset', [HrmPolicyHolidayLeaveController::class, 'importHolidayPreset']);

@@ -19,11 +19,11 @@ use Illuminate\Support\Facades\Route;
 */
 Route::get('/outlets', [OutletController::class, 'index']);
 Route::get('/departments', [DepartmentController::class, 'index'])
-    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,outlet_manager,supervisor,employee,meeting_organizer');
+    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,hr_manager,crm_manager,outlet_manager,supervisor,employee,meeting_organizer,super_admin');
 Route::get('/suppliers', [SupplierController::class, 'index'])
-    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,outlet_manager,inventory_clerk,accountant');
+    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,outlet_manager,inventory_clerk,accountant,super_admin');
 Route::get('/customers', [CustomerController::class, 'index'])
-    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,outlet_manager,accountant,cashier');
+    ->middleware('role:organization,organization_owner,owner,admin,tenant_admin,crm_manager,outlet_manager,accountant,cashier,super_admin');
 
 /*
 |--------------------------------------------------------------------------
@@ -31,9 +31,6 @@ Route::get('/customers', [CustomerController::class, 'index'])
 |--------------------------------------------------------------------------
 */
 Route::middleware('role:organization,admin,super_admin,outlet_manager')->group(function () {
-    Route::get('/gift-cards', [GiftCardController::class, 'index']);
-    Route::post('/gift-cards', [GiftCardController::class, 'store'])->middleware('throttle:30,1');
-
     // Outlets CRUD & POS Business Profiles
     Route::get('/outlets/business-profiles', [OutletController::class, 'listBusinessProfiles']);
     Route::get('/outlets/staff-transfers', [OrganizationSuiteController::class, 'listStaffTransfers']);
@@ -46,17 +43,29 @@ Route::middleware('role:organization,admin,super_admin,outlet_manager')->group(f
     Route::patch('/outlets/{id}/business-profile', [OutletController::class, 'updateBusinessProfile']);
     Route::post('/outlets/{id}/receipt-branding', [OutletController::class, 'updateReceiptBranding']);
 
-    // Departments CRUD
-    Route::post('/departments', [DepartmentController::class, 'store']);
-    Route::put('/departments/{id}', [DepartmentController::class, 'update']);
-    Route::delete('/departments/{id}', [DepartmentController::class, 'destroy']);
-
     // Suppliers CRUD
     Route::post('/suppliers', [SupplierController::class, 'store']);
     Route::put('/suppliers/{id}', [SupplierController::class, 'update']);
     Route::delete('/suppliers/{id}', [SupplierController::class, 'destroy']);
+});
 
-    // Customers CRUD & Loyalty Program
+// HRM Directory & Departments Management (Org Admins, Outlet Managers & HR Managers)
+Route::middleware('role:organization,organization_owner,owner,admin,tenant_admin,super_admin,outlet_manager,hr_manager')->group(function () {
+    Route::post('/departments', [DepartmentController::class, 'store']);
+    Route::put('/departments/{id}', [DepartmentController::class, 'update']);
+    Route::delete('/departments/{id}', [DepartmentController::class, 'destroy']);
+
+    Route::get('/employees', [EmployeeController::class, 'index']);
+    Route::post('/employees', [EmployeeController::class, 'store']);
+    Route::put('/employees/{id}', [EmployeeController::class, 'update']);
+    Route::delete('/employees/{id}', [EmployeeController::class, 'destroy']);
+});
+
+// CRM Customers, Loyalty, Gift Cards & Vouchers (Org Admins, Outlet Managers & CRM Managers)
+Route::middleware('role:organization,organization_owner,owner,admin,tenant_admin,super_admin,outlet_manager,crm_manager')->group(function () {
+    Route::get('/gift-cards', [GiftCardController::class, 'index']);
+    Route::post('/gift-cards', [GiftCardController::class, 'store'])->middleware('throttle:30,1');
+
     Route::post('/customers', [CustomerController::class, 'store']);
     Route::put('/customers/{id}', [CustomerController::class, 'update']);
     Route::delete('/customers/{id}', [CustomerController::class, 'destroy']);
@@ -70,20 +79,12 @@ Route::middleware('role:organization,admin,super_admin,outlet_manager')->group(f
     });
     Route::get('/customers/{id}/history', [CustomerLoyaltyController::class, 'getHistory']);
 
-    // Customer Store Credit Top-Up Invoicing, Statements & Expirations
     Route::get('/customers/{id}/credit/invoices', [StoreCreditInvoiceController::class, 'customerInvoices']);
     Route::get('/customers/credit/invoices/{invoiceId}', [StoreCreditInvoiceController::class, 'showInvoice']);
     Route::get('/customers/{id}/credit/statement', [StoreCreditInvoiceController::class, 'statement']);
     Route::post('/customers/credit/process-expirations', [StoreCreditInvoiceController::class, 'expireNow']);
 
-    // Digital Vouchers Listing
     Route::get('/vouchers', [StoreCreditInvoiceController::class, 'vouchers']);
-
-    // Employees CRUD
-    Route::get('/employees', [EmployeeController::class, 'index']);
-    Route::post('/employees', [EmployeeController::class, 'store']);
-    Route::put('/employees/{id}', [EmployeeController::class, 'update']);
-    Route::delete('/employees/{id}', [EmployeeController::class, 'destroy']);
 });
 
 Route::get('/audit-logs', [AuditLogController::class, 'index'])

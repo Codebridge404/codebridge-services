@@ -28,7 +28,7 @@ Route::prefix('crm')->middleware('can:crm.leads.manage')->group(function () {
 | Attendance & Staff Clock-In/Clock-Out
 |--------------------------------------------------------------------------
 */
-Route::middleware('role:organization,organization_owner,owner,admin,tenant_admin,employee,outlet_manager,supervisor,inventory_clerk,accountant,cashier,meeting_organizer')->group(function () {
+Route::middleware('role:organization,organization_owner,owner,admin,tenant_admin,employee,outlet_manager,supervisor,inventory_clerk,accountant,hr_manager,crm_manager,cashier,meeting_organizer,super_admin,platform_ops,platform_billing,platform_support,platform_devops,platform_auditor')->group(function () {
     Route::get('/attendance', [AttendanceController::class, 'index']);
     Route::post('/attendance/clock-in', [AttendanceController::class, 'clockIn']);
     Route::post('/attendance/clock-out', [AttendanceController::class, 'clockOut']);

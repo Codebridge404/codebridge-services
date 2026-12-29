@@ -824,7 +824,8 @@ class UserController extends Controller
                     DB::table('api_keys')->where('user_id', $id)->delete();
                     DB::table('support_tickets')->where('user_id', $id)->delete();
                     DB::table('meeting_notifications')->where('user_id', $id)->delete();
-                    $this->nullifyUserAuditReferences($id);
+                    $this->cleanupUserSessionArtifacts((int) $id);
+                    $this->nullifyUserAuditReferences((int) $id);
 
                     DB::table('users')->where('id', $id)->delete();
                 }
@@ -851,7 +852,8 @@ class UserController extends Controller
             DB::table('api_keys')->where('user_id', $id)->delete();
             DB::table('support_tickets')->where('user_id', $id)->delete();
             DB::table('meeting_notifications')->where('user_id', $id)->delete();
-            $this->nullifyUserAuditReferences($id);
+            $this->cleanupUserSessionArtifacts((int) $id);
+            $this->nullifyUserAuditReferences((int) $id);
 
             DB::table('users')->where('id', $id)->delete();
 
@@ -862,6 +864,15 @@ class UserController extends Controller
             DB::rollBack();
 
             return response()->json(['status' => 'error', 'message' => 'Failed to delete user account: '.$e->getMessage()], 500);
+        }
+    }
+
+    private function cleanupUserSessionArtifacts(int $userId): void
+    {
+        foreach (['user_sessions', 'user_devices', 'passkey_credentials'] as $table) {
+            if (SchemaGuard::hasTable($table)) {
+                DB::table($table)->where('user_id', $userId)->delete();
+            }
         }
     }
 
@@ -876,6 +887,22 @@ class UserController extends Controller
         foreach (['attendances', 'audit_logs', 'api_request_logs', 'security_events', 'meeting_attendees'] as $table) {
             if (SchemaGuard::hasTable($table)) {
                 DB::table($table)->where('user_id', $userId)->update(['user_id' => null]);
+            }
+        }
+        $nullableSmokeTestRefs = [
+            'smoke_test_attachments' => ['user_id'],
+            'smoke_test_comments' => ['user_id'],
+            'smoke_test_results' => ['assignee_id', 'recorded_by'],
+            'smoke_test_runs' => ['creator_id', 'finalized_by', 'tester_id'],
+        ];
+        foreach ($nullableSmokeTestRefs as $table => $columns) {
+            if (! SchemaGuard::hasTable($table)) {
+                continue;
+            }
+            foreach ($columns as $column) {
+                if (SchemaGuard::hasColumn($table, $column)) {
+                    DB::table($table)->where($column, $userId)->update([$column => null]);
+                }
             }
         }
     }
