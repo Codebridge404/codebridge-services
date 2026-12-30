@@ -21,7 +21,7 @@ return [
 
     'paths' => ['api/*', 'docs/*', 'sanctum/csrf-cookie'],
 
-    'allowed_methods' => ['*'],
+    'allowed_methods' => ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
 
     'allowed_origins' => array_values(array_filter(array_map('trim', explode(',', (string) env(
         'CORS_ALLOWED_ORIGINS',
@@ -33,7 +33,31 @@ return [
         '#^https://([a-z0-9-]+\.)?servicefixit\.me$#,#^https://([a-z0-9-]+\.)?codebridgesfront\.codebridge2026\.workers\.dev$#,#^https://([a-z0-9-]+\.)?codebridge(-[a-z0-9-]+)?\.pages\.dev$#'
     ))))),
 
-    'allowed_headers' => ['*'],
+    'allowed_headers' => [
+        'Accept',
+        'Accept-Language',
+        'Authorization',
+        'Cache-Control',
+        'Content-Type',
+        'Origin',
+        'Pragma',
+        'X-2FA-Code',
+        'X-App-Key',
+        'X-Bakong-Token',
+        'X-Client-Key',
+        'X-CSRF-TOKEN',
+        'X-Device-Id',
+        'X-Grant-Token',
+        'X-Idempotency-Key',
+        'X-Reauth-Password',
+        'X-Request-ID',
+        'X-Requested-With',
+        'X-Step-Up-Token',
+        'X-Target-Tenant-ID',
+        'X-Tenant-ID',
+        'X-Tenant-Workspace',
+        'X-XSRF-TOKEN',
+    ],
 
     'exposed_headers' => [
         'Authorization',
