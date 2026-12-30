@@ -278,16 +278,21 @@ class UserSession extends Model
         $throttleKey = 'session:last_seen_throttle:'.$this->id;
 
         if (! $force && ! $ipChanged) {
-            try {
-                if (Cache::has($throttleKey)) {
-                    return false;
-                }
-            } catch (\Throwable) {
-                // Fall back to DB timestamp check below
+            $cutoff = $now->copy()->subSeconds($throttleSeconds);
+            $withinDbWindow = $this->last_seen_at !== null && $this->last_seen_at->gt($cutoff);
+
+            if ($withinDbWindow) {
+                return false;
             }
 
-            if ($this->last_seen_at !== null && $this->last_seen_at->gt($now->copy()->subSeconds($throttleSeconds))) {
-                return false;
+            if ($this->last_seen_at === null) {
+                try {
+                    if (Cache::has($throttleKey)) {
+                        return false;
+                    }
+                } catch (\Throwable) {
+                    // Best-effort cache throttle
+                }
             }
         }
 
