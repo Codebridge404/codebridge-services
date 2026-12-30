@@ -34,6 +34,7 @@ class ProtectAttackMiddleware
         foreach ($this->blockedScanners as $scanner) {
             if ($userAgent !== '' && str_contains($userAgent, $scanner)) {
                 $this->emitThreatTelemetry($request, 'scanner_detected', "Automated security scanner detected: {$scanner}", 403);
+
                 return response()->json([
                     'status' => 'error',
                     'code' => 'ATTACK_DETECTED',
@@ -45,6 +46,7 @@ class ProtectAttackMiddleware
         $rawUri = $request->getRequestUri();
         if (str_contains($rawUri, '%00') || str_contains($rawUri, "\0") || str_contains($rawUri, '\x00')) {
             $this->emitThreatTelemetry($request, 'null_byte_injection', 'Null-byte character detected in URI', 400);
+
             return response()->json([
                 'status' => 'error',
                 'code' => 'INVALID_URI',
@@ -54,6 +56,7 @@ class ProtectAttackMiddleware
 
         if ($this->detectPathTraversal($rawUri, $request->query())) {
             $this->emitThreatTelemetry($request, 'path_traversal', 'Path traversal pattern detected in request', 403);
+
             return response()->json([
                 'status' => 'error',
                 'code' => 'PATH_TRAVERSAL_DETECTED',
@@ -63,6 +66,7 @@ class ProtectAttackMiddleware
 
         if ($this->detectCommandInjection($rawUri, $request->query())) {
             $this->emitThreatTelemetry($request, 'command_injection', 'Command injection pattern detected in request', 403);
+
             return response()->json([
                 'status' => 'error',
                 'code' => 'COMMAND_INJECTION_DETECTED',
@@ -79,6 +83,9 @@ class ProtectAttackMiddleware
         $headers->set('Referrer-Policy', 'strict-origin-when-cross-origin');
         $headers->set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
         $headers->set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+        if (! $headers->has('Content-Security-Policy') && ! $request->is('docs*')) {
+            $headers->set('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+        }
 
         return $response;
     }
@@ -123,7 +130,7 @@ class ProtectAttackMiddleware
                 'details' => $details,
                 'status_code' => $statusCode,
                 'ip' => $request->ip(),
-                'path' => '/' . ltrim($request->path(), '/'),
+                'path' => '/'.ltrim($request->path(), '/'),
                 'request_id' => $request->header('X-Request-ID'),
             ]);
         } catch (\Throwable) {
@@ -131,4 +138,3 @@ class ProtectAttackMiddleware
         }
     }
 }
-
