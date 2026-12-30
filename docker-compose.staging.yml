@@ -11,4 +11,3 @@ include:
   - path: ./auth-service/docker-compose.staging.yml
   - path: ./operations-service/docker-compose.staging.yml
   - path: ./storage/docker-compose.staging.yml
-  - path: ./mailpit/compose.staging.yml

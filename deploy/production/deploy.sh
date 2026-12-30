@@ -47,7 +47,7 @@ echo -e "▶ Deploying Slot: ${TARGET_COLOR}${TARGET_SLOT^^}${NC} (Target deploy
 
 # 2. Ensure Shared Persistence Data Services & NPM Are Healthy
 echo -e "${YELLOW}[Step 1/7] Ensuring shared production databases, cache, and NPM are healthy...${NC}"
-compose up -d auth-mysql operations-mysql auth-redis operations-redis minio minio-init nginx-proxy-manager
+compose up -d auth-mysql operations-mysql auth-redis operations-redis minio nginx-proxy-manager
 
 # Wait for MySQL databases to be ready
 echo -e "  Waiting for Auth & Operations databases..."

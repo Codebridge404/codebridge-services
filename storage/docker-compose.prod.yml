@@ -30,25 +30,6 @@ services:
           - minio
           - s3
 
-  minio-init:
-    image: alpine:latest
-    container_name: codebridge-prod-minio-init
-    depends_on:
-      minio:
-        condition: service_healthy
-    volumes:
-      - prod-minio-data:/data
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        mkdir -p /data/codebridge-auth/avatars /data/codebridge-operations/products
-        chmod -R 777 /data
-        echo 'Production MinIO buckets initialized successfully.'
-        exit 0
-    networks:
-      - codebridge-prod-data-net
-
 volumes:
   prod-minio-data:
 

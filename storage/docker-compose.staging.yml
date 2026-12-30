@@ -26,25 +26,6 @@ services:
           - codebridge-minio-staging
           - codebridge-minio
 
-  minio-init:
-    image: alpine:latest
-    container_name: codebridge-staging-minio-init
-    depends_on:
-      minio:
-        condition: service_healthy
-    volumes:
-      - staging-minio-data:/data
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        mkdir -p /data/codebridge-auth-staging/avatars /data/codebridge-operations-staging/products /data/codebridge-auth/avatars /data/codebridge-operations/products
-        chmod -R 777 /data
-        echo 'Staging MinIO buckets initialized successfully.'
-        exit 0
-    networks:
-      - codebridge-staging-network
-
 volumes:
   staging-minio-data:
 

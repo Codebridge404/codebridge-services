@@ -56,6 +56,7 @@ use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Laravel\Sanctum\PersonalAccessToken;
+use Symfony\Component\HttpFoundation\Cookie;
 
 /**
  * [BD-0001] Central Authentication, Multi-Tenant Session & Security Controller.
@@ -333,8 +334,51 @@ class AuthController extends Controller
         if ($deviceCookie) {
             $response->withCookie($deviceCookie);
         }
+        $response->withCookie($this->buildRefreshTokenCookie($request, $refreshToken));
 
         return $response;
+    }
+
+    /**
+     * Build an HttpOnly refresh token cookie (__Host-cb_refresh over HTTPS, cb_refresh on local HTTP).
+     */
+    protected function buildRefreshTokenCookie(Request $request, string $refreshToken): Cookie
+    {
+        $secure = $request->isSecure() || (bool) config('session.secure', false);
+        $cookieName = $secure ? '__Host-cb_refresh' : 'cb_refresh';
+        $sameSite = (string) config('session.same_site', 'lax');
+        $originHost = parse_url((string) $request->header('Origin', ''), PHP_URL_HOST);
+        if ($secure && is_string($originHost) && $originHost !== '' && strcasecmp($originHost, $request->getHost()) !== 0) {
+            $sameSite = 'none';
+        }
+        $ttlMinutes = max(60, (int) config('auth.refresh_token_ttl_minutes', 60 * 24 * 30));
+
+        return cookie(
+            name: $cookieName,
+            value: $refreshToken,
+            minutes: $ttlMinutes,
+            path: '/',
+            domain: null,
+            secure: $secure,
+            httpOnly: true,
+            raw: false,
+            sameSite: $sameSite ?: 'lax'
+        );
+    }
+
+    /**
+     * Expire both HTTPS (__Host-cb_refresh) and local HTTP (cb_refresh) HttpOnly refresh cookies.
+     *
+     * @return array<int, Cookie>
+     */
+    protected function forgetRefreshTokenCookies(Request $request): array
+    {
+        $secure = $request->isSecure() || (bool) config('session.secure', false);
+
+        return [
+            cookie('__Host-cb_refresh', '', -60, '/', null, true, true, false, 'lax'),
+            cookie('cb_refresh', '', -60, '/', null, $secure, true, false, 'lax'),
+        ];
     }
 
     /**
@@ -557,7 +601,10 @@ class AuthController extends Controller
     #[OpenApiResponse(status: 422, description: 'Refresh token required', type: 'array{status: string, code: string, message: string}')]
     public function refresh(RefreshTokenRequest $request)
     {
-        $refreshToken = $request->input('refresh_token') ?? $request->bearerToken();
+        $refreshToken = $request->cookie('__Host-cb_refresh')
+            ?? $request->cookie('cb_refresh')
+            ?? $request->input('refresh_token')
+            ?? $request->bearerToken();
 
         if (! $refreshToken) {
             return $this->errorResponse(
@@ -572,16 +619,26 @@ class AuthController extends Controller
             try {
                 $rotated = RefreshToken::rotate($refreshToken);
             } catch (\InvalidArgumentException $e) {
-                return $this->errorResponse(
+                $res = $this->errorResponse(
                     $e->getMessage(),
                     HttpStatus::UNPROCESSABLE_ENTITY,
                     ResponseCode::INVALID_REFRESH_TOKEN
                 );
+                foreach ($this->forgetRefreshTokenCookies($request) as $c) {
+                    $res->withCookie($c);
+                }
+
+                return $res;
             } catch (\RuntimeException $e) {
-                return $this->unauthorizedResponse(
+                $res = $this->unauthorizedResponse(
                     $e->getMessage(),
                     ResponseCode::INVALID_REFRESH_TOKEN
                 );
+                foreach ($this->forgetRefreshTokenCookies($request) as $c) {
+                    $res->withCookie($c);
+                }
+
+                return $res;
             }
 
             $session = $rotated['session'];
@@ -631,8 +688,12 @@ class AuthController extends Controller
                 'permissions' => $session->permissions ?? [],
             ]);
 
-            return $this->successResponse(
+            $response = $this->successResponse(
                 message: 'Tokens refreshed successfully.',
+                headers: [
+                    'Cache-Control' => 'no-store',
+                    'Pragma' => 'no-cache',
+                ],
                 extra: [
                     'access_token' => $newAccessToken,
                     'refresh_token' => $rotated['credential'],
@@ -643,6 +704,9 @@ class AuthController extends Controller
                     'user' => new UserResource($user),
                 ]
             );
+            $response->withCookie($this->buildRefreshTokenCookie($request, $rotated['credential']));
+
+            return $response;
         }
 
         /** @var JwtService $jwtService */
@@ -2533,10 +2597,20 @@ class AuthController extends Controller
             $csrfToken = $request->session()->token();
         }
 
-        return $this->successResponse(
+        $response = $this->successResponse(
             message: 'Logged out successfully',
+            headers: [
+                'Cache-Control' => 'no-store',
+                'Pragma' => 'no-cache',
+            ],
             extra: $csrfToken ? ['csrf_token' => $csrfToken] : []
         );
+
+        foreach ($this->forgetRefreshTokenCookies($request) as $c) {
+            $response->withCookie($c);
+        }
+
+        return $response;
     }
 
     /**
