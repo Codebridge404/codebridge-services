@@ -2178,7 +2178,7 @@ class AuthController extends Controller
             tenantId: $targetTenantId
         );
 
-        return $this->successResponse(
+        $response = $this->successResponse(
             message: 'Switched organization successfully.',
             headers: [
                 'Cache-Control' => 'no-store',
@@ -2194,6 +2194,15 @@ class AuthController extends Controller
                 'user' => new UserResource($user),
             ]
         );
+
+        if (! empty($sessionBundle['cookie'])) {
+            $response->withCookie($sessionBundle['cookie']);
+        }
+        if (! empty($sessionBundle['refresh_cookie'])) {
+            $response->withCookie($sessionBundle['refresh_cookie']);
+        }
+
+        return $response;
     }
 
     /**

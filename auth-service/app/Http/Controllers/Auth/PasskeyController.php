@@ -246,6 +246,9 @@ class PasskeyController extends Controller
         if ($deviceCookie) {
             $response->withCookie($deviceCookie);
         }
+        if (! empty($sessionBundle['refresh_cookie'])) {
+            $response->withCookie($sessionBundle['refresh_cookie']);
+        }
 
         return $response;
     }

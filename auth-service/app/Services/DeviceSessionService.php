@@ -122,6 +122,33 @@ class DeviceSessionService
     }
 
     /**
+     * Build an HttpOnly refresh token cookie (__Host-cb_refresh over HTTPS, cb_refresh on local HTTP).
+     */
+    public function buildRefreshTokenCookie(string $refreshToken, Request $request): Cookie
+    {
+        $secure = $request->isSecure() || (bool) config('session.secure', false);
+        $cookieName = $secure ? '__Host-cb_refresh' : 'cb_refresh';
+        $sameSite = (string) config('session.same_site', 'lax');
+        $originHost = parse_url((string) $request->header('Origin', ''), PHP_URL_HOST);
+        if ($secure && is_string($originHost) && $originHost !== '' && strcasecmp($originHost, $request->getHost()) !== 0) {
+            $sameSite = 'none';
+        }
+        $ttlMinutes = max(60, (int) config('auth.refresh_token_ttl_minutes', 60 * 24 * 30));
+
+        return cookie(
+            name: $cookieName,
+            value: $refreshToken,
+            minutes: $ttlMinutes,
+            path: '/',
+            domain: null,
+            secure: $secure,
+            httpOnly: true,
+            raw: false,
+            sameSite: $sameSite ?: 'lax'
+        );
+    }
+
+    /**
      * Infer coarse device type from User-Agent / device name.
      */
     public function inferDeviceType(?string $userAgent, string $deviceName): string
@@ -546,6 +573,7 @@ class DeviceSessionService
             'refresh_token' => $rootPair['credential'],
             'pat' => $pat,
             'cookie' => $cookie,
+            'refresh_cookie' => $this->buildRefreshTokenCookie($rootPair['credential'], $request),
         ];
     }
 

@@ -63,6 +63,12 @@ return Application::configure(basePath: dirname(__DIR__))
             ProtectAttackMiddleware::class,
         ]);
         $middleware->statefulApi();
+        $middleware->encryptCookies(except: [
+            'cb_refresh',
+            '__Host-cb_refresh',
+            'cb_device_id',
+            '__Host-cb_device_id',
+        ]);
         $middleware->api(prepend: [
             EnsureApiClient::class,
             AuthenticateJwt::class,
