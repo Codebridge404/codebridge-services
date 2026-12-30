@@ -47,9 +47,9 @@ compose config --quiet
 compose build auth-service operations-service auth-horizon operations-horizon auth-scheduler gateway
 echo -e "${GREEN}✔ Images built successfully.${NC}\n"
 
-# 3. Start Data Layer (Databases, Cache, S3 Storage, Mailpit)
+# 3. Start Data Layer (Databases, Cache, S3 Storage)
 echo -e "${YELLOW}[Step 3/6] Starting Staging Databases, Cache, and Storage...${NC}"
-compose up -d auth-mysql operations-mysql auth-redis operations-redis minio minio-init mailpit
+compose up -d auth-mysql operations-mysql auth-redis operations-redis minio
 
 echo -e "  Waiting for Auth & Operations databases to become healthy..."
 

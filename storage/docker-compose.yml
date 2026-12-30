@@ -27,26 +27,6 @@ services:
       retries: 5
       start_period: 5s
 
-  # 2. MinIO Automated Bucket Initializer
-  minio-init:
-    image: alpine:latest
-    container_name: codebridge-minio-init
-    depends_on:
-      minio:
-        condition: service_healthy
-    volumes:
-      - minio-data:/data
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        mkdir -p /data/codebridge-auth/avatars /data/codebridge-operations/products
-        chmod -R 777 /data
-        echo 'MinIO buckets initialized successfully.'
-        exit 0
-    networks:
-      - codebridge-network
-
 networks:
   codebridge-network:
     name: codebridge-network
