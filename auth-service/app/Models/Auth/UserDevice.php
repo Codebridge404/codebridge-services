@@ -26,6 +26,7 @@ class UserDevice extends Model
         'device_type',
         'browser',
         'platform',
+        'os_family',
         'last_ip',
         'last_location',
         'latitude',

@@ -238,6 +238,12 @@ class RefreshToken extends Model
                             statusCode: 401
                         );
                     }
+                    UserSession::dispatchRateLimitedTelegramAlert(
+                        $session->tenant_id,
+                        'refresh_token_replay_attack',
+                        'Refresh token reuse detected on consumed token; entire session family revoked.',
+                        $session->ip_address
+                    );
                 } catch (\Throwable) {
                     // Safe fall-through
                 }
@@ -282,8 +288,12 @@ class RefreshToken extends Model
                 'created_at' => $now,
             ]);
 
-            // 10. Update session last seen
-            $session->touchLastSeen(force: true);
+            // 10. Increment rotation counter and update session last seen without creating a new session
+            if (\App\Support\SchemaGuard::hasColumn('user_sessions', 'token_rotation_count')) {
+                $session->increment('token_rotation_count');
+                $session->refresh();
+            }
+            $session->touchLastSeen(force: true, eventType: 'refresh');
 
             return [
                 'session' => $session,

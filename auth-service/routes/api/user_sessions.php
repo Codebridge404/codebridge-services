@@ -13,6 +13,7 @@ Route::middleware('role:super_admin,organization,admin')->prefix('user-sessions'
     Route::get('/stats', [UserSessionController::class, 'stats']);
     Route::get('/', [UserSessionController::class, 'index']);
     Route::get('/{id}', [UserSessionController::class, 'show']);
+    Route::get('/{id}/ip-history', [UserSessionController::class, 'ipHistory']);
     Route::post('/{id}/revoke', [UserSessionController::class, 'revoke']);
     Route::post('/revoke-all', [UserSessionController::class, 'revokeAll']);
 });
