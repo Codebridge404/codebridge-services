@@ -185,7 +185,7 @@ class AuthenticateJwt
                                     'message' => 'Session has expired due to inactivity.',
                                 ], 401);
                             }
-                            $session->touchLastSeen($request->ip(), $request->userAgent());
+                            $session->touchLastSeen(\App\Services\ClientIpResolver::resolve($request), $request->userAgent(), request: $request);
                             $user->withAccessToken($pat);
                         } else {
                             $lastActive = $session->last_seen_at ?? $session->created_at;
@@ -198,7 +198,7 @@ class AuthenticateJwt
                                     'message' => 'Session has expired due to inactivity.',
                                 ], 401);
                             }
-                            $session->touchLastSeen($request->ip(), $request->userAgent());
+                            $session->touchLastSeen(\App\Services\ClientIpResolver::resolve($request), $request->userAgent(), request: $request);
                             $user->withAccessToken($session);
                         }
                     } else {

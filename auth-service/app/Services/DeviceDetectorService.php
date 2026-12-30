@@ -54,6 +54,38 @@ class DeviceDetectorService
     }
 
     /**
+     * Parse normalized coarse OS family from User-Agent.
+     * Used to prevent cross-OS device merging (e.g., Android vs macOS).
+     */
+    public function parseOsFamily(?string $userAgent): string
+    {
+        if (empty($userAgent)) {
+            return 'unknown';
+        }
+
+        if (preg_match('/iPhone|iPad|iPod/i', $userAgent)) {
+            return 'ios';
+        }
+        if (preg_match('/Android/i', $userAgent)) {
+            return 'android';
+        }
+        if (preg_match('/Macintosh|Mac OS X/i', $userAgent)) {
+            return 'macos';
+        }
+        if (preg_match('/Windows/i', $userAgent)) {
+            return 'windows';
+        }
+        if (preg_match('/CrOS/i', $userAgent)) {
+            return 'chromeos';
+        }
+        if (preg_match('/Linux/i', $userAgent)) {
+            return 'linux';
+        }
+
+        return 'unknown';
+    }
+
+    /**
      * Parse operating system platform from User-Agent.
      * Examples: 'macOS', 'iOS', 'Windows', 'Android', 'Linux', 'ChromeOS'
      */
@@ -164,38 +196,40 @@ class DeviceDetectorService
             ];
         }
 
-        // 2. Cloudflare / Nginx GeoIP headers
-        $cfCity = $request->header('CF-IPCity');
-        $cfRegion = $request->header('CF-Region');
-        $cfCountry = $request->header('CF-IPCountry');
-        $cfLat = $request->header('CF-IPLatitude');
-        $cfLng = $request->header('CF-IPLongitude');
+        // 2. Cloudflare / Nginx GeoIP headers (trusted proxy only to prevent header spoofing)
+        if ($request->isFromTrustedProxy()) {
+            $cfCity = $request->header('CF-IPCity');
+            $cfRegion = $request->header('CF-Region');
+            $cfCountry = $request->header('CF-IPCountry');
+            $cfLat = $request->header('CF-IPLatitude');
+            $cfLng = $request->header('CF-IPLongitude');
 
-        $geoDistrict = $request->header('X-Geo-District') ?? $request->header('X-District-Name');
-        $geoCity = $cfCity ?: ($request->header('X-Geo-City') ?? $request->header('X-City-Name'));
-        $geoRegion = $cfRegion ?: $request->header('X-Geo-Region');
-        $geoCountry = ($cfCountry && $cfCountry !== 'XX' && $cfCountry !== 'T1')
-            ? $cfCountry
-            : ($request->header('X-Geo-Country') ?? $request->header('X-Country-Name') ?? $request->header('X-Country-Code'));
+            $geoDistrict = $request->header('X-Geo-District') ?? $request->header('X-District-Name');
+            $geoCity = $cfCity ?: ($request->header('X-Geo-City') ?? $request->header('X-City-Name'));
+            $geoRegion = $cfRegion ?: $request->header('X-Geo-Region');
+            $geoCountry = ($cfCountry && $cfCountry !== 'XX' && $cfCountry !== 'T1')
+                ? $cfCountry
+                : ($request->header('X-Geo-Country') ?? $request->header('X-Country-Name') ?? $request->header('X-Country-Code'));
 
-        $headerParts = array_values(array_unique(array_filter([
-            $geoDistrict ? trim($geoDistrict) : null,
-            $geoCity ? trim($geoCity) : null,
-            $geoRegion && $geoRegion !== $geoCity ? trim($geoRegion) : null,
-            $geoCountry ? trim($geoCountry) : null,
-        ])));
+            $headerParts = array_values(array_unique(array_filter([
+                $geoDistrict ? trim($geoDistrict) : null,
+                $geoCity ? trim($geoCity) : null,
+                $geoRegion && $geoRegion !== $geoCity ? trim($geoRegion) : null,
+                $geoCountry ? trim($geoCountry) : null,
+            ])));
 
-        if (! empty($headerParts)) {
-            return [
-                'location' => implode(', ', $headerParts),
-                'latitude' => is_numeric($cfLat) ? round((float) $cfLat, 7) : null,
-                'longitude' => is_numeric($cfLng) ? round((float) $cfLng, 7) : null,
-                'source' => 'proxy',
-            ];
+            if (! empty($headerParts)) {
+                return [
+                    'location' => implode(', ', $headerParts),
+                    'latitude' => is_numeric($cfLat) ? round((float) $cfLat, 7) : null,
+                    'longitude' => is_numeric($cfLng) ? round((float) $cfLng, 7) : null,
+                    'source' => 'proxy_ip',
+                ];
+            }
         }
 
         // 3. Public IP GeoIP fallback (cached 24h)
-        $ip = $request->ip();
+        $ip = ClientIpResolver::resolve($request);
         if ($this->isPrivateIp($ip)) {
             return ['location' => null, 'latitude' => null, 'longitude' => null, 'source' => null];
         }

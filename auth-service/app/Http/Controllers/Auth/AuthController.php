@@ -642,7 +642,7 @@ class AuthController extends Controller
             }
 
             $session = $rotated['session'];
-            $session->touchLastSeen($request->ip(), $request->userAgent(), force: true);
+            $session->touchLastSeen(\App\Services\ClientIpResolver::resolve($request), $request->userAgent(), force: true, request: $request, eventType: 'refresh');
             $user = $session->user;
 
             if (! $user) {

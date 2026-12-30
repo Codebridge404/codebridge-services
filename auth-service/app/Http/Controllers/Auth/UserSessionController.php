@@ -4,8 +4,11 @@ namespace App\Http\Controllers\Auth;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\UserSession\UserSessionResource;
+use App\Models\Auth\UserDevice;
 use App\Models\Auth\UserSession;
+use App\Services\DeviceDetectorService;
 use App\Services\UserAuthorizationService;
+use App\Support\SchemaGuard;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -28,7 +31,7 @@ class UserSessionController extends Controller
         $user = $request->user();
         $isSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($user);
 
-        $query = UserSession::with(['user:id,name,email', 'apiClient:id,name,client_type', 'tenant:id,name']);
+        $query = UserSession::with(['user:id,name,email', 'apiClient:id,name,client_type', 'tenant:id,name', 'device:id,uuid,os_family,platform,browser']);
 
         if (! $isSuperAdmin) {
             $tenantId = $user?->tenant_id;
@@ -76,7 +79,7 @@ class UserSessionController extends Controller
 
         // Search device, IP, or location
         if ($request->filled('search')) {
-            $search = \App\Support\SchemaGuard::containsLikePattern($request->input('search'));
+            $search = SchemaGuard::containsLikePattern($request->input('search'));
             $query->where(function ($q) use ($search) {
                 $q->whereRaw("LOWER(device_name) LIKE ? ESCAPE '!'", [$search])
                     ->orWhereRaw("LOWER(ip_address) LIKE ? ESCAPE '!'", [$search])
@@ -173,7 +176,7 @@ class UserSessionController extends Controller
         $user = $request->user();
         $isSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($user);
 
-        $query = UserSession::with(['user:id,name,email', 'apiClient:id,name,client_type', 'tenant:id,name', 'activeRefreshToken']);
+        $query = UserSession::with(['user:id,name,email', 'apiClient:id,name,client_type', 'tenant:id,name', 'device:id,uuid,os_family,platform,browser', 'activeRefreshToken']);
 
         if (is_numeric($id)) {
             $query->where('id', (int) $id);
@@ -210,6 +213,81 @@ class UserSessionController extends Controller
             'status' => 'success',
             'data' => new UserSessionResource($session),
             'message' => 'User session details retrieved successfully.',
+        ]);
+    }
+
+    /**
+     * Get paginated IP change history for a specific session.
+     * GET /api/v1/user-sessions/{id}/ip-history
+     */
+    public function ipHistory(Request $request, string $id): JsonResponse
+    {
+        $user = $request->user();
+        $isSuperAdmin = UserAuthorizationService::hasPlatformSuperAdminRole($user);
+
+        $query = UserSession::query();
+
+        if (is_numeric($id)) {
+            $query->where('id', (int) $id);
+        } else {
+            $query->where('uuid', $id);
+        }
+
+        if (! $isSuperAdmin) {
+            $tenantId = $user?->tenant_id;
+            if ($tenantId) {
+                $query->where(function ($q) use ($tenantId, $user) {
+                    $q->where('tenant_id', $tenantId)
+                        ->orWhere(function ($sub) use ($user) {
+                            $sub->whereNull('tenant_id')
+                                ->where('user_id', $user?->id);
+                        });
+                });
+            } else {
+                $query->where('user_id', $user?->id);
+            }
+        }
+
+        $session = $query->first();
+
+        if (! $session) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'NOT_FOUND',
+                'message' => 'User session not found or access denied.',
+            ], 404);
+        }
+
+        $perPage = min(max($request->integer('per_page', 25), 1), 100);
+        $paginator = $session->ipHistories()
+            ->orderByDesc('observed_at')
+            ->orderByDesc('id')
+            ->paginate($perPage);
+
+        $items = collect($paginator->items())->map(fn ($row) => [
+            'id' => $row->id,
+            'previous_ip_address' => $row->previous_ip_address,
+            'ip_address' => $row->ip_address,
+            'location' => $row->location,
+            'location_source' => $row->location_source,
+            'user_agent' => $row->user_agent,
+            'event_type' => $row->event_type,
+            'observed_at' => $row->observed_at?->toISOString(),
+        ])->values()->all();
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $items,
+            'meta' => [
+                'session_uuid' => $session->uuid,
+                'login_ip_address' => $session->login_ip ?? $session->ip_address,
+                'last_ip_address' => $session->ip_address,
+                'current_page' => $paginator->currentPage(),
+                'last_page' => $paginator->lastPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+            ],
+            'message' => 'Session IP history retrieved successfully.',
         ]);
     }
 
@@ -327,7 +405,7 @@ class UserSessionController extends Controller
      * [BD-0172] Update current active session & device with exact GPS area location.
      * PATCH /api/v1/auth/sessions/location
      */
-    public function updateCurrentLocation(Request $request, \App\Services\DeviceDetectorService $detector): JsonResponse
+    public function updateCurrentLocation(Request $request, DeviceDetectorService $detector): JsonResponse
     {
         $user = $request->user();
         if (! $user) {
@@ -356,29 +434,29 @@ class UserSessionController extends Controller
                 'location' => $geo['location'],
                 'last_seen_at' => Carbon::now(),
             ];
-            if (\App\Support\SchemaGuard::hasColumn('user_sessions', 'latitude')) {
+            if (SchemaGuard::hasColumn('user_sessions', 'latitude')) {
                 $updates['latitude'] = $geo['latitude'];
             }
-            if (\App\Support\SchemaGuard::hasColumn('user_sessions', 'longitude')) {
+            if (SchemaGuard::hasColumn('user_sessions', 'longitude')) {
                 $updates['longitude'] = $geo['longitude'];
             }
-            if (\App\Support\SchemaGuard::hasColumn('user_sessions', 'location_source')) {
+            if (SchemaGuard::hasColumn('user_sessions', 'location_source')) {
                 $updates['location_source'] = $geo['source'];
             }
             $session->update($updates);
 
             if ($session->user_device_id) {
                 $deviceUpdates = ['last_location' => $geo['location']];
-                if (\App\Support\SchemaGuard::hasColumn('user_devices', 'latitude')) {
+                if (SchemaGuard::hasColumn('user_devices', 'latitude')) {
                     $deviceUpdates['latitude'] = $geo['latitude'];
                 }
-                if (\App\Support\SchemaGuard::hasColumn('user_devices', 'longitude')) {
+                if (SchemaGuard::hasColumn('user_devices', 'longitude')) {
                     $deviceUpdates['longitude'] = $geo['longitude'];
                 }
-                if (\App\Support\SchemaGuard::hasColumn('user_devices', 'location_source')) {
+                if (SchemaGuard::hasColumn('user_devices', 'location_source')) {
                     $deviceUpdates['location_source'] = $geo['source'];
                 }
-                \App\Models\Auth\UserDevice::where('id', $session->user_device_id)->update($deviceUpdates);
+                UserDevice::where('id', $session->user_device_id)->update($deviceUpdates);
             }
         }
 
@@ -388,4 +466,3 @@ class UserSessionController extends Controller
         ]);
     }
 }
-

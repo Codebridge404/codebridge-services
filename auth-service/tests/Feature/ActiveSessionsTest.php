@@ -27,21 +27,25 @@ class ActiveSessionsTest extends TestCase
     {
         $user = User::factory()->create(['password' => Hash::make('Password123!')]);
 
-        // Login with macOS Chrome User-Agent
+        // Login with macOS Chrome User-Agent via trusted Cloudflare/Nginx proxy
         $macUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
-        $loginRes = $this->withServerVariables([
+        $proxyServerVars = [
             'HTTP_USER_AGENT' => $macUa,
-            'REMOTE_ADDR' => '198.51.100.42',
+            'REMOTE_ADDR' => '10.0.0.5',
+            'HTTP_X_FORWARDED_FOR' => '198.51.100.42',
+            'HTTP_CF_CONNECTING_IP' => '198.51.100.42',
             'HTTP_CF_IPCITY' => 'Bangkok',
             'HTTP_CF_IPCOUNTRY' => 'Thailand',
-        ])->postJson('/api/v1/auth/login', [
+        ];
+        $loginRes = $this->withServerVariables($proxyServerVars)->postJson('/api/v1/auth/login', [
             'email' => $user->email,
             'password' => 'Password123!',
         ])->assertOk();
 
         $token = $loginRes->json('access_token');
 
-        $res = $this->withHeader('Authorization', 'Bearer ' . $token)
+        $res = $this->withServerVariables($proxyServerVars)
+            ->withHeader('Authorization', 'Bearer '.$token)
             ->getJson('/api/v1/auth/sessions')
             ->assertOk();
 
@@ -92,7 +96,7 @@ class ActiveSessionsTest extends TestCase
 
         $token = $response->json('access_token');
 
-        $sessionRes = $this->withHeader('Authorization', 'Bearer ' . $token)
+        $sessionRes = $this->withHeader('Authorization', 'Bearer '.$token)
             ->withServerVariables([
                 'REMOTE_ADDR' => '10.42.0.1',
                 'HTTP_X_FORWARDED_FOR' => '203.0.113.195, 10.42.0.1',
@@ -136,7 +140,7 @@ class ActiveSessionsTest extends TestCase
 
         $token2 = $res2->json('access_token');
 
-        $sessions = $this->withHeader('Authorization', 'Bearer ' . $token2)
+        $sessions = $this->withHeader('Authorization', 'Bearer '.$token2)
             ->getJson('/api/v1/auth/sessions')
             ->assertOk()
             ->json('data');
@@ -169,17 +173,17 @@ class ActiveSessionsTest extends TestCase
         $sid1 = $jwt->verify($token1)['sid'];
 
         // Terminate session 1 from device 2
-        $this->withHeader('Authorization', 'Bearer ' . $token2)
-            ->deleteJson('/api/v1/auth/sessions/' . $sid1)
+        $this->withHeader('Authorization', 'Bearer '.$token2)
+            ->deleteJson('/api/v1/auth/sessions/'.$sid1)
             ->assertOk();
 
         // Device 1 should now be unauthorized
-        $this->withHeader('Authorization', 'Bearer ' . $token1)
+        $this->withHeader('Authorization', 'Bearer '.$token1)
             ->getJson('/api/v1/me')
             ->assertUnauthorized();
 
         // Device 2 remains active
-        $this->withHeader('Authorization', 'Bearer ' . $token2)
+        $this->withHeader('Authorization', 'Bearer '.$token2)
             ->getJson('/api/v1/me')
             ->assertOk();
     }
@@ -201,18 +205,18 @@ class ActiveSessionsTest extends TestCase
         $token3 = $res3->json('access_token');
 
         // From device 3, terminate all other devices
-        $terminateRes = $this->withHeader('Authorization', 'Bearer ' . $token3)
+        $terminateRes = $this->withHeader('Authorization', 'Bearer '.$token3)
             ->postJson('/api/v1/auth/logout-all-devices', ['include_current' => false])
             ->assertOk();
 
         $this->assertEquals(2, $terminateRes->json('revoked_count'));
 
         // Device 1 and 2 are revoked
-        $this->withHeader('Authorization', 'Bearer ' . $token1)->getJson('/api/v1/me')->assertUnauthorized();
-        $this->withHeader('Authorization', 'Bearer ' . $token2)->getJson('/api/v1/me')->assertUnauthorized();
+        $this->withHeader('Authorization', 'Bearer '.$token1)->getJson('/api/v1/me')->assertUnauthorized();
+        $this->withHeader('Authorization', 'Bearer '.$token2)->getJson('/api/v1/me')->assertUnauthorized();
 
         // Device 3 remains authenticated
-        $this->withHeader('Authorization', 'Bearer ' . $token3)->getJson('/api/v1/me')->assertOk();
+        $this->withHeader('Authorization', 'Bearer '.$token3)->getJson('/api/v1/me')->assertOk();
     }
 
     /**
@@ -224,7 +228,7 @@ class ActiveSessionsTest extends TestCase
         $loginRes = $this->postJson('/api/v1/auth/login', ['email' => $user->email, 'password' => 'Password123!'])->assertOk();
         $token = $loginRes->json('access_token');
 
-        $pingRes = $this->withHeader('Authorization', 'Bearer ' . $token)
+        $pingRes = $this->withHeader('Authorization', 'Bearer '.$token)
             ->postJson('/api/v1/auth/sessions/ping')
             ->assertOk();
 
@@ -247,7 +251,7 @@ class ActiveSessionsTest extends TestCase
         $token = $loginRes->json('access_token');
 
         // GET default
-        $getRes = $this->withHeader('Authorization', 'Bearer ' . $token)
+        $getRes = $this->withHeader('Authorization', 'Bearer '.$token)
             ->getJson('/api/v1/auth/sessions/settings')
             ->assertOk();
 
@@ -255,12 +259,12 @@ class ActiveSessionsTest extends TestCase
         $this->assertEquals([7, 30, 90, 180, 365], $getRes->json('data.available_options'));
 
         // PUT invalid value rejected
-        $this->withHeader('Authorization', 'Bearer ' . $token)
+        $this->withHeader('Authorization', 'Bearer '.$token)
             ->putJson('/api/v1/auth/sessions/settings', ['session_inactivity_days' => 45])
             ->assertStatus(422);
 
         // PUT valid value (30 days)
-        $putRes = $this->withHeader('Authorization', 'Bearer ' . $token)
+        $putRes = $this->withHeader('Authorization', 'Bearer '.$token)
             ->putJson('/api/v1/auth/sessions/settings', ['session_inactivity_days' => 30])
             ->assertOk();
 
@@ -299,7 +303,7 @@ class ActiveSessionsTest extends TestCase
             ]);
 
         // Accessing /api/v1/me should be rejected due to inactivity timeout
-        $this->withHeader('Authorization', 'Bearer ' . $token)
+        $this->withHeader('Authorization', 'Bearer '.$token)
             ->getJson('/api/v1/me')
             ->assertUnauthorized()
             ->assertJson([

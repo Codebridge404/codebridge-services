@@ -120,7 +120,8 @@ class DeviceSessionGroupingTest extends TestCase
 
         $this->assertCount(1, $devices);
         $this->assertEquals('198.51.100.88', $devices[0]['last_ip']);
-        $this->assertEquals(2, $devices[0]['active_sessions_count']);
+        // One active session per device + application (previous session superseded & preserved in history)
+        $this->assertEquals(1, $devices[0]['active_sessions_count']);
         $this->assertCount(2, $devices[0]['sessions']);
 
         $loginIps = collect($devices[0]['sessions'])->pluck('login_ip')->all();
@@ -274,8 +275,12 @@ class DeviceSessionGroupingTest extends TestCase
 
         $iphoneDeviceId = $iphone->json('device_id');
 
-        // Mac revokes iPhone device
+        // Mac's latest active session ($mac2) supersedes $mac1 and revokes iPhone device
         $this->withHeader('Authorization', 'Bearer '.$mac1->json('access_token'))
+            ->getJson('/api/v1/me')
+            ->assertUnauthorized();
+
+        $this->withHeader('Authorization', 'Bearer '.$mac2->json('access_token'))
             ->deleteJson('/api/v1/auth/sessions/'.$iphoneDeviceId)
             ->assertOk();
 
@@ -288,8 +293,7 @@ class DeviceSessionGroupingTest extends TestCase
             'refresh_token' => $iphone->json('refresh_token'),
         ])->assertUnauthorized();
 
-        // Mac sessions remain authenticated
-        $this->withHeader('Authorization', 'Bearer '.$mac1->json('access_token'))->getJson('/api/v1/me')->assertOk();
+        // Mac's active session remains authenticated
         $this->withHeader('Authorization', 'Bearer '.$mac2->json('access_token'))->getJson('/api/v1/me')->assertOk();
     }
 
@@ -383,7 +387,9 @@ class DeviceSessionGroupingTest extends TestCase
             'CF-IPCity' => 'London',
             'CF-Region' => 'England',
             'CF-IPCountry' => 'GB',
-        ])->withServerVariables(['REMOTE_ADDR' => '187.13.136.64'])
+            'CF-Connecting-IP' => '187.13.136.64',
+            'X-Forwarded-For' => '187.13.136.64',
+        ])->withServerVariables(['REMOTE_ADDR' => '10.0.0.5'])
             ->postJson('/api/v1/auth/login', [
                 'email' => $user->email,
                 'password' => 'Password123!',
@@ -391,28 +397,32 @@ class DeviceSessionGroupingTest extends TestCase
 
         $token = $loginResponse->json('access_token') ?? $loginResponse->json('data.access_token');
 
-        // Verify initial London location
+        // Verify initial London location via trusted proxy
         $this->withToken($token)
             ->withHeaders([
                 'X-Device-Id' => 'vpn-switch-device-1111',
                 'CF-IPCity' => 'London',
                 'CF-Region' => 'England',
                 'CF-IPCountry' => 'GB',
-            ])->withServerVariables(['REMOTE_ADDR' => '187.13.136.64'])
+                'CF-Connecting-IP' => '187.13.136.64',
+                'X-Forwarded-For' => '187.13.136.64',
+            ])->withServerVariables(['REMOTE_ADDR' => '10.0.0.5'])
             ->getJson('/api/v1/auth/sessions')
             ->assertOk()
             ->assertJsonPath('data.0.last_ip', '187.13.136.64')
             ->assertJsonPath('data.0.location', 'London, England, GB')
             ->assertJsonPath('data.0.sessions.0.login_ip', '187.13.136.64');
 
-        // 2. Disconnect VPN and send next request from Cambodia IP
+        // 2. Disconnect VPN and send next request from Cambodia IP via trusted proxy
         $this->withToken($token)
             ->withHeaders([
                 'X-Device-Id' => 'vpn-switch-device-1111',
                 'CF-IPCity' => 'Phnom Penh',
                 'CF-Region' => 'Phnom Penh',
                 'CF-IPCountry' => 'KH',
-            ])->withServerVariables(['REMOTE_ADDR' => '103.10.10.10'])
+                'CF-Connecting-IP' => '103.10.10.10',
+                'X-Forwarded-For' => '103.10.10.10',
+            ])->withServerVariables(['REMOTE_ADDR' => '10.0.0.5'])
             ->getJson('/api/v1/auth/sessions')
             ->assertOk()
             ->assertJsonPath('data.0.last_ip', '103.10.10.10')
