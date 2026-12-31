@@ -19,8 +19,9 @@ class ReconcilePlatformBillingCommand extends Command
         $remindersSent = $reminders->sendUpcoming();
 
         $this->info(sprintf(
-            'Billing reconciliation complete: expired_payments=%d, past_due=%d, suspended=%d, reminders_sent=%d',
+            'Billing reconciliation complete: expired_payments=%d, cancelled=%d, past_due=%d, suspended=%d, reminders_sent=%d',
             $result['expired_payments'],
+            $result['cancelled'] ?? 0,
             $result['past_due'],
             $result['suspended'],
             $remindersSent

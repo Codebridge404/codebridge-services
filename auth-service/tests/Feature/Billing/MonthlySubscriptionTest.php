@@ -834,19 +834,20 @@ class MonthlySubscriptionTest extends TestCase
         $starterSubId = $c1->json('data.tenant_subscription_id');
         $this->sendSignedPaidWebhook($provider, $c1->json('data.payment.merchant_reference'), 19.00);
 
-        // 2. Upgrade to Business Family -> supersedes Starter, preserves April 1 paid time (+1 month -> May 1), upgrades quotas
+        // 2. Immediate upgrade to Business Family -> prorated credit ($39 - $19 = $20), supersedes Starter, grants 1 month (April 1), upgrades quotas
         $c2 = $this->postJson('/api/v1/billing/checkout', [
             'plan_id' => $businessFamilyId,
             'provider_account_id' => $provider->id,
         ])->assertCreated();
         $businessSubId = $c2->json('data.tenant_subscription_id');
         $this->assertNotSame($starterSubId, $businessSubId);
-        $this->sendSignedPaidWebhook($provider, $c2->json('data.payment.merchant_reference'), 39.00);
+        $this->assertEquals(20.00, (float) $c2->json('data.payment.expected_amount'));
+        $this->sendSignedPaidWebhook($provider, $c2->json('data.payment.merchant_reference'), 20.00);
 
         $this->assertSame('cancelled', DB::table('tenant_subscriptions')->where('id', $starterSubId)->value('status'));
         $this->assertSame('active', DB::table('tenant_subscriptions')->where('id', $businessSubId)->value('status'));
         $this->assertSame($businessFamilyId, (int) DB::table('tenant_subscriptions')->where('id', $businessSubId)->value('plan_id'));
-        $this->assertSame('2026-05-01 09:00:00', DB::table('tenant_subscriptions')->where('id', $businessSubId)->value('expires_at'));
+        $this->assertSame('2026-04-01 09:00:00', DB::table('tenant_subscriptions')->where('id', $businessSubId)->value('expires_at'));
         $this->assertSame(3, (int) $tenant->fresh()->max_outlets);
         $this->assertSame(20, (int) $tenant->fresh()->max_users);
 
