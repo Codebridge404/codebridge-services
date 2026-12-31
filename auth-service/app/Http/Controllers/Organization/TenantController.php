@@ -445,10 +445,21 @@ class TenantController extends Controller
                 ->get()
                 ->groupBy('tenant_id');
 
+        $entitlementService = app(ModuleEntitlementService::class);
+
         foreach ($tenants as $tenant) {
             $tenant->owner = null;
             $tenant->subscription = $subscriptionsByTenant->get($tenant->id)?->first();
+            if ($tenant->subscription) {
+                $tenant->subscription->cancel_at_period_end = (bool) ($tenant->subscription->cancel_at_period_end ?? false);
+            }
             $tenant->subscriptions = $tenant->subscription ? [$tenant->subscription] : [];
+
+            try {
+                $tenant->enabled_modules = $entitlementService->getEnabledModulesForTenant((int) $tenant->id);
+            } catch (\Throwable) {
+                // Keep existing stored enabled_modules if entitlement service fails
+            }
 
             if (! empty($tenant->owner_user_id)) {
                 $candidates = $explicitOwnersByUser->get($tenant->owner_user_id, collect());

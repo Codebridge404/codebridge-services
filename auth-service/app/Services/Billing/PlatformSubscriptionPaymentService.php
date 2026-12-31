@@ -16,11 +16,13 @@ use App\Models\Billing\PlatformPromoRedemption;
 use App\Models\Billing\SubscriptionBillingEvent;
 use App\Models\Billing\SubscriptionPayment;
 use App\Models\Billing\SubscriptionPaymentWebhookEvent;
+use App\Models\Billing\SubscriptionRefundRequest;
 use App\Models\Organization\Tenant;
 use App\Services\ModuleEntitlementService;
 use App\Services\NotificationInboxService;
 use App\Services\SharedSecurityStateService;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -243,6 +245,10 @@ class PlatformSubscriptionPaymentService
 
             $finalPrice = round(max(0, $basePriceCents - $discountCents) / 100, 2);
             $discountAmount = round($discountCents / 100, 2);
+            $prorationCreditAmount = 0.0;
+            $changeType = 'new';
+            $scheduledDowngradeStart = null;
+            $prorationNotes = null;
 
             $subId = null;
 
@@ -277,6 +283,10 @@ class PlatformSubscriptionPaymentService
                 }
 
                 // Renew/reactivate existing individual subscription for this module when plan_id & billing_cycle match
+                $selectCols = ['ts.id', 'ts.plan_id', 'ts.billing_cycle'];
+                if (Schema::hasColumn('tenant_subscriptions', 'cancel_at_period_end')) {
+                    $selectCols[] = 'ts.cancel_at_period_end';
+                }
                 $existingModuleSub = DB::table('tenant_subscriptions as ts')
                     ->join('subscription_entitlements as se', 'se.tenant_subscription_id', '=', 'ts.id')
                     ->where('ts.tenant_id', $tenant->id)
@@ -284,7 +294,7 @@ class PlatformSubscriptionPaymentService
                     ->where('se.module_id', $selectedModule)
                     ->whereIn('ts.status', ['active', 'past_due', 'suspended'])
                     ->orderByDesc('ts.id')
-                    ->select('ts.id', 'ts.plan_id', 'ts.billing_cycle')
+                    ->select($selectCols)
                     ->first();
 
                 if (
@@ -292,7 +302,11 @@ class PlatformSubscriptionPaymentService
                     && (int) $existingModuleSub->plan_id === (int) $plan->id
                     && strtolower((string) $existingModuleSub->billing_cycle) === strtolower($resolvedCycle)
                 ) {
+                    if ((bool) ($existingModuleSub->cancel_at_period_end ?? false)) {
+                        throw new \InvalidArgumentException('This subscription is scheduled for cancellation. Please undo cancellation before renewing.');
+                    }
                     $subId = (int) $existingModuleSub->id;
+                    $changeType = 'renewal';
                 }
             } elseif ($planType === 'family') {
                 $hasPendingFamilyPayment = DB::table('tenant_subscriptions as ts')
@@ -312,6 +326,7 @@ class PlatformSubscriptionPaymentService
                     ->where('tenant_id', $tenant->id)
                     ->where('plan_type', 'family')
                     ->whereIn('status', ['active', 'past_due', 'suspended'])
+                    ->where(fn ($q) => $q->whereNull('starts_at')->orWhere('starts_at', '<=', $now))
                     ->orderByDesc('id')
                     ->first();
 
@@ -320,13 +335,51 @@ class PlatformSubscriptionPaymentService
                     && (int) $existingFamilySub->plan_id === (int) $plan->id
                     && strtolower((string) $existingFamilySub->billing_cycle) === strtolower($resolvedCycle)
                 ) {
+                    if ((bool) ($existingFamilySub->cancel_at_period_end ?? false)) {
+                        throw new \InvalidArgumentException('This subscription is scheduled for cancellation. Please undo cancellation before renewing.');
+                    }
                     $subId = (int) $existingFamilySub->id;
+                    $changeType = 'renewal';
+                } elseif (
+                    $existingFamilySub
+                    && $existingFamilySub->status === 'active'
+                    && ! empty($existingFamilySub->expires_at)
+                    && Carbon::parse($existingFamilySub->expires_at)->utc()->gt($now)
+                ) {
+                    $transition = $this->evaluateFamilyTransition(
+                        $existingFamilySub,
+                        $plan,
+                        $resolvedCycle,
+                        max(0, $basePriceCents - $discountCents),
+                        $planCurrency,
+                        $now
+                    );
+
+                    $changeType = $transition['change_type'];
+                    if ($changeType === 'upgrade') {
+                        $prorationCreditCents = $transition['proration_credit_cents'];
+                        $prorationCreditAmount = round($prorationCreditCents / 100, 2);
+                        $netCents = max(0, ($basePriceCents - $discountCents) - $prorationCreditCents);
+                        $finalPrice = round($netCents / 100, 2);
+                        $prorationNotes = sprintf(
+                            'prorated_upgrade:credit_cents=%d;from_sub_id=%d',
+                            $prorationCreditCents,
+                            (int) $existingFamilySub->id
+                        );
+                    } elseif ($changeType === 'downgrade') {
+                        $scheduledDowngradeStart = Carbon::parse($existingFamilySub->expires_at)->utc();
+                        $prorationNotes = sprintf(
+                            'scheduled_downgrade:from_sub_id=%d;starts_at=%s',
+                            (int) $existingFamilySub->id,
+                            $scheduledDowngradeStart->toIso8601String()
+                        );
+                    }
                 }
             }
 
             if ($subId === null) {
-                $scheduledStart = null;
-                if ($planType === 'family' && $scheduleAfterExisting) {
+                $scheduledStart = $scheduledDowngradeStart;
+                if ($scheduledStart === null && $planType === 'family' && $scheduleAfterExisting) {
                     $latestPaidThrough = DB::table('tenant_subscriptions')
                         ->where('tenant_id', $tenant->id)
                         ->where('plan_type', 'module')
@@ -349,7 +402,7 @@ class PlatformSubscriptionPaymentService
                     'status' => 'pending',
                     'billing_cycle' => $resolvedCycle,
                     'agreed_price' => $finalPrice,
-                    'discount_amount' => $discountAmount,
+                    'discount_amount' => round($discountAmount + $prorationCreditAmount, 2),
                     'price' => $finalPrice,
                     'currency' => $planCurrency,
                     'entitlements_json' => json_encode($planType === 'module' ? [$selectedModule] : ($planType === 'family' ? [] : $planModules)),
@@ -361,6 +414,10 @@ class PlatformSubscriptionPaymentService
                     'created_at' => $now,
                     'updated_at' => $now,
                 ];
+
+                if ($prorationNotes !== null && Schema::hasColumn('tenant_subscriptions', 'notes')) {
+                    $subPayload['notes'] = $prorationNotes;
+                }
 
                 if (Schema::hasColumn('tenant_subscriptions', 'plan_type')) {
                     $subPayload['plan_type'] = $planType;
@@ -412,8 +469,11 @@ class PlatformSubscriptionPaymentService
                 'new_values' => array_filter([
                     'status' => 'pending',
                     'plan' => $plan->slug ?? $plan->name,
+                    'change_type' => $changeType,
                     'promo_code' => $promo?->code,
                     'discount_amount' => $promo ? $discountAmount : null,
+                    'proration_credit' => $prorationCreditAmount > 0 ? $prorationCreditAmount : null,
+                    'scheduled_starts_at' => $scheduledDowngradeStart?->toIso8601String(),
                 ], fn ($v) => $v !== null),
                 'triggered_by' => $actorId,
                 'created_at' => $now,
@@ -422,6 +482,9 @@ class PlatformSubscriptionPaymentService
             return [
                 'tenant_subscription_id' => $subId,
                 'payment' => $payment,
+                'change_type' => $changeType,
+                'proration_credit' => $prorationCreditAmount,
+                'scheduled_starts_at' => $scheduledDowngradeStart?->toIso8601String(),
             ];
         });
     }
@@ -814,6 +877,7 @@ class PlatformSubscriptionPaymentService
     {
         $now = now()->utc();
         $expiredPayments = 0;
+        $cancelled = 0;
         $pastDue = 0;
         $suspended = 0;
 
@@ -865,12 +929,85 @@ class PlatformSubscriptionPaymentService
             });
         }
 
+        // 1.5 Finalize voluntary end-of-period cancellations whose paid period has ended (skip 14-day grace period).
+        $hasCancelAtEnd = Schema::hasColumn('tenant_subscriptions', 'cancel_at_period_end');
+        if ($hasCancelAtEnd) {
+            $scheduledCancellations = DB::table('tenant_subscriptions')
+                ->where('status', 'active')
+                ->where('cancel_at_period_end', true)
+                ->whereNotNull('expires_at')
+                ->where('expires_at', '<=', $now)
+                ->get(['id', 'tenant_id']);
+
+            foreach ($scheduledCancellations as $candidate) {
+                $didCancel = DB::transaction(function () use ($candidate, $now) {
+                    DB::table('tenants')->where('id', $candidate->tenant_id)->lockForUpdate()->first();
+                    $lockedSub = DB::table('tenant_subscriptions')
+                        ->where('id', $candidate->id)
+                        ->lockForUpdate()
+                        ->first();
+
+                    if (
+                        ! $lockedSub
+                        || $lockedSub->status !== 'active'
+                        || ! (bool) ($lockedSub->cancel_at_period_end ?? false)
+                        || empty($lockedSub->expires_at)
+                        || Carbon::parse($lockedSub->expires_at)->utc()->gt($now)
+                    ) {
+                        return 0;
+                    }
+
+                    DB::table('tenant_subscriptions')
+                        ->where('id', $lockedSub->id)
+                        ->update([
+                            'status' => 'cancelled',
+                            'cancel_at_period_end' => false,
+                            'cancelled_at' => $now,
+                            'grace_period_ends_at' => null,
+                            'updated_at' => $now,
+                        ]);
+
+                    $this->rebuildDerivedEntitlementsForTenant((int) $lockedSub->tenant_id, $now);
+                    $this->recalculateTenantQuotasFromActiveSubscriptions((int) $lockedSub->tenant_id, $now);
+
+                    SubscriptionBillingEvent::create([
+                        'tenant_subscription_id' => $lockedSub->id,
+                        'event_type' => 'subscription_cancelled',
+                        'old_values' => ['status' => 'active', 'cancel_at_period_end' => true],
+                        'new_values' => [
+                            'status' => 'cancelled',
+                            'cancelled_at' => $now->toIso8601String(),
+                            'grace_period_skipped' => true,
+                        ],
+                        'created_at' => $now,
+                    ]);
+
+                    return 1;
+                }, 3);
+
+                if ($didCancel) {
+                    app(ModuleEntitlementService::class)->invalidateTenantCache((int) $candidate->tenant_id);
+                    $this->recordBillingAudit(
+                        'subscription_cancelled',
+                        (int) $candidate->tenant_id,
+                        (int) $candidate->id,
+                        null,
+                        ['reason' => 'scheduled_end_of_period']
+                    );
+                    $cancelled += $didCancel;
+                }
+            }
+        }
+
         // 2. Move expired active subscriptions into past_due (grace window) using inclusive <= cutoff.
-        $newlyPastDue = DB::table('tenant_subscriptions')
+        $newlyPastDueQuery = DB::table('tenant_subscriptions')
             ->where('status', 'active')
             ->whereNotNull('expires_at')
-            ->where('expires_at', '<=', $now)
-            ->get();
+            ->where('expires_at', '<=', $now);
+        if ($hasCancelAtEnd) {
+            $newlyPastDueQuery->where('cancel_at_period_end', false);
+        }
+        $newlyPastDue = $newlyPastDueQuery->get();
 
         foreach ($newlyPastDue as $sub) {
             $pastDue += DB::transaction(function () use ($sub, $now, $graceDays) {
@@ -983,9 +1120,972 @@ class PlatformSubscriptionPaymentService
 
         return [
             'expired_payments' => $expiredPayments,
+            'cancelled' => $cancelled,
             'past_due' => $pastDue,
             'suspended' => $suspended,
         ];
+    }
+
+    /**
+     * Schedule an active subscription for cancellation at the end of its paid billing period.
+     *
+     * @return array{subscription: object, already_scheduled: bool}
+     */
+    public function scheduleCancellation(
+        Tenant $tenant,
+        string $subscriptionUuid,
+        string $reason,
+        ?string $feedback,
+        ?int $actorId = null,
+        ?string $ip = null,
+        bool $requestRefund = false
+    ): array {
+        $now = now()->utc();
+
+        $result = DB::transaction(function () use ($tenant, $subscriptionUuid, $reason, $feedback, $actorId, $now, $requestRefund) {
+            DB::table('tenants')->where('id', $tenant->id)->lockForUpdate()->firstOrFail();
+
+            $sub = DB::table('tenant_subscriptions')
+                ->where('tenant_id', $tenant->id)
+                ->where('uuid', $subscriptionUuid)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $sub) {
+                throw new ModelNotFoundException('Subscription not found for this organization.');
+            }
+
+            if (strtolower((string) $sub->status) !== 'active') {
+                throw new \InvalidArgumentException('Only active subscriptions can be scheduled for cancellation.');
+            }
+
+            if (empty($sub->expires_at) || Carbon::parse($sub->expires_at)->utc()->lte($now)) {
+                throw new \InvalidArgumentException('This subscription has already expired and cannot be scheduled for cancellation.');
+            }
+
+            // Idempotent duplicate cancellation protection: do not emit duplicate events
+            if ((bool) ($sub->cancel_at_period_end ?? false)) {
+                $existingRefund = Schema::hasTable('subscription_refund_requests')
+                    ? SubscriptionRefundRequest::where('tenant_subscription_id', $sub->id)
+                        ->whereIn('status', ['pending', 'approved', 'processing', 'reconciling'])
+                        ->orderByDesc('id')
+                        ->first()
+                    : null;
+
+                return [
+                    'subscription' => $sub,
+                    'already_scheduled' => true,
+                    'refund_request' => $existingRefund,
+                ];
+            }
+
+            // Prevent conflicting cancellation while a pending renewal/checkout payment exists
+            $hasPendingPayment = SubscriptionPayment::query()
+                ->where('tenant_subscription_id', $sub->id)
+                ->where('status', 'pending')
+                ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', $now))
+                ->exists();
+
+            if ($hasPendingPayment) {
+                throw new \InvalidArgumentException('Cannot cancel while a pending payment is awaiting confirmation.');
+            }
+
+            $cleanFeedback = $feedback !== null && trim($feedback) !== '' ? trim($feedback) : null;
+
+            DB::table('tenant_subscriptions')
+                ->where('id', $sub->id)
+                ->update([
+                    'cancel_at_period_end' => true,
+                    'cancel_requested_at' => $now,
+                    'cancel_requested_by' => $actorId,
+                    'cancellation_reason' => $reason,
+                    'cancellation_feedback' => $cleanFeedback,
+                    'updated_at' => $now,
+                ]);
+
+            SubscriptionBillingEvent::create([
+                'tenant_subscription_id' => $sub->id,
+                'event_type' => 'subscription_cancel_requested',
+                'old_values' => ['cancel_at_period_end' => false],
+                'new_values' => array_filter([
+                    'cancel_at_period_end' => true,
+                    'reason' => $reason,
+                    'request_refund' => $requestRefund,
+                    'expires_at' => Carbon::parse($sub->expires_at)->utc()->toIso8601String(),
+                ], fn ($v) => $v !== null),
+                'triggered_by' => $actorId,
+                'created_at' => $now,
+            ]);
+
+            $refundRequest = null;
+            if ($requestRefund && Schema::hasTable('subscription_refund_requests')) {
+                $preview = $this->computeRefundPreviewForSub($sub, $now);
+                if ($preview['eligible'] && $preview['payment_id'] !== null && $preview['estimated_refund_amount'] > 0) {
+                    $idempotencyKey = 'cancel:'.$sub->uuid.':'.$preview['payment_uuid'];
+                    $existing = SubscriptionRefundRequest::where('idempotency_key', $idempotencyKey)->first();
+                    if ($existing) {
+                        $refundRequest = $existing;
+                    } else {
+                        $refundRequest = SubscriptionRefundRequest::create([
+                            'uuid' => (string) Str::uuid(),
+                            'refund_reference' => 'REF-'.Str::upper(Str::random(8)),
+                            'tenant_id' => $tenant->id,
+                            'tenant_subscription_id' => $sub->id,
+                            'subscription_payment_id' => $preview['payment_id'],
+                            'requested_by' => $actorId,
+                            'refund_type' => $preview['policy'] === 'full' ? 'full' : 'prorated',
+                            'original_amount' => $preview['original_amount'],
+                            'requested_amount' => $preview['estimated_refund_amount'],
+                            'refunded_amount' => 0.00,
+                            'currency' => $preview['currency'],
+                            'reason' => $reason,
+                            'details' => $cleanFeedback,
+                            'status' => 'pending',
+                            'idempotency_key' => $idempotencyKey,
+                        ]);
+
+                        SubscriptionBillingEvent::create([
+                            'tenant_subscription_id' => $sub->id,
+                            'subscription_payment_id' => $preview['payment_id'],
+                            'event_type' => 'refund_requested',
+                            'amount' => $preview['estimated_refund_amount'],
+                            'currency' => $preview['currency'],
+                            'old_values' => ['payment_status' => 'paid'],
+                            'new_values' => [
+                                'refund_request_uuid' => $refundRequest->uuid,
+                                'refund_reference' => $refundRequest->refund_reference,
+                                'refund_type' => $refundRequest->refund_type,
+                                'reason' => $reason,
+                                'source' => 'auto_on_cancel',
+                            ],
+                            'triggered_by' => $actorId,
+                            'created_at' => $now,
+                        ]);
+                    }
+                }
+            }
+
+            $updated = DB::table('tenant_subscriptions')->where('id', $sub->id)->first();
+
+            return [
+                'subscription' => $updated,
+                'already_scheduled' => false,
+                'refund_request' => $refundRequest,
+            ];
+        }, 3);
+
+        if (! $result['already_scheduled']) {
+            app(ModuleEntitlementService::class)->invalidateTenantCache((int) $tenant->id);
+            $this->recordBillingAudit(
+                'subscription_cancel_requested',
+                (int) $tenant->id,
+                (int) $result['subscription']->id,
+                $actorId,
+                [
+                    'reason' => $reason,
+                    'expires_at' => $result['subscription']->expires_at,
+                    'refund_request_uuid' => $result['refund_request']?->uuid,
+                ],
+                $ip
+            );
+        }
+
+        return $result;
+    }
+
+    /**
+     * Server-side refund preview calculation for a tenant subscription (never trusts client amounts).
+     *
+     * @return array<string, mixed>
+     */
+    public function previewRefundForSubscription(Tenant $tenant, string $subscriptionUuid): array
+    {
+        $sub = DB::table('tenant_subscriptions')
+            ->where('tenant_id', $tenant->id)
+            ->where('uuid', $subscriptionUuid)
+            ->first();
+
+        if (! $sub) {
+            throw new ModelNotFoundException('Subscription not found for this organization.');
+        }
+
+        return $this->computeRefundPreviewForSub($sub, now()->utc());
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function computeRefundPreviewForSub(object $sub, Carbon $now): array
+    {
+        $payment = SubscriptionPayment::query()
+            ->where('tenant_subscription_id', $sub->id)
+            ->where('status', 'paid')
+            ->whereNotNull('paid_at')
+            ->whereNotNull('verified_at')
+            ->whereNotNull('applied_at')
+            ->orderByDesc('id')
+            ->first();
+
+        if (! $payment) {
+            return [
+                'eligible' => false,
+                'policy' => 'none',
+                'payment_id' => null,
+                'payment_uuid' => null,
+                'merchant_reference' => null,
+                'original_amount' => 0.0,
+                'remaining_refundable_amount' => 0.0,
+                'estimated_refund_amount' => 0.0,
+                'currency' => strtoupper((string) ($sub->currency ?? 'USD')),
+                'reason_if_ineligible' => 'No verified paid payment found for this subscription.',
+            ];
+        }
+
+        $paidCents = (int) round(((float) ($payment->paid_amount ?? $payment->expected_amount)) * 100);
+        $currency = strtoupper((string) ($payment->paid_currency ?? $payment->expected_currency ?? 'USD'));
+
+        $reservedCents = 0;
+        if (Schema::hasTable('subscription_refund_requests')) {
+            $reservedSum = (float) SubscriptionRefundRequest::query()
+                ->where('subscription_payment_id', $payment->id)
+                ->whereIn('status', ['pending', 'approved', 'processing', 'reconciling', 'completed'])
+                ->selectRaw('COALESCE(SUM(CASE WHEN status IN ("approved", "completed") THEN COALESCE(refunded_amount, approved_amount, requested_amount) ELSE requested_amount END), 0) as total')
+                ->value('total');
+            $reservedCents = (int) round($reservedSum * 100);
+        }
+
+        $remainingRefundableCents = max(0, $paidCents - $reservedCents);
+        if ($remainingRefundableCents <= 0) {
+            return [
+                'eligible' => false,
+                'policy' => 'none',
+                'payment_id' => $payment->id,
+                'payment_uuid' => $payment->uuid,
+                'merchant_reference' => $payment->merchant_reference,
+                'original_amount' => round($paidCents / 100, 2),
+                'remaining_refundable_amount' => 0.0,
+                'estimated_refund_amount' => 0.0,
+                'currency' => $currency,
+                'reason_if_ineligible' => 'This payment already has a pending or completed refund covering the full amount.',
+            ];
+        }
+
+        $startsAt = ! empty($sub->starts_at)
+            ? Carbon::parse($sub->starts_at)->utc()
+            : Carbon::parse($payment->paid_at)->utc();
+        $expiresAt = ! empty($sub->expires_at) ? Carbon::parse($sub->expires_at)->utc() : null;
+
+        if (! $expiresAt || $expiresAt->lte($now)) {
+            return [
+                'eligible' => false,
+                'policy' => 'none',
+                'payment_id' => $payment->id,
+                'payment_uuid' => $payment->uuid,
+                'merchant_reference' => $payment->merchant_reference,
+                'original_amount' => round($paidCents / 100, 2),
+                'remaining_refundable_amount' => round($remainingRefundableCents / 100, 2),
+                'estimated_refund_amount' => 0.0,
+                'currency' => $currency,
+                'reason_if_ineligible' => 'The paid service period has already ended.',
+            ];
+        }
+
+        $totalSeconds = max(1, $startsAt->diffInSeconds($expiresAt, false));
+        $remainingSeconds = max(0, $now->diffInSeconds($expiresAt, false));
+        $ratio = min(1.0, $remainingSeconds / $totalSeconds);
+
+        $paidAt = Carbon::parse($payment->paid_at)->utc();
+        $isWithinFullWindow = $paidAt->diffInHours($now) <= 24;
+        $estimatedCents = $isWithinFullWindow
+            ? $remainingRefundableCents
+            : min($remainingRefundableCents, (int) round($paidCents * $ratio));
+
+        $policy = $estimatedCents >= $paidCents ? 'full' : 'prorated';
+
+        return [
+            'eligible' => $estimatedCents > 0,
+            'policy' => $estimatedCents > 0 ? $policy : 'none',
+            'payment_id' => $payment->id,
+            'payment_uuid' => $payment->uuid,
+            'merchant_reference' => $payment->merchant_reference,
+            'original_amount' => round($paidCents / 100, 2),
+            'remaining_refundable_amount' => round($remainingRefundableCents / 100, 2),
+            'estimated_refund_amount' => round($estimatedCents / 100, 2),
+            'currency' => $currency,
+            'service_starts_at' => $startsAt->toIso8601String(),
+            'service_ends_at' => $expiresAt->toIso8601String(),
+            'reason_if_ineligible' => null,
+        ];
+    }
+
+    /**
+     * Allow an organization to withdraw a pending refund request before admin review.
+     */
+    public function withdrawRefundRequest(
+        Tenant $tenant,
+        string $refundUuid,
+        ?int $actorId = null,
+        ?string $ip = null
+    ): SubscriptionRefundRequest {
+        $now = now()->utc();
+
+        $withdrawn = DB::transaction(function () use ($tenant, $refundUuid, $actorId, $now) {
+            $req = SubscriptionRefundRequest::query()
+                ->where('uuid', $refundUuid)
+                ->where('tenant_id', $tenant->id)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $req) {
+                throw new ModelNotFoundException('Refund request not found.');
+            }
+
+            if ($req->status !== 'pending') {
+                throw new \InvalidArgumentException('Only pending refund requests can be withdrawn.');
+            }
+
+            $req->update(['status' => 'cancelled']);
+
+            SubscriptionBillingEvent::create([
+                'tenant_subscription_id' => $req->tenant_subscription_id,
+                'subscription_payment_id' => $req->subscription_payment_id,
+                'event_type' => 'refund_withdrawn',
+                'amount' => $req->requested_amount,
+                'currency' => $req->currency,
+                'old_values' => ['status' => 'pending'],
+                'new_values' => ['status' => 'cancelled', 'refund_request_uuid' => $req->uuid],
+                'triggered_by' => $actorId,
+                'created_at' => $now,
+            ]);
+
+            return $req->fresh();
+        }, 3);
+
+        $this->recordBillingAudit(
+            'subscription_refund_withdrawn',
+            (int) $tenant->id,
+            (int) $withdrawn->tenant_subscription_id,
+            $actorId,
+            ['refund_request_uuid' => $withdrawn->uuid],
+            $ip
+        );
+
+        return $withdrawn;
+    }
+
+    /**
+     * Undo a scheduled end-of-period cancellation before the paid period expires.
+     *
+     * @return array{subscription: object, already_active: bool}
+     */
+    public function resumeSubscription(
+        Tenant $tenant,
+        string $subscriptionUuid,
+        ?int $actorId = null,
+        ?string $ip = null
+    ): array {
+        $now = now()->utc();
+
+        $result = DB::transaction(function () use ($tenant, $subscriptionUuid, $actorId, $now) {
+            DB::table('tenants')->where('id', $tenant->id)->lockForUpdate()->firstOrFail();
+
+            $sub = DB::table('tenant_subscriptions')
+                ->where('tenant_id', $tenant->id)
+                ->where('uuid', $subscriptionUuid)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $sub) {
+                throw new ModelNotFoundException('Subscription not found for this organization.');
+            }
+
+            if (strtolower((string) $sub->status) !== 'active') {
+                throw new \InvalidArgumentException('This subscription has already ended. Please purchase a new plan to resubscribe.');
+            }
+
+            if (empty($sub->expires_at) || Carbon::parse($sub->expires_at)->utc()->lte($now)) {
+                throw new \InvalidArgumentException('This subscription has already reached its expiration date. Please resubscribe.');
+            }
+
+            if (! (bool) ($sub->cancel_at_period_end ?? false)) {
+                return [
+                    'subscription' => $sub,
+                    'already_active' => true,
+                ];
+            }
+
+            DB::table('tenant_subscriptions')
+                ->where('id', $sub->id)
+                ->update([
+                    'cancel_at_period_end' => false,
+                    'cancel_requested_at' => null,
+                    'cancel_requested_by' => null,
+                    'cancellation_reason' => null,
+                    'cancellation_feedback' => null,
+                    'updated_at' => $now,
+                ]);
+
+            SubscriptionBillingEvent::create([
+                'tenant_subscription_id' => $sub->id,
+                'event_type' => 'subscription_cancel_reversed',
+                'old_values' => ['cancel_at_period_end' => true],
+                'new_values' => ['cancel_at_period_end' => false],
+                'triggered_by' => $actorId,
+                'created_at' => $now,
+            ]);
+
+            $updated = DB::table('tenant_subscriptions')->where('id', $sub->id)->first();
+
+            return [
+                'subscription' => $updated,
+                'already_active' => false,
+            ];
+        }, 3);
+
+        if (! $result['already_active']) {
+            app(ModuleEntitlementService::class)->invalidateTenantCache((int) $tenant->id);
+            $this->recordBillingAudit(
+                'subscription_cancel_reversed',
+                (int) $tenant->id,
+                (int) $result['subscription']->id,
+                $actorId,
+                ['expires_at' => $result['subscription']->expires_at],
+                $ip
+            );
+        }
+
+        return $result;
+    }
+
+    /**
+     * Submit a customer refund request for a verified paid subscription payment within the refund window.
+     */
+    public function requestRefund(
+        Tenant $tenant,
+        string $paymentUuid,
+        string $reason,
+        ?string $details = null,
+        string $refundType = 'full',
+        ?float $requestedAmount = null,
+        ?int $actorId = null,
+        ?string $ip = null
+    ): SubscriptionRefundRequest {
+        $now = now()->utc();
+        $windowDays = max(1, (int) config('billing.refund_window_days', 14));
+
+        $refundRequest = DB::transaction(function () use (
+            $tenant,
+            $paymentUuid,
+            $reason,
+            $details,
+            $refundType,
+            $requestedAmount,
+            $actorId,
+            $now,
+            $windowDays
+        ) {
+            $payment = SubscriptionPayment::query()
+                ->where('uuid', $paymentUuid)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $payment) {
+                throw new ModelNotFoundException('Payment receipt not found.');
+            }
+
+            $sub = DB::table('tenant_subscriptions')
+                ->where('id', $payment->tenant_subscription_id)
+                ->where('tenant_id', $tenant->id)
+                ->first();
+
+            if (! $sub) {
+                throw new ModelNotFoundException('Payment receipt not found for this organization.');
+            }
+
+            if (strtolower((string) $payment->status) !== 'paid' || $payment->paid_at === null) {
+                throw new \InvalidArgumentException('Only verified paid receipts are eligible for a refund request.');
+            }
+
+            $paidAt = Carbon::parse($payment->paid_at)->utc();
+            if ($paidAt->copy()->addDays($windowDays)->lt($now)) {
+                throw new \InvalidArgumentException(
+                    "Refund requests are only eligible within {$windowDays} days of payment. You can still cancel at the end of your billing period."
+                );
+            }
+
+            $alreadyPending = SubscriptionRefundRequest::query()
+                ->where('subscription_payment_id', $payment->id)
+                ->where('status', 'pending')
+                ->exists();
+
+            if ($alreadyPending) {
+                throw new \InvalidArgumentException('A refund request for this payment is already pending review.');
+            }
+
+            $paidAmount = (float) ($payment->paid_amount ?? $payment->expected_amount);
+            $normalizedType = $refundType === 'partial' ? 'partial' : 'full';
+            $amount = $normalizedType === 'partial' && $requestedAmount !== null
+                ? round($requestedAmount, 2)
+                : round($paidAmount, 2);
+
+            if ($amount <= 0 || $amount > $paidAmount + 0.005) {
+                throw new \InvalidArgumentException('Requested refund amount must be greater than zero and cannot exceed the paid amount.');
+            }
+            if ($amount >= $paidAmount - 0.005) {
+                $normalizedType = 'full';
+                $amount = round($paidAmount, 2);
+            }
+
+            $record = SubscriptionRefundRequest::create([
+                'uuid' => (string) Str::uuid(),
+                'refund_reference' => 'REF-'.Str::upper(Str::random(8)),
+                'tenant_id' => $tenant->id,
+                'tenant_subscription_id' => $sub->id,
+                'subscription_payment_id' => $payment->id,
+                'requested_by' => $actorId,
+                'refund_type' => $normalizedType,
+                'original_amount' => round($paidAmount, 2),
+                'requested_amount' => $amount,
+                'refunded_amount' => 0.00,
+                'currency' => strtoupper((string) ($payment->paid_currency ?? $payment->expected_currency ?? 'USD')),
+                'reason' => $reason,
+                'details' => $details !== null && trim($details) !== '' ? trim($details) : null,
+                'status' => 'pending',
+                'idempotency_key' => 'manual:'.$payment->uuid.':'.Str::random(6),
+            ]);
+
+            SubscriptionBillingEvent::create([
+                'tenant_subscription_id' => $sub->id,
+                'subscription_payment_id' => $payment->id,
+                'event_type' => 'refund_requested',
+                'amount' => $amount,
+                'currency' => $record->currency,
+                'old_values' => ['payment_status' => $payment->status],
+                'new_values' => [
+                    'refund_request_uuid' => $record->uuid,
+                    'refund_type' => $normalizedType,
+                    'reason' => $reason,
+                ],
+                'triggered_by' => $actorId,
+                'created_at' => $now,
+            ]);
+
+            return $record;
+        }, 3);
+
+        $this->recordBillingAudit(
+            'subscription_refund_requested',
+            (int) $tenant->id,
+            (int) $refundRequest->tenant_subscription_id,
+            $actorId,
+            [
+                'refund_request_uuid' => $refundRequest->uuid,
+                'refund_type' => $refundRequest->refund_type,
+                'requested_amount' => (float) $refundRequest->requested_amount,
+                'reason' => $refundRequest->reason,
+            ],
+            $ip
+        );
+
+        return $refundRequest;
+    }
+
+    /**
+     * Super Admin review (approve full/partial or reject) of a customer refund request.
+     */
+    public function reviewRefundRequest(
+        string $requestUuid,
+        bool $approve,
+        ?float $approvedAmount,
+        ?string $providerReference,
+        ?string $adminNotes,
+        bool $revokeAccess,
+        User $actor,
+        ?string $ip = null
+    ): SubscriptionRefundRequest {
+        $now = now()->utc();
+        $tenantIdToInvalidate = null;
+
+        $reviewed = DB::transaction(function () use (
+            $requestUuid,
+            $approve,
+            $approvedAmount,
+            $providerReference,
+            $adminNotes,
+            $revokeAccess,
+            $actor,
+            $now,
+            &$tenantIdToInvalidate
+        ) {
+            $req = SubscriptionRefundRequest::query()
+                ->where('uuid', $requestUuid)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $req) {
+                throw new ModelNotFoundException('Refund request not found.');
+            }
+
+            if ($req->status !== 'pending') {
+                throw new \InvalidArgumentException('This refund request has already been reviewed.');
+            }
+
+            $payment = SubscriptionPayment::query()
+                ->where('id', $req->subscription_payment_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $sub = DB::table('tenant_subscriptions')
+                ->where('id', $req->tenant_subscription_id)
+                ->lockForUpdate()
+                ->first();
+
+            $cleanNotes = $adminNotes !== null && trim($adminNotes) !== '' ? trim($adminNotes) : null;
+
+            if (! $approve) {
+                $req->update([
+                    'status' => 'rejected',
+                    'admin_notes' => $cleanNotes,
+                    'rejection_reason' => $cleanNotes,
+                    'reviewed_by' => $actor->id,
+                    'reviewed_at' => $now,
+                ]);
+
+                SubscriptionBillingEvent::create([
+                    'tenant_subscription_id' => $req->tenant_subscription_id,
+                    'subscription_payment_id' => $payment->id,
+                    'event_type' => 'refund_rejected',
+                    'amount' => $req->requested_amount,
+                    'currency' => $req->currency,
+                    'old_values' => ['status' => 'pending'],
+                    'new_values' => [
+                        'status' => 'rejected',
+                        'refund_request_uuid' => $req->uuid,
+                        'admin_notes' => $cleanNotes,
+                    ],
+                    'triggered_by' => $actor->id,
+                    'created_at' => $now,
+                ]);
+
+                return $req->fresh();
+            }
+
+            $paidAmount = (float) ($payment->paid_amount ?? $payment->expected_amount);
+            $finalAmount = $approvedAmount !== null
+                ? round($approvedAmount, 2)
+                : round((float) $req->requested_amount, 2);
+
+            if ($finalAmount <= 0 || $finalAmount > $paidAmount + 0.005) {
+                throw new \InvalidArgumentException('Approved refund amount must be greater than zero and cannot exceed the paid amount.');
+            }
+
+            $cleanRef = $providerReference !== null ? trim($providerReference) : '';
+            if ($cleanRef === '') {
+                throw new \InvalidArgumentException('A provider transfer reference is required to approve a refund.');
+            }
+
+            $isFullRefund = $finalAmount >= $paidAmount - 0.005;
+            $shouldRevoke = $isFullRefund || $revokeAccess;
+
+            $req->update([
+                'status' => 'approved',
+                'refund_type' => $isFullRefund ? 'full' : 'partial',
+                'approved_amount' => $finalAmount,
+                'refunded_amount' => $finalAmount,
+                'provider_reference' => $cleanRef,
+                'admin_notes' => $cleanNotes,
+                'reviewed_by' => $actor->id,
+                'reviewed_at' => $now,
+                'processed_at' => $now,
+                'completed_at' => $now,
+            ]);
+
+            if ($isFullRefund) {
+                $payment->update(['status' => 'refunded']);
+            }
+
+            if ($sub && $shouldRevoke) {
+                $this->cancelPaidSubscription($sub, $now);
+                $this->recalculateTenantQuotasFromActiveSubscriptions((int) $sub->tenant_id, $now);
+                $tenantIdToInvalidate = (int) $sub->tenant_id;
+            }
+
+            SubscriptionBillingEvent::create([
+                'tenant_subscription_id' => $req->tenant_subscription_id,
+                'subscription_payment_id' => $payment->id,
+                'event_type' => 'refund_approved',
+                'amount' => $finalAmount,
+                'currency' => $req->currency,
+                'old_values' => ['status' => 'pending'],
+                'new_values' => [
+                    'status' => 'approved',
+                    'refund_request_uuid' => $req->uuid,
+                    'refund_type' => $isFullRefund ? 'full' : 'partial',
+                    'approved_amount' => $finalAmount,
+                    'provider_reference' => $cleanRef,
+                    'access_revoked' => $shouldRevoke,
+                ],
+                'triggered_by' => $actor->id,
+                'created_at' => $now,
+            ]);
+
+            return $req->fresh();
+        }, 3);
+
+        if ($tenantIdToInvalidate !== null) {
+            app(ModuleEntitlementService::class)->invalidateTenantCache($tenantIdToInvalidate);
+        }
+
+        $this->recordBillingAudit(
+            $approve ? 'subscription_refund_approved' : 'subscription_refund_rejected',
+            (int) $reviewed->tenant_id,
+            (int) $reviewed->tenant_subscription_id,
+            $actor->id,
+            [
+                'refund_request_uuid' => $reviewed->uuid,
+                'status' => $reviewed->status,
+                'approved_amount' => $reviewed->approved_amount !== null ? (float) $reviewed->approved_amount : null,
+                'provider_reference' => $reviewed->provider_reference,
+            ],
+            $ip
+        );
+
+        return $reviewed;
+    }
+
+    /**
+     * Super Admin immediate cancellation: revokes this subscription's benefits immediately,
+     * preserves other unrelated active subscriptions, restores default plan quotas if none remain,
+     * and invalidates Redis caches without deleting any customer data or payment receipts.
+     *
+     * @return array{subscription: object, quotas: array<string, int>, enabled_modules: array<int, string>}
+     */
+    public function cancelSubscriptionImmediately(
+        string $subscriptionUuid,
+        string $reason,
+        ?string $feedback,
+        User $actor,
+        ?string $ip = null
+    ): array {
+        $now = now()->utc();
+
+        $result = DB::transaction(function () use ($subscriptionUuid, $reason, $feedback, $actor, $now) {
+            $sub = DB::table('tenant_subscriptions')
+                ->where('uuid', $subscriptionUuid)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $sub) {
+                throw new ModelNotFoundException('Subscription not found.');
+            }
+
+            $tenant = DB::table('tenants')->where('id', $sub->tenant_id)->lockForUpdate()->firstOrFail();
+
+            if (! in_array(strtolower((string) $sub->status), ['active', 'past_due'], true)) {
+                throw new \InvalidArgumentException('Only active or past-due subscriptions can be cancelled immediately.');
+            }
+
+            $oldStatus = (string) $sub->status;
+            $oldQuotas = [
+                'max_outlets' => (int) ($tenant->max_outlets ?? 1),
+                'max_users' => (int) ($tenant->max_users ?? 1),
+                'max_registers' => (int) ($tenant->max_registers ?? 0),
+            ];
+
+            $cleanFeedback = $feedback !== null && trim($feedback) !== '' ? trim($feedback) : null;
+
+            $updates = [
+                'status' => 'cancelled',
+                'cancelled_at' => $now,
+                'grace_period_ends_at' => null,
+                'updated_at' => $now,
+            ];
+            if (Schema::hasColumn('tenant_subscriptions', 'cancel_at_period_end')) {
+                $updates['cancel_at_period_end'] = false;
+                $updates['cancel_requested_at'] = $sub->cancel_requested_at ?? $now;
+                $updates['cancel_requested_by'] = $actor->id;
+                $updates['cancellation_reason'] = $reason;
+                $updates['cancellation_feedback'] = $cleanFeedback;
+            }
+
+            DB::table('tenant_subscriptions')->where('id', $sub->id)->update($updates);
+
+            $this->rebuildDerivedEntitlementsForTenant((int) $sub->tenant_id, $now);
+            $newQuotas = $this->recalculateTenantQuotasFromActiveSubscriptions((int) $sub->tenant_id, $now);
+
+            SubscriptionBillingEvent::create([
+                'tenant_subscription_id' => $sub->id,
+                'event_type' => 'subscription_cancelled_immediately',
+                'old_values' => [
+                    'status' => $oldStatus,
+                    'quotas' => $oldQuotas,
+                ],
+                'new_values' => [
+                    'status' => 'cancelled',
+                    'cancelled_at' => $now->toIso8601String(),
+                    'reason' => $reason,
+                    'grace_period_skipped' => true,
+                    'quotas' => $newQuotas,
+                ],
+                'triggered_by' => $actor->id,
+                'created_at' => $now,
+            ]);
+
+            return [
+                'tenant_id' => (int) $sub->tenant_id,
+                'subscription' => DB::table('tenant_subscriptions')->where('id', $sub->id)->first(),
+                'quotas' => $newQuotas,
+            ];
+        }, 3);
+
+        $entitlements = app(ModuleEntitlementService::class);
+        $entitlements->invalidateTenantCache($result['tenant_id']);
+        $enabledModules = $entitlements->getEnabledModulesForTenant($result['tenant_id']);
+
+        $this->recordBillingAudit(
+            'subscription_cancelled_immediately',
+            $result['tenant_id'],
+            (int) $result['subscription']->id,
+            $actor->id,
+            [
+                'reason' => $reason,
+                'quotas' => $result['quotas'],
+                'enabled_modules_count' => count($enabledModules),
+            ],
+            $ip
+        );
+
+        return [
+            'subscription' => $result['subscription'],
+            'quotas' => $result['quotas'],
+            'enabled_modules' => $enabledModules,
+        ];
+    }
+
+    /**
+     * Recalculate and restore a tenant's effective default plan quotas and entitlements
+     * based on remaining active paid subscriptions or the configured default free tier.
+     *
+     * @return array{quotas: array<string, int>, enabled_modules: array<int, string>}
+     */
+    public function restoreTenantDefaultPlan(
+        int $tenantId,
+        ?string $reason,
+        User $actor,
+        ?string $ip = null
+    ): array {
+        $now = now()->utc();
+
+        $quotas = DB::transaction(function () use ($tenantId, $now) {
+            DB::table('tenants')->where('id', $tenantId)->lockForUpdate()->firstOrFail();
+            $this->rebuildDerivedEntitlementsForTenant($tenantId, $now);
+
+            return $this->recalculateTenantQuotasFromActiveSubscriptions($tenantId, $now);
+        }, 3);
+
+        $entitlements = app(ModuleEntitlementService::class);
+        $entitlements->invalidateTenantCache($tenantId);
+        $enabledModules = $entitlements->getEnabledModulesForTenant($tenantId);
+
+        $this->recordBillingAudit(
+            'tenant_default_plan_restored',
+            $tenantId,
+            0,
+            $actor->id,
+            [
+                'reason' => $reason ?: 'super_admin_restore_default_plan',
+                'quotas' => $quotas,
+                'enabled_modules_count' => count($enabledModules),
+            ],
+            $ip
+        );
+
+        return [
+            'quotas' => $quotas,
+            'enabled_modules' => $enabledModules,
+        ];
+    }
+
+    /**
+     * Recalculate tenant quotas from remaining active subscriptions without deleting any business data.
+     *
+     * @return array{max_outlets: int, max_registers: int, max_users: int}
+     */
+    private function recalculateTenantQuotasFromActiveSubscriptions(int $tenantId, Carbon $now): array
+    {
+        $selectCols = ['status', 'starts_at', 'expires_at', 'grace_period_ends_at', 'max_outlets', 'max_registers', 'max_users'];
+        if (Schema::hasColumn('tenant_subscriptions', 'cancel_at_period_end')) {
+            $selectCols[] = 'cancel_at_period_end';
+        }
+
+        $activeSubs = DB::table('tenant_subscriptions')
+            ->where('tenant_id', $tenantId)
+            ->whereIn('status', ['active', 'past_due'])
+            ->get($selectCols);
+
+        $eligible = $activeSubs->filter(fn ($s) => ModuleEntitlementService::isPaidSubscriptionEligible($s, $now));
+
+        if ($eligible->isNotEmpty()) {
+            $maxOutlets = (int) $eligible->max('max_outlets');
+            $maxRegisters = (int) $eligible->max('max_registers');
+            $maxUsers = (int) $eligible->max('max_users');
+        } else {
+            $freeTier = Schema::hasTable('client_tiers')
+                ? DB::table('client_tiers')
+                    ->whereIn('code', ['free_personal', 'free'])
+                    ->where('is_active', true)
+                    ->orderBy('default_max_outlets')
+                    ->first()
+                : null;
+            $maxOutlets = (int) ($freeTier->default_max_outlets ?? 1);
+            $maxRegisters = (int) ($freeTier->default_max_registers ?? 0);
+            $maxUsers = (int) ($freeTier->default_max_users ?? 1);
+        }
+
+        $quotas = [
+            'max_outlets' => max(1, $maxOutlets),
+            'max_registers' => max(0, $maxRegisters),
+            'max_users' => max(1, $maxUsers),
+        ];
+
+        $tenantUpdates = array_merge($quotas, ['updated_at' => $now]);
+        if (Schema::hasColumn('tenants', 'status_version')) {
+            $tenantUpdates['status_version'] = DB::raw('COALESCE(status_version, 0) + 1');
+        }
+
+        DB::table('tenants')->where('id', $tenantId)->update($tenantUpdates);
+
+        return $quotas;
+    }
+
+    /**
+     * Safe audit log wrapper for billing lifecycle events (never logs payment secrets).
+     *
+     * @param  array<string, mixed>  $metadata
+     */
+    private function recordBillingAudit(
+        string $action,
+        int $tenantId,
+        int $subscriptionId,
+        ?int $actorId,
+        array $metadata = [],
+        ?string $ip = null
+    ): void {
+        try {
+            if (class_exists(AuditLogController::class)) {
+                AuditLogController::log(
+                    $action,
+                    $actorId,
+                    $tenantId,
+                    'tenant_subscription',
+                    (string) $subscriptionId,
+                    $metadata,
+                    $ip
+                );
+            }
+        } catch (\Throwable) {
+            // Never fail a billing transaction due to secondary audit sink errors
+        }
     }
 
     public function rollOverExpiredTrials(): int
@@ -1250,9 +2350,12 @@ class PlatformSubscriptionPaymentService
             $scheduledFutureStart = $lockedSub->status === 'pending'
                 && ! empty($lockedSub->starts_at)
                 && Carbon::parse($lockedSub->starts_at)->utc()->gt($nowUtc);
+            $isProratedUpgrade = $planType === 'family'
+                && is_string($lockedSub->notes ?? null)
+                && str_starts_with((string) $lockedSub->notes, 'prorated_upgrade:');
 
             $priorSameScopeExpiry = null;
-            if ($planType === 'family') {
+            if ($planType === 'family' && ! $isProratedUpgrade) {
                 $priorSameScopeExpiry = DB::table('tenant_subscriptions')
                     ->where('tenant_id', $lockedSub->tenant_id)
                     ->where('plan_type', 'family')
@@ -1277,14 +2380,20 @@ class PlatformSubscriptionPaymentService
             }
 
             if ($scheduledFutureStart) {
+                // Scheduled downgrade or Family-after-module switch: starts when current paid term ends
                 $base = Carbon::parse($lockedSub->starts_at)->utc();
                 $startsAt = $base->copy();
+            } elseif ($isProratedUpgrade) {
+                // Prorated Family upgrade (e.g., Starter $190 -> Business $390, paid $200 net):
+                // activate upgraded plan for 1 full billing cycle starting now (do not stack 24 months)
+                $base = $nowUtc->copy();
+                $startsAt = $nowUtc->copy();
             } elseif (! empty($lockedSub->expires_at) && Carbon::parse($lockedSub->expires_at)->utc()->gt($nowUtc)) {
-                // Early renewal: extend from the same subscription's paid-through date
+                // Same-plan early renewal: extend expiration from paid-through date
                 $base = Carbon::parse($lockedSub->expires_at)->utc();
                 $startsAt = ! empty($lockedSub->starts_at) ? Carbon::parse($lockedSub->starts_at)->utc() : $nowUtc;
             } elseif ($priorSameScopeExpiry && Carbon::parse($priorSameScopeExpiry)->utc()->gt($nowUtc)) {
-                // Plan tier or billing-cycle switch within the same scope: preserve remaining paid time
+                // Same-tier cycle switch without proration: preserve remaining paid time
                 $base = Carbon::parse($priorSameScopeExpiry)->utc();
                 $startsAt = ! empty($lockedSub->starts_at) ? Carbon::parse($lockedSub->starts_at)->utc() : $nowUtc;
             } else {
@@ -1301,8 +2410,8 @@ class PlatformSubscriptionPaymentService
             };
             $graceEndsAt = $endsAt->copy()->addDays($graceDays);
 
-            // Supersede only prior subscriptions of the exact same scope (never unrelated modules)
-            if ($planType === 'family') {
+            // Supersede prior subscriptions of the exact same scope (never cancel active Family plan on scheduled future downgrade!)
+            if ($planType === 'family' && ! $scheduledFutureStart) {
                 DB::table('tenant_subscriptions')
                     ->where('tenant_id', $lockedSub->tenant_id)
                     ->where('plan_type', 'family')
@@ -1348,6 +2457,13 @@ class PlatformSubscriptionPaymentService
                 'cancelled_at' => null,
                 'updated_at' => $nowUtc,
             ];
+            if (Schema::hasColumn('tenant_subscriptions', 'cancel_at_period_end')) {
+                $subUpdates['cancel_at_period_end'] = false;
+                $subUpdates['cancel_requested_at'] = null;
+                $subUpdates['cancel_requested_by'] = null;
+                $subUpdates['cancellation_reason'] = null;
+                $subUpdates['cancellation_feedback'] = null;
+            }
             if (Schema::hasColumn('tenant_subscriptions', 'suspended_at')) {
                 $subUpdates['suspended_at'] = null;
             }
@@ -1355,7 +2471,30 @@ class PlatformSubscriptionPaymentService
                 $subUpdates['plan_type'] = $planType;
             }
 
+            $hadPriorCancelled = DB::table('tenant_subscriptions')
+                ->where('tenant_id', $lockedSub->tenant_id)
+                ->where('id', '!=', $lockedSub->id)
+                ->where('status', 'cancelled')
+                ->when($planType !== null, fn ($q) => $q->where('plan_type', $planType))
+                ->exists();
+
             DB::table('tenant_subscriptions')->where('id', $lockedSub->id)->update($subUpdates);
+
+            if ($hadPriorCancelled) {
+                SubscriptionBillingEvent::create([
+                    'tenant_subscription_id' => $lockedSub->id,
+                    'event_type' => 'subscription_resubscribed',
+                    'amount' => $lockedSub->agreed_price ?? 0,
+                    'currency' => $lockedSub->currency ?? 'USD',
+                    'old_values' => ['prior_status' => 'cancelled'],
+                    'new_values' => [
+                        'status' => 'active',
+                        'plan_name' => $lockedSub->plan_name,
+                        'expires_at' => $endsAt->toIso8601String(),
+                    ],
+                    'created_at' => $nowUtc,
+                ]);
+            }
 
             $tenantUpdates = [
                 'max_outlets' => max((int) ($tenant->max_outlets ?? 0), (int) ($lockedSub->max_outlets ?? 5)),
@@ -1462,5 +2601,93 @@ class PlatformSubscriptionPaymentService
                     + ($exists ? [] : ['created_at' => $nowUtc]) + ($actorId ? ['activated_by' => $actorId] : [])
             );
         }
+    }
+
+    /**
+     * Classify a Family plan transition (upgrade with prorated unused credit vs. scheduled downgrade)
+     * using normalized monthly rates and unused time on the active Family contract.
+     *
+     * @return array{change_type: string, proration_credit_cents: int}
+     */
+    private function evaluateFamilyTransition(
+        object $existingFamilySub,
+        object $targetPlan,
+        string $targetCycle,
+        int $targetPriceCents,
+        string $targetCurrency,
+        Carbon $now
+    ): array {
+        $existingCurrency = strtoupper((string) ($existingFamilySub->currency ?? 'USD'));
+        $existingPlan = ! empty($existingFamilySub->plan_id)
+            ? DB::table('subscription_plans')->where('id', $existingFamilySub->plan_id)->first()
+            : null;
+
+        $existingPaidCents = (int) round(((float) ($existingFamilySub->agreed_price ?? $existingFamilySub->price ?? 0)) * 100);
+        $existingMonthlyCents = $this->normalizeMonthlyPriceCents(
+            $existingPlan ? (float) ($existingPlan->price_monthly ?? 0) : null,
+            $existingPlan ? (float) ($existingPlan->price_annual ?? 0) : null,
+            $existingPaidCents,
+            (string) ($existingFamilySub->billing_cycle ?? 'monthly')
+        );
+        $targetMonthlyCents = $this->normalizeMonthlyPriceCents(
+            isset($targetPlan->price_monthly) ? (float) $targetPlan->price_monthly : null,
+            isset($targetPlan->price_annual) ? (float) $targetPlan->price_annual : null,
+            $targetPriceCents,
+            $targetCycle
+        );
+
+        // Upgrade: higher tier value (or same tier with higher price)
+        if ($targetMonthlyCents > $existingMonthlyCents) {
+            $creditCents = 0;
+            if ($existingCurrency === strtoupper($targetCurrency) && $existingPaidCents > 0) {
+                $startsAt = ! empty($existingFamilySub->starts_at)
+                    ? Carbon::parse($existingFamilySub->starts_at)->utc()
+                    : Carbon::parse($existingFamilySub->created_at ?? $now)->utc();
+                $expiresAt = Carbon::parse($existingFamilySub->expires_at)->utc();
+
+                $totalSeconds = max(1, $startsAt->diffInSeconds($expiresAt, false));
+                $remainingSeconds = max(0, $now->diffInSeconds($expiresAt, false));
+                $remainingRatio = min(1.0, max(0.0, $remainingSeconds / $totalSeconds));
+                $creditCents = min($targetPriceCents, (int) round($existingPaidCents * $remainingRatio));
+            }
+
+            return [
+                'change_type' => 'upgrade',
+                'proration_credit_cents' => $creditCents,
+            ];
+        }
+
+        // Downgrade: lower tier value -> schedule at current expiration
+        if ($targetMonthlyCents < $existingMonthlyCents) {
+            return [
+                'change_type' => 'downgrade',
+                'proration_credit_cents' => 0,
+            ];
+        }
+
+        return [
+            'change_type' => 'switch',
+            'proration_credit_cents' => 0,
+        ];
+    }
+
+    private function normalizeMonthlyPriceCents(
+        ?float $planMonthly,
+        ?float $planAnnual,
+        int $cyclePriceCents,
+        string $billingCycle
+    ): int {
+        if ($planMonthly !== null && $planMonthly > 0) {
+            return (int) round($planMonthly * 100);
+        }
+        if ($planAnnual !== null && $planAnnual > 0) {
+            return (int) round(($planAnnual / 12) * 100);
+        }
+
+        return match (strtolower($billingCycle)) {
+            'yearly', 'annual' => (int) round($cyclePriceCents / 12),
+            'quarterly' => (int) round($cyclePriceCents / 3),
+            default => $cyclePriceCents,
+        };
     }
 }

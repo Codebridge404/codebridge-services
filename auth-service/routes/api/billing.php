@@ -30,7 +30,25 @@ Route::middleware(['auth:sanctum', 'pos_scope', 'workspace', 'api_rate_limit:sta
         ->middleware('role:super_admin,organization,admin,accountant,outlet_manager');
     Route::post('/checkout', [PlatformBillingController::class, 'initiateCheckout'])
         ->middleware('role:super_admin,organization,admin,accountant');
+    Route::post('/subscriptions/{uuid}/cancel', [PlatformBillingController::class, 'cancelSubscription'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::post('/subscriptions/{uuid}/resume', [PlatformBillingController::class, 'resumeSubscription'])
+        ->middleware('role:super_admin,organization,admin,accountant');
     Route::get('/payments', [PlatformBillingController::class, 'listPayments'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::get('/summary', [PlatformBillingController::class, 'billingSummary'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::get('/history', [PlatformBillingController::class, 'billingHistory'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::get('/subscriptions/{uuid}/refund-preview', [PlatformBillingController::class, 'refundPreview'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::get('/refunds', [PlatformBillingController::class, 'listTenantRefundRequests'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::post('/refunds/{uuid}/withdraw', [PlatformBillingController::class, 'withdrawRefundRequest'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::get('/refund-requests', [PlatformBillingController::class, 'listTenantRefundRequests'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::post('/payments/{uuid}/refund-request', [PlatformBillingController::class, 'storeRefundRequest'])
         ->middleware('role:super_admin,organization,admin,accountant');
 });
 
@@ -39,6 +57,13 @@ Route::middleware(['auth:sanctum', 'pos_scope', 'platform_permission:platform.bi
     Route::get('/providers', [PlatformBillingController::class, 'listProviders']);
     Route::get('/payments', [SuperAdminPlatformController::class, 'listOrders']);
     Route::post('/payments/{uuid}/override', [PlatformBillingController::class, 'overridePayment']);
+    Route::get('/refund-requests', [PlatformBillingController::class, 'listAllRefundRequests']);
+    Route::get('/refunds', [PlatformBillingController::class, 'listAllRefundRequests']);
+    Route::post('/refund-requests/{uuid}/review', [PlatformBillingController::class, 'reviewRefundRequest']);
+    Route::get('/cancellations', [PlatformBillingController::class, 'listSuperAdminCancellations']);
+    Route::post('/subscriptions/{uuid}/cancel', [PlatformBillingController::class, 'superAdminCancelSubscription']);
+    Route::post('/subscriptions/{uuid}/resume', [PlatformBillingController::class, 'superAdminResumeSubscription']);
+    Route::post('/tenants/{tenantId}/restore-default-plan', [PlatformBillingController::class, 'superAdminRestoreDefaultPlan']);
 });
 
 // Platform Super-Admin Only Provider Credential Management (requires super_admin + step-up reauth)

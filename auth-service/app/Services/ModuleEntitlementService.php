@@ -158,6 +158,11 @@ class ModuleEntitlementService
             return true;
         }
 
+        // Voluntary end-of-period cancellations never receive a grace period.
+        if ((bool) ($sub->cancel_at_period_end ?? false)) {
+            return false;
+        }
+
         if (empty($sub->grace_period_ends_at)) {
             return false;
         }
@@ -203,10 +208,15 @@ class ModuleEntitlementService
             SchemaGuard::hasTable('tenant_subscriptions')
             && SchemaGuard::hasColumn('tenant_subscriptions', 'plan_type')
         ) {
+            $selectColumns = ['id', 'plan_type', 'status', 'agreed_price', 'starts_at', 'expires_at', 'grace_period_ends_at'];
+            if (SchemaGuard::hasColumn('tenant_subscriptions', 'cancel_at_period_end')) {
+                $selectColumns[] = 'cancel_at_period_end';
+            }
+
             $typedSubs = DB::table('tenant_subscriptions')
                 ->where('tenant_id', $tenantId)
                 ->whereIn('plan_type', ['module', 'family'])
-                ->get(['id', 'plan_type', 'status', 'agreed_price', 'starts_at', 'expires_at', 'grace_period_ends_at']);
+                ->get($selectColumns);
 
             if ($typedSubs->isNotEmpty()) {
                 $granted = [];
@@ -239,7 +249,9 @@ class ModuleEntitlementService
                 foreach ($typedSubs as $sub) {
                     $trackCutoff($sub->starts_at);
                     $trackCutoff($sub->expires_at);
-                    $trackCutoff($sub->grace_period_ends_at);
+                    if (! (bool) ($sub->cancel_at_period_end ?? false)) {
+                        $trackCutoff($sub->grace_period_ends_at);
+                    }
 
                     if (! self::isPaidSubscriptionEligible($sub, $now)) {
                         continue;
