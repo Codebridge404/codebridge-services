@@ -120,13 +120,11 @@ class DeviceSessionGroupingTest extends TestCase
 
         $this->assertCount(1, $devices);
         $this->assertEquals('198.51.100.88', $devices[0]['last_ip']);
-        // One active session per device + application (previous session superseded & preserved in history)
+        // One active session per device + application (only active session returned; previous superseded session preserved in DB)
         $this->assertEquals(1, $devices[0]['active_sessions_count']);
-        $this->assertCount(2, $devices[0]['sessions']);
-
-        $loginIps = collect($devices[0]['sessions'])->pluck('login_ip')->all();
-        $this->assertContains('187.14.114.16', $loginIps);
-        $this->assertContains('198.51.100.88', $loginIps);
+        $this->assertCount(1, $devices[0]['sessions']);
+        $this->assertEquals('198.51.100.88', $devices[0]['sessions'][0]['last_ip_address']);
+        $this->assertEquals('active', $devices[0]['sessions'][0]['status']);
     }
 
     public function test_different_identifiers_with_same_ip_remain_separate_devices(): void
@@ -453,15 +451,11 @@ class DeviceSessionGroupingTest extends TestCase
 
         $this->assertCount(1, $list->json('data'));
         $sessions = $list->json('data.0.sessions');
-        $this->assertCount(2, $sessions);
+        // Only the active current session is returned (superseded session is not shown as active)
+        $this->assertCount(1, $sessions);
+        $this->assertTrue($sessions[0]['is_current']);
 
-        $otherSessionUuid = collect($sessions)->firstWhere('is_current', false)['id'];
-
-        // Revoke individual session -> only that session is terminated, token2 stays active
-        $this->withToken($token2)
-            ->deleteJson("/api/v1/auth/sessions/{$otherSessionUuid}")
-            ->assertOk();
-
+        // Superseded token1 is rejected while token2 stays active
         $this->withToken($token1)->getJson('/api/v1/auth/sessions')->assertStatus(401);
         $this->withToken($token2)->getJson('/api/v1/auth/sessions')->assertOk();
 

@@ -386,7 +386,7 @@ class SharedSecurityStateService
             return false;
         }
 
-        return self::getTenantStatus($tenantId) === 'suspended';
+        return in_array(strtolower((string) self::getTenantStatus($tenantId)), ['suspended', 'disabled', 'deleted'], true);
     }
 
     public static function sharedStore(): ?Repository

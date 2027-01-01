@@ -690,4 +690,37 @@ class ProductController extends Controller
             'message' => 'Product deleted successfully.',
         ]);
     }
+
+    public function updateStatus(Request $request, $id)
+    {
+        $this->getTenantId($request, true);
+        $validated = $request->validate([
+            'is_active' => ['required', 'boolean'],
+        ]);
+
+        $product = DB::table('products')->where('id', $id)->first();
+        if (! $product) {
+            return response()->json(['status' => 'error', 'message' => 'Product not found'], 404);
+        }
+
+        $this->authorizeTenantResource($product->tenant_id, $request, 'Product');
+
+        DB::table('products')
+            ->where('id', $id)
+            ->update([
+                'is_active' => (bool) $validated['is_active'],
+                'updated_at' => now(),
+            ]);
+
+        TenantCatalogCache::invalidate($product->tenant_id !== null ? (string) $product->tenant_id : null, 'products');
+
+        return response()->json([
+            'status' => 'success',
+            'message' => $validated['is_active'] ? 'Product enabled.' : 'Product disabled.',
+            'data' => [
+                'id' => (int) $id,
+                'is_active' => (bool) $validated['is_active'],
+            ],
+        ]);
+    }
 }

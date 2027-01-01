@@ -20,7 +20,9 @@ use App\Models\Auth\User;
 use App\Models\Security\ApiClient;
 use App\Services\DeviceSessionService;
 use App\Services\JwtService;
+use App\Services\SharedSecurityStateService;
 use App\Services\TwoFactorService;
+use App\Services\UserAuthorizationService;
 use Dedoc\Scramble\Attributes\Response as OpenApiResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -276,6 +278,23 @@ class TwoFactorController extends Controller
                 'The two-factor challenge token has already been consumed or has expired.',
                 HttpStatus::UNPROCESSABLE_ENTITY,
                 ResponseCode::VALIDATION_ERROR
+            );
+        }
+
+        if (isset($user->is_active) && ! (bool) $user->is_active) {
+            return $this->forbiddenResponse(
+                'This account is inactive. Please contact your administrator.',
+                ResponseCode::ACCOUNT_INACTIVE
+            );
+        }
+
+        if ($user->tenant_id
+            && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)
+            && SharedSecurityStateService::isTenantSuspended((int) $user->tenant_id)
+        ) {
+            return $this->forbiddenResponse(
+                'Your organization account is currently suspended. Please contact your administrator.',
+                'TENANT_SUSPENDED'
             );
         }
 

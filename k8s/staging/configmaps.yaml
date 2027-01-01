@@ -654,6 +654,10 @@ data:
             }
 
             # Operations Service Routes
+            location /api/v1/catalog {
+                fastcgi_pass operations_service;
+                include /etc/nginx/fastcgi_php.conf;
+            }
             location /api/v1/operations {
                 fastcgi_pass operations_service;
                 include /etc/nginx/fastcgi_php.conf;
