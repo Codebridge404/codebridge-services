@@ -79,14 +79,17 @@ class SuspendedTenantEnforcementTest extends TestCase
             ->assertOk();
 
         $this->assertEquals('suspended', $suspendRes->json('status'));
-        $this->assertGreaterThanOrEqual(1, (int) $suspendRes->json('revoked_sessions'));
 
-        // 3. Existing logged-in owner session is immediately blocked on /api/v1/me and /api/v1/auth/refresh
-        $meBlocked = $this->withToken($ownerToken)->getJson('/api/v1/me');
-        $this->assertContains($meBlocked->status(), [401, 403]);
+        // 3. Existing logged-in owner session is immediately blocked with 403 TENANT_SUSPENDED on /api/v1/me and /api/v1/auth/refresh
+        $this->withToken($ownerToken)
+            ->getJson('/api/v1/me')
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'TENANT_SUSPENDED');
 
-        $refreshBlocked = $this->postJson('/api/v1/auth/refresh', ['refresh_token' => $ownerRefresh]);
-        $this->assertContains($refreshBlocked->status(), [401, 403, 422]);
+        $this->withoutHeader('Authorization')
+            ->postJson('/api/v1/auth/refresh', ['refresh_token' => $ownerRefresh])
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'TENANT_SUSPENDED');
 
         // 4. Owner cannot log in while tenant is suspended
         $this->withoutHeader('Authorization')->withHeaders([

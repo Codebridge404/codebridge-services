@@ -19,7 +19,6 @@ use App\Http\Resources\Tenant\TenantResource;
 use App\Http\Resources\User\UserResource;
 use App\Models\Auth\User;
 use App\Models\Organization\Tenant;
-use App\Services\DeviceSessionService;
 use App\Services\ImageService;
 use App\Services\JwtService;
 use App\Services\ModuleEntitlementService;
@@ -635,9 +634,6 @@ class TenantController extends Controller
                 DB::table('tenants')->where('id', $id)->update(['status_version' => $nextVer]);
             }
             SharedSecurityStateService::publishTenantStatus((int) $id, $nextStatus, $nextVer);
-            if (in_array($nextStatus, ['suspended', 'disabled', 'deleted'], true)) {
-                app(DeviceSessionService::class)->revokeTenantSessions((int) $id, 'tenant_suspended');
-            }
         }
 
         // Update Owner details if provided
@@ -914,17 +910,11 @@ class TenantController extends Controller
             SharedSecurityStateService::publishTenantStatus((int) $id, $newStatus, $nextVersion);
         });
 
-        $revokedSessionsCount = 0;
-        if (in_array(strtolower((string) $newStatus), ['suspended', 'disabled', 'deleted'], true)) {
-            $revokedSessionsCount = app(DeviceSessionService::class)->revokeTenantSessions((int) $id, 'tenant_suspended');
-        }
-
         return response()->json([
             'success' => true,
             'message' => 'Tenant account has been '.($newStatus === 'suspended' ? 'suspended' : 'reactivated').' successfully.',
             'status' => $newStatus,
             'status_version' => $nextVersion,
-            'revoked_sessions' => $revokedSessionsCount,
         ]);
     }
 

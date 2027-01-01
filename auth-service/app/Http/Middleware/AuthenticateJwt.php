@@ -131,6 +131,7 @@ class AuthenticateJwt
                     : ($user->tenant_id ? (int) $user->tenant_id : null);
 
                 if ($effectiveTenantId
+                    && ! $request->is('api/v1/auth/authorize-context')
                     && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)
                     && SharedSecurityStateService::isTenantSuspended($effectiveTenantId)
                 ) {
