@@ -7,6 +7,7 @@
  */
 
 use App\Http\Controllers\Billing\PlatformBillingController;
+use App\Http\Controllers\Billing\SubscriptionAddonController;
 use App\Http\Controllers\System\SuperAdminPlatformController;
 use Illuminate\Support\Facades\Route;
 
@@ -50,6 +51,18 @@ Route::middleware(['auth:sanctum', 'pos_scope', 'workspace', 'api_rate_limit:sta
         ->middleware('role:super_admin,organization,admin,accountant');
     Route::post('/payments/{uuid}/refund-request', [PlatformBillingController::class, 'storeRefundRequest'])
         ->middleware('role:super_admin,organization,admin,accountant');
+    Route::get('/addons', [SubscriptionAddonController::class, 'listAvailableAddons'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::get('/addons/active', [SubscriptionAddonController::class, 'listActiveTenantAddons'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::post('/addons/preview', [SubscriptionAddonController::class, 'preview'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::post('/addons/checkout', [SubscriptionAddonController::class, 'checkout'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::post('/addons/{uuid}/cancel', [SubscriptionAddonController::class, 'cancel'])
+        ->middleware('role:super_admin,organization,admin,accountant');
+    Route::get('/usage', [SubscriptionAddonController::class, 'usage'])
+        ->middleware('role:super_admin,organization,admin,accountant,outlet_manager');
 });
 
 // Platform Billing Operations (Platform Billing Operators & Super Admin)
@@ -64,6 +77,10 @@ Route::middleware(['auth:sanctum', 'pos_scope', 'platform_permission:platform.bi
     Route::post('/subscriptions/{uuid}/cancel', [PlatformBillingController::class, 'superAdminCancelSubscription']);
     Route::post('/subscriptions/{uuid}/resume', [PlatformBillingController::class, 'superAdminResumeSubscription']);
     Route::post('/tenants/{tenantId}/restore-default-plan', [PlatformBillingController::class, 'superAdminRestoreDefaultPlan']);
+    Route::get('/addons', [SubscriptionAddonController::class, 'superAdminIndex']);
+    Route::post('/addons', [SubscriptionAddonController::class, 'superAdminStore']);
+    Route::put('/addons/{uuid}', [SubscriptionAddonController::class, 'superAdminUpdate']);
+    Route::patch('/addons/{uuid}/status', [SubscriptionAddonController::class, 'superAdminToggleStatus']);
 });
 
 // Platform Super-Admin Only Provider Credential Management (requires super_admin + step-up reauth)

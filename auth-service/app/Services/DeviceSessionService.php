@@ -552,6 +552,7 @@ class DeviceSessionService
         $jwtToken = $this->jwtService->generateTokenForUser($user, [
             'sid' => $userSession->uuid,
             'client_id' => $client->uuid,
+            'tenant_id' => $userSession->tenant_id ?? $user->tenant_id,
             'amr' => $amr,
         ]);
 
@@ -596,6 +597,50 @@ class DeviceSessionService
     }
 
     /**
+     * Immediately revoke all active sessions, refresh tokens, and PATs belonging to a suspended tenant.
+     * Platform super admins are excluded so they remain logged into the control plane.
+     */
+    public function revokeTenantSessions(int $tenantId, string $reason = 'tenant_suspended'): int
+    {
+        $tenantUserIds = DB::table('tenant_users')
+            ->where('tenant_id', $tenantId)
+            ->pluck('user_id')
+            ->map(fn ($uid) => (int) $uid)
+            ->unique()
+            ->values()
+            ->all();
+
+        $sessions = UserSession::query()
+            ->with('user')
+            ->whereNull('revoked_at')
+            ->where(function ($q) use ($tenantId, $tenantUserIds) {
+                $q->where('tenant_id', $tenantId);
+                if (! empty($tenantUserIds)) {
+                    $q->orWhere(function ($sub) use ($tenantUserIds) {
+                        $sub->whereNull('tenant_id')->whereIn('user_id', $tenantUserIds);
+                    });
+                }
+            })
+            ->get();
+
+        $revoked = 0;
+        foreach ($sessions as $session) {
+            if ($session->user && UserAuthorizationService::hasPlatformSuperAdminRole($session->user)) {
+                continue;
+            }
+            $session->revoke($reason);
+            try {
+                $this->jwtService->revokeSessionUuid($session->uuid);
+            } catch (\Throwable) {
+                // Best-effort cache revocation
+            }
+            $revoked++;
+        }
+
+        return $revoked;
+    }
+
+    /**
      * Build grouped device list for GET /api/v1/auth/sessions, preserving
      * backward-compatible flat fields for existing UI and tests while grouping
      * login sessions under each recognized device.
@@ -631,22 +676,22 @@ class DeviceSessionService
             $isCurrentDevice = $currentSession !== null
                 && (int) $currentSession->user_device_id === (int) $device->id;
 
-            $formattedSessions = $allSessions->map(function (UserSession $s) use ($currentSession) {
-                $isActive = $s->isActive();
-                $status = $s->revoked_at ? 'revoked' : ($isActive ? 'active' : 'expired');
+            $formattedSessions = $activeSessions->map(function (UserSession $s) use ($currentSession) {
+                $latestIp = $s->last_ip_address ?? $s->ip_address;
 
                 return [
                     'id' => $s->uuid,
                     'uuid' => $s->uuid,
                     'login_ip' => $s->login_ip ?? $s->ip_address,
-                    'ip_address' => $s->ip_address,
+                    'ip_address' => $latestIp,
+                    'last_ip_address' => $latestIp,
                     'is_current' => $currentSession !== null && (int) $currentSession->id === (int) $s->id,
-                    'is_active' => $isActive,
-                    'status' => $status,
+                    'is_active' => true,
+                    'status' => 'active',
                     'last_seen_at' => $s->last_seen_at?->toIso8601String(),
                     'created_at' => $s->created_at?->toIso8601String(),
                     'expires_at' => $s->expires_at?->toIso8601String(),
-                    'revoked_at' => $s->revoked_at?->toIso8601String(),
+                    'revoked_at' => null,
                 ];
             })->values()->all();
 

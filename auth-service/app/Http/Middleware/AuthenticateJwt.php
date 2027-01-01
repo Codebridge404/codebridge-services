@@ -5,6 +5,7 @@ namespace App\Http\Middleware;
 use App\Models\Auth\User;
 use App\Models\Auth\UserSession;
 use App\Models\Security\SecurityEvent;
+use App\Services\ClientIpResolver;
 use App\Services\JwtService;
 use App\Services\SharedSecurityStateService;
 use App\Services\UserAuthorizationService;
@@ -125,9 +126,15 @@ class AuthenticateJwt
                     ], 401);
                 }
 
-                if ($user->tenant_id
+                $tenantIdToCheck = $request->is('api/v1/auth/authorize-context')
+                    ? ($user->tenant_id ? (int) $user->tenant_id : null)
+                    : ((isset($payload['tenant_id']) && is_numeric($payload['tenant_id']))
+                        ? (int) $payload['tenant_id']
+                        : ($user->tenant_id ? (int) $user->tenant_id : null));
+
+                if ($tenantIdToCheck
                     && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)
-                    && SharedSecurityStateService::isTenantSuspended((int) $user->tenant_id)
+                    && SharedSecurityStateService::isTenantSuspended($tenantIdToCheck)
                 ) {
                     return response()->json([
                         'status' => 'error',
@@ -185,7 +192,7 @@ class AuthenticateJwt
                                     'message' => 'Session has expired due to inactivity.',
                                 ], 401);
                             }
-                            $session->touchLastSeen(\App\Services\ClientIpResolver::resolve($request), $request->userAgent(), request: $request);
+                            $session->touchLastSeen(ClientIpResolver::resolve($request), $request->userAgent(), request: $request);
                             $user->withAccessToken($pat);
                         } else {
                             $lastActive = $session->last_seen_at ?? $session->created_at;
@@ -198,7 +205,7 @@ class AuthenticateJwt
                                     'message' => 'Session has expired due to inactivity.',
                                 ], 401);
                             }
-                            $session->touchLastSeen(\App\Services\ClientIpResolver::resolve($request), $request->userAgent(), request: $request);
+                            $session->touchLastSeen(ClientIpResolver::resolve($request), $request->userAgent(), request: $request);
                             $user->withAccessToken($session);
                         }
                     } else {

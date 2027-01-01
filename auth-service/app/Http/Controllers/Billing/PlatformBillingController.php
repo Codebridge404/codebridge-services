@@ -82,8 +82,14 @@ class PlatformBillingController extends Controller
             ->orderByDesc('id')
             ->first();
 
+        $paymentRelations = ['tenantSubscription:id,plan_name,billing_cycle', 'providerAccount:id,name,provider'];
+        if (Schema::hasTable('subscription_payment_items')) {
+            $paymentRelations[] = 'items';
+        }
+
         $payments = $subscription
-            ? SubscriptionPayment::where('tenant_subscription_id', $subscription->id)
+            ? SubscriptionPayment::with($paymentRelations)
+                ->where('tenant_subscription_id', $subscription->id)
                 ->orderByDesc('id')
                 ->limit(25)
                 ->get()
@@ -121,11 +127,16 @@ class PlatformBillingController extends Controller
             ->orderByDesc('id')
             ->first();
 
+        $registersUsed = Schema::hasTable('outlets') && Schema::hasColumn('outlets', 'registers_count')
+            ? (int) DB::table('outlets')->where('tenant_id', (int) $tenantId)->sum('registers_count')
+            : 0;
+
         $usage = [
             'outlets_used' => $outletsUsed,
             'max_outlets' => (int) ($tenant?->max_outlets ?? $effectiveSubscription?->max_outlets ?? 1),
             'staff_used' => $staffUsed,
             'max_staff' => (int) ($tenant?->max_users ?? $effectiveSubscription?->max_users ?? 5),
+            'registers_used' => $registersUsed,
             'max_registers' => (int) ($tenant?->max_registers ?? $effectiveSubscription?->max_registers ?? 2),
             'enabled_modules_count' => $enabledModulesCount,
         ];
@@ -744,7 +755,12 @@ class PlatformBillingController extends Controller
             return response()->json(['success' => false, 'message' => 'Tenant context is required.'], 422);
         }
 
-        $payments = SubscriptionPayment::query()
+        $paymentRelations = ['tenantSubscription:id,plan_name,billing_cycle', 'providerAccount:id,name,provider'];
+        if (Schema::hasTable('subscription_payment_items')) {
+            $paymentRelations[] = 'items';
+        }
+
+        $payments = SubscriptionPayment::with($paymentRelations)
             ->whereHas('tenantSubscription', fn ($q) => $q->where('tenant_id', (int) $tenantId))
             ->orderByDesc('id')
             ->limit(50)

@@ -32,6 +32,7 @@ use App\Models\Organization\TenantUser;
 use App\Models\Organization\TenantUserOutlet;
 use App\Models\Security\ApiClient;
 use App\Models\Security\SecurityEvent;
+use App\Services\ClientIpResolver;
 use App\Services\DeviceDetectorService;
 use App\Services\DeviceSessionService;
 use App\Services\ImageService;
@@ -200,6 +201,29 @@ class AuthController extends Controller
         Cache::forget($failedKey);
         Cache::forget($lockedKey);
         Cache::forget($expiresKey);
+
+        // Block login when user's organization is suspended (platform super admins exempt; multi-org users fall back to an active org)
+        if ($user->tenant_id && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)) {
+            if (SharedSecurityStateService::isTenantSuspended((int) $user->tenant_id)) {
+                $alternateActiveTenantId = DB::table('tenant_users as tu')
+                    ->join('tenants as t', 't.id', '=', 'tu.tenant_id')
+                    ->where('tu.user_id', $user->id)
+                    ->where('tu.status', 'active')
+                    ->whereNotIn('t.status', ['suspended', 'disabled', 'deleted'])
+                    ->value('t.id');
+
+                if ($alternateActiveTenantId) {
+                    $user->requestTenantId = (int) $alternateActiveTenantId;
+                    $user->pendingTenantId = (int) $alternateActiveTenantId;
+                    $user->unsetRelation('roles');
+                } else {
+                    return $this->forbiddenResponse(
+                        message: 'Your organization account is currently suspended. Please contact your administrator.',
+                        errorCode: 'TENANT_SUSPENDED'
+                    );
+                }
+            }
+        }
 
         // MFA verification check
         if ((bool) ($user->two_factor_enabled ?? false)) {
@@ -642,7 +666,7 @@ class AuthController extends Controller
             }
 
             $session = $rotated['session'];
-            $session->touchLastSeen(\App\Services\ClientIpResolver::resolve($request), $request->userAgent(), force: true, request: $request, eventType: 'refresh');
+            $session->touchLastSeen(ClientIpResolver::resolve($request), $request->userAgent(), force: true, request: $request, eventType: 'refresh');
             $user = $session->user;
 
             if (! $user) {
@@ -670,8 +694,32 @@ class AuthController extends Controller
                 );
             }
 
-            if ($user->tenant_id) {
-                $tenant = DB::table('tenants')->where('id', $user->tenant_id)->first();
+            $activeTenantId = $session->tenant_id
+                ? (int) $session->tenant_id
+                : ($user->tenant_id ? (int) $user->tenant_id : null);
+
+            if ($activeTenantId
+                && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)
+                && SharedSecurityStateService::isTenantSuspended($activeTenantId)
+            ) {
+                $session->revoke('tenant_suspended');
+                $res = $this->forbiddenResponse(
+                    'Your organization account is currently suspended.',
+                    'TENANT_SUSPENDED'
+                );
+                foreach ($this->forgetRefreshTokenCookies($request) as $c) {
+                    $res->withCookie($c);
+                }
+
+                return $res;
+            }
+
+            if ($activeTenantId) {
+                $user->requestTenantId = $activeTenantId;
+                $user->pendingTenantId = $activeTenantId;
+                $user->unsetRelation('roles');
+
+                $tenant = DB::table('tenants')->where('id', $activeTenantId)->first();
                 if ($tenant) {
                     $user->tenant_name = $tenant->name;
                     $user->company_name = $tenant->name;
@@ -685,6 +733,7 @@ class AuthController extends Controller
             $newAccessToken = $jwtService->generateTokenForUser($user, [
                 'sid' => $session->uuid,
                 'client_id' => $session->client?->uuid,
+                'tenant_id' => $activeTenantId,
                 'permissions' => $session->permissions ?? [],
             ]);
 
@@ -1990,8 +2039,12 @@ class AuthController extends Controller
     public function me(Request $request)
     {
         $user = $request->user();
-        if ($user && $user->tenant_id) {
-            $tenant = DB::table('tenants')->where('id', $user->tenant_id)->first();
+        $sessionTenantId = $request->attributes->get('user_session')?->tenant_id;
+        $activeTenantId = $sessionTenantId ?: $user?->tenant_id;
+
+        if ($user && $activeTenantId) {
+            $user->requestTenantId = (int) $activeTenantId;
+            $tenant = DB::table('tenants')->where('id', (int) $activeTenantId)->first();
             if ($tenant) {
                 $user->tenant_name = $tenant->name;
                 $user->company_name = $tenant->name;
@@ -2056,7 +2109,10 @@ class AuthController extends Controller
             }
         }
 
-        $activeTenantId = $user->tenant_id ? (int) $user->tenant_id : null;
+        $sessionTenantId = $request->attributes->get('user_session')?->tenant_id;
+        $activeTenantId = $sessionTenantId
+            ? (int) $sessionTenantId
+            : ($user->tenant_id ? (int) $user->tenant_id : null);
 
         $data = $memberships->map(function ($m) use ($rolesByTenant, $activeTenantId) {
             $tid = (int) $m->id;

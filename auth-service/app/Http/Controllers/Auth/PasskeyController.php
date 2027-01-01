@@ -11,6 +11,8 @@ use App\Services\DeviceSessionService;
 use App\Services\JwtService;
 use App\Services\PasskeyChallengeStore;
 use App\Services\PasskeyService;
+use App\Services\SharedSecurityStateService;
+use App\Services\UserAuthorizationService;
 use Dedoc\Scramble\Attributes\Response as OpenApiResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -177,6 +179,25 @@ class PasskeyController extends Controller
                 'code' => 'AUTHENTICATION_FAILED',
                 'message' => $e->getMessage(),
             ], 401);
+        }
+
+        if (isset($user->is_active) && ! (bool) $user->is_active) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'ACCOUNT_INACTIVE',
+                'message' => 'This account is inactive. Please contact your administrator.',
+            ], 403);
+        }
+
+        if ($user->tenant_id
+            && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)
+            && SharedSecurityStateService::isTenantSuspended((int) $user->tenant_id)
+        ) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'TENANT_SUSPENDED',
+                'message' => 'Your organization account is currently suspended. Please contact your administrator.',
+            ], 403);
         }
 
         // Resolve ApiClient

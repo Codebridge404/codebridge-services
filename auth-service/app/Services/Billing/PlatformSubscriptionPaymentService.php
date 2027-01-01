@@ -735,7 +735,12 @@ class PlatformSubscriptionPaymentService
             $tenantIdForCache = null;
             if ($sub) {
                 $tenantIdForCache = (int) $sub->tenant_id;
-                $this->activateSubscriptionAndEntitlements($sub, $now);
+                $activatedAddons = app(SubscriptionAddonService::class)->activateAddonsForPayment($payment, $now);
+                if ($activatedAddons > 0) {
+                    $this->recalculateTenantQuotasFromActiveSubscriptions($tenantIdForCache, $now);
+                } else {
+                    $this->activateSubscriptionAndEntitlements($sub, $now);
+                }
             }
 
             SubscriptionBillingEvent::create([
@@ -823,7 +828,12 @@ class PlatformSubscriptionPaymentService
 
             $sub = DB::table('tenant_subscriptions')->where('id', $locked->tenant_subscription_id)->first();
             if ($sub && $firstApplication) {
-                $this->activateSubscriptionAndEntitlements($sub, $now);
+                $activatedAddons = app(SubscriptionAddonService::class)->activateAddonsForPayment($locked, $now);
+                if ($activatedAddons > 0) {
+                    $this->recalculateTenantQuotasFromActiveSubscriptions((int) $sub->tenant_id, $now);
+                } else {
+                    $this->activateSubscriptionAndEntitlements($sub, $now);
+                }
             }
             if ($sub && $locked->applied_at !== null && in_array($targetStatus, ['refunded', 'reversed'], true)) {
                 $this->cancelPaidSubscription($sub, $now);
@@ -2013,7 +2023,7 @@ class PlatformSubscriptionPaymentService
      */
     private function recalculateTenantQuotasFromActiveSubscriptions(int $tenantId, Carbon $now): array
     {
-        $selectCols = ['status', 'starts_at', 'expires_at', 'grace_period_ends_at', 'max_outlets', 'max_registers', 'max_users'];
+        $selectCols = ['id', 'status', 'starts_at', 'expires_at', 'grace_period_ends_at', 'max_outlets', 'max_registers', 'max_users'];
         if (Schema::hasColumn('tenant_subscriptions', 'cancel_at_period_end')) {
             $selectCols[] = 'cancel_at_period_end';
         }
@@ -2026,10 +2036,19 @@ class PlatformSubscriptionPaymentService
         $eligible = $activeSubs->filter(fn ($s) => ModuleEntitlementService::isPaidSubscriptionEligible($s, $now));
 
         if ($eligible->isNotEmpty()) {
-            $maxOutlets = (int) $eligible->max('max_outlets');
-            $maxRegisters = (int) $eligible->max('max_registers');
-            $maxUsers = (int) $eligible->max('max_users');
+            $eligibleIds = $eligible->pluck('id')->map(fn ($id) => (int) $id)->all();
+            $bonuses = app(SubscriptionAddonService::class)->getActiveAddonBonuses($tenantId, $eligibleIds, $now);
+            $maxOutlets = (int) $eligible->max('max_outlets') + $bonuses['outlet'];
+            $maxRegisters = (int) $eligible->max('max_registers') + $bonuses['register'];
+            $maxUsers = (int) $eligible->max('max_users') + $bonuses['staff'];
         } else {
+            // When no paid subscriptions remain, disable any active add-ons tied to this tenant
+            if (Schema::hasTable('tenant_subscription_addons')) {
+                DB::table('tenant_subscription_addons')
+                    ->where('tenant_id', $tenantId)
+                    ->where('status', 'active')
+                    ->update(['status' => 'expired', 'updated_at' => $now]);
+            }
             $freeTier = Schema::hasTable('client_tiers')
                 ? DB::table('client_tiers')
                     ->whereIn('code', ['free_personal', 'free'])
@@ -2304,7 +2323,12 @@ class PlatformSubscriptionPaymentService
             $payment->update(['status' => 'paid', 'paid_at' => $now, 'verified_at' => $now, 'applied_at' => $now,
                 'paid_amount' => $payment->paid_amount ?? $payment->expected_amount,
                 'paid_currency' => $payment->paid_currency ?? $payment->expected_currency]);
-            $this->activateSubscriptionAndEntitlements($sub, $now, $actorId);
+            $activatedAddons = app(SubscriptionAddonService::class)->activateAddonsForPayment($payment, $now);
+            if ($activatedAddons > 0) {
+                $this->recalculateTenantQuotasFromActiveSubscriptions((int) $sub->tenant_id, $now);
+            } else {
+                $this->activateSubscriptionAndEntitlements($sub, $now, $actorId);
+            }
             DB::afterCommit(fn () => app(ModuleEntitlementService::class)->invalidateTenantCache($sub->tenant_id));
         } else {
             $payment->status = 'rejected';
@@ -2312,6 +2336,25 @@ class PlatformSubscriptionPaymentService
                 $payment->notes = $reason;
             }
             $payment->save();
+
+            if (Schema::hasTable('subscription_payment_items') && Schema::hasTable('tenant_subscription_addons')) {
+                $addonIds = DB::table('subscription_payment_items')
+                    ->where('subscription_payment_id', $payment->id)
+                    ->where('item_type', 'addon')
+                    ->whereNotNull('tenant_subscription_addon_id')
+                    ->pluck('tenant_subscription_addon_id')
+                    ->all();
+                if (! empty($addonIds)) {
+                    DB::table('tenant_subscription_addons')
+                        ->whereIn('id', $addonIds)
+                        ->where('status', 'pending')
+                        ->update([
+                            'status' => 'cancelled',
+                            'cancelled_at' => $now,
+                            'updated_at' => $now,
+                        ]);
+                }
+            }
         }
         $sub = DB::table('tenant_subscriptions')->find($sub->id);
         if (Schema::hasTable('subscription_billing_events')) {

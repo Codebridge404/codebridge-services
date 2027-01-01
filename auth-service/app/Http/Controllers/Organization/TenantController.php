@@ -627,6 +627,15 @@ class TenantController extends Controller
 
         DB::table('tenants')->where('id', $id)->update($updateData);
 
+        if ($request->has('status')) {
+            $nextStatus = strtolower((string) $request->input('status'));
+            $nextVer = ((int) ($tenant->status_version ?? 1)) + 1;
+            if (SchemaGuard::hasColumn('tenants', 'status_version')) {
+                DB::table('tenants')->where('id', $id)->update(['status_version' => $nextVer]);
+            }
+            SharedSecurityStateService::publishTenantStatus((int) $id, $nextStatus, $nextVer);
+        }
+
         // Update Owner details if provided
         if ($request->filled('owner_id')) {
             DB::table('tenant_users')->updateOrInsert(

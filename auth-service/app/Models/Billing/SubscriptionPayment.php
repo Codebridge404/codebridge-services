@@ -5,6 +5,7 @@ namespace App\Models\Billing;
 use App\Models\Organization\TenantSubscription;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Str;
 
 class SubscriptionPayment extends Model
@@ -55,5 +56,10 @@ class SubscriptionPayment extends Model
     public function providerAccount(): BelongsTo
     {
         return $this->belongsTo(PaymentProviderAccount::class, 'provider_account_id');
+    }
+
+    public function items(): HasMany
+    {
+        return $this->hasMany(SubscriptionPaymentItem::class, 'subscription_payment_id');
     }
 }

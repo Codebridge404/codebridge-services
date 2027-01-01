@@ -7,22 +7,29 @@ use App\Services\TenantAuthorizationService;
 use App\Support\TenantCatalogCache;
 use App\Traits\ResolvesTenantContext;
 use Illuminate\Http\Request;
-use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 
 /**
  * [BD-0012] Dynamic Multi-Tier Product Category & Taxonomy Hierarchy Controller
  *
  * @ticket BD-0012
+ *
  * @component operations-service
+ *
  * @file codebridge-services/operations-service/app/Http/Controllers/Api/V1/CategoryController.php
+ *
  * @related-model App\Models\Category, App\Models\Product
+ *
  * @entry-point GET /api/v1/categories, POST /api/v1/categories, PUT /api/v1/categories/{id}
+ *
  * @routes
  *  - GET /api/v1/categories
  *  - POST /api/v1/categories
  *  - PUT /api/v1/categories/{id}
  *  - DELETE /api/v1/categories/{id}
+ *
  * @date-time 2026-10-23T15:40:00+07:00
  *
  * Process Capabilities:
@@ -60,14 +67,14 @@ class CategoryController extends Controller
                     ->leftJoin('categories as parent', 'c.parent_id', '=', 'parent.id');
 
                 // Scope to tenant organization strictly
-                if (!empty($tenantId) && $tenantId !== 'all') {
+                if (! empty($tenantId) && $tenantId !== 'all') {
                     $hasTenantCategories = DB::table('categories')->where('tenant_id', $tenantId)->exists();
                     if ($hasTenantCategories) {
                         $query->where('c.tenant_id', $tenantId);
                     } else {
                         $query->where(function ($q) use ($tenantId) {
                             $q->where('c.tenant_id', $tenantId)
-                              ->orWhereNull('c.tenant_id');
+                                ->orWhereNull('c.tenant_id');
                         });
                     }
                 } elseif ($tenantId === 'all' && $isPlatformSuperAdmin) {
@@ -82,21 +89,21 @@ class CategoryController extends Controller
                     $query->whereNotNull('c.parent_id');
                 }
 
-                if (!empty($search)) {
+                if (! empty($search)) {
                     $escapedSearch = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], trim((string) $search));
                     $query->where('c.name', 'like', "%{$escapedSearch}%");
                 }
 
                 $paginator = $query->select(
-                        'c.id',
-                        'c.tenant_id',
-                        'c.name',
-                        'c.slug',
-                        'c.parent_id',
-                        'parent.name as parent_name',
-                        'c.created_at',
-                        DB::raw('(SELECT COUNT(*) FROM products WHERE category_id = c.id AND (c.tenant_id IS NULL OR products.tenant_id = c.tenant_id)) as products_count')
-                    )
+                    'c.id',
+                    'c.tenant_id',
+                    'c.name',
+                    'c.slug',
+                    'c.parent_id',
+                    'parent.name as parent_name',
+                    'c.created_at',
+                    DB::raw('(SELECT COUNT(*) FROM products WHERE category_id = c.id AND (c.tenant_id IS NULL OR products.tenant_id = c.tenant_id)) as products_count')
+                )
                     ->orderBy('c.name', 'asc')
                     ->paginate($perPage);
 
@@ -128,14 +135,14 @@ class CategoryController extends Controller
             'parent_id' => 'nullable|integer|exists:categories,id',
         ]);
 
-        if (!empty($validated['parent_id'])) {
+        if (! empty($validated['parent_id'])) {
             $parent = DB::table('categories')->where('id', $validated['parent_id'])->first();
             if ($parent && $parent->tenant_id !== null && $writeTenantId !== null && (string) $parent->tenant_id !== (string) $writeTenantId) {
                 return response()->json(['status' => 'error', 'message' => 'Parent category belongs to another organization.'], 422);
             }
         }
 
-        $slug = Str::slug($validated['name']) . '-' . rand(100, 999);
+        $slug = Str::slug($validated['name']).'-'.rand(100, 999);
 
         $id = DB::table('categories')->insertGetId([
             'tenant_id' => $writeTenantId,
@@ -160,7 +167,7 @@ class CategoryController extends Controller
         $this->getTenantId($request, true);
 
         $category = DB::table('categories')->where('id', $id)->first();
-        if (!$category) {
+        if (! $category) {
             return response()->json(['status' => 'error', 'message' => 'Category not found'], 404);
         }
 
@@ -171,7 +178,7 @@ class CategoryController extends Controller
             'parent_id' => 'nullable|integer|exists:categories,id',
         ]);
 
-        if (!empty($validated['parent_id'])) {
+        if (! empty($validated['parent_id'])) {
             $parent = DB::table('categories')->where('id', $validated['parent_id'])->first();
             if ($parent && $parent->tenant_id !== null && $category->tenant_id !== null && (string) $parent->tenant_id !== (string) $category->tenant_id) {
                 return response()->json(['status' => 'error', 'message' => 'Parent category belongs to another organization.'], 422);
@@ -199,12 +206,47 @@ class CategoryController extends Controller
         ]);
     }
 
+    public function updateStatus(Request $request, $id)
+    {
+        $this->getTenantId($request, true);
+        $validated = $request->validate([
+            'is_active' => ['required', 'boolean'],
+        ]);
+
+        $category = DB::table('categories')->where('id', $id)->first();
+        if (! $category) {
+            return response()->json(['status' => 'error', 'message' => 'Category not found'], 404);
+        }
+
+        $this->authorizeTenantResource($category->tenant_id, $request, 'Category');
+
+        if (Schema::hasColumn('categories', 'is_active')) {
+            DB::table('categories')
+                ->where('id', $id)
+                ->update([
+                    'is_active' => (bool) $validated['is_active'],
+                    'updated_at' => now(),
+                ]);
+        }
+
+        TenantCatalogCache::invalidate($category->tenant_id !== null ? (string) $category->tenant_id : null, ['categories', 'products']);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => $validated['is_active'] ? 'Category enabled.' : 'Category disabled.',
+            'data' => [
+                'id' => (int) $id,
+                'is_active' => (bool) $validated['is_active'],
+            ],
+        ]);
+    }
+
     public function destroy(Request $request, $id)
     {
         $this->getTenantId($request, true);
 
         $category = DB::table('categories')->where('id', $id)->first();
-        if (!$category) {
+        if (! $category) {
             return response()->json(['status' => 'error', 'message' => 'Category not found'], 404);
         }
 

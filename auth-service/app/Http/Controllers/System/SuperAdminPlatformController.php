@@ -786,6 +786,22 @@ class SuperAdminPlatformController extends Controller
 
         $notesBlock = $notes !== '' ? "<p><strong>Notes:</strong> {$notes}</p>" : '';
 
+        $rowsHtml = '';
+        if (Schema::hasTable('subscription_payment_items')) {
+            $paymentItems = DB::table('subscription_payment_items')
+                ->where('subscription_payment_id', $order->id)
+                ->orderBy('id')
+                ->get();
+            foreach ($paymentItems as $pi) {
+                $desc = e((string) $pi->description);
+                $itemAmt = e(number_format((float) $pi->total_amount, 2));
+                $rowsHtml .= "<tr><td>{$desc}</td><td>{$cycle}</td><td>{$providerName}</td><td>{$itemAmt}</td></tr>";
+            }
+        }
+        if ($rowsHtml === '') {
+            $rowsHtml = "<tr><td>{$planName}</td><td>{$cycle}</td><td>{$providerName}</td><td>{$amount}</td></tr>";
+        }
+
         $html = <<<HTML
 <!DOCTYPE html>
 <html lang="en">
@@ -825,12 +841,7 @@ class SuperAdminPlatformController extends Controller
       </tr>
     </thead>
     <tbody>
-      <tr>
-        <td>{$planName}</td>
-        <td>{$cycle}</td>
-        <td>{$providerName}</td>
-        <td>{$amount}</td>
-      </tr>
+      {$rowsHtml}
     </tbody>
   </table>
   <p class="total">Total: {$currency} {$amount}</p>
