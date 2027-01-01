@@ -126,14 +126,15 @@ class AuthenticateJwt
                     ], 401);
                 }
 
-                $effectiveTenantId = (isset($payload['tenant_id']) && is_numeric($payload['tenant_id']))
-                    ? (int) $payload['tenant_id']
-                    : ($user->tenant_id ? (int) $user->tenant_id : null);
+                $tenantIdToCheck = $request->is('api/v1/auth/authorize-context')
+                    ? ($user->tenant_id ? (int) $user->tenant_id : null)
+                    : ((isset($payload['tenant_id']) && is_numeric($payload['tenant_id']))
+                        ? (int) $payload['tenant_id']
+                        : ($user->tenant_id ? (int) $user->tenant_id : null));
 
-                if ($effectiveTenantId
-                    && ! $request->is('api/v1/auth/authorize-context')
+                if ($tenantIdToCheck
                     && ! UserAuthorizationService::hasPlatformSuperAdminRole($user)
-                    && SharedSecurityStateService::isTenantSuspended($effectiveTenantId)
+                    && SharedSecurityStateService::isTenantSuspended($tenantIdToCheck)
                 ) {
                     return response()->json([
                         'status' => 'error',
