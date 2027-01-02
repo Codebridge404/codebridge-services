@@ -89,6 +89,7 @@ jobs:
             fi
 
             kubectl apply -k k8s/staging/
+            kubectl -n codebridge-staging rollout restart deployment/gateway
             kubectl -n codebridge-staging rollout status deployment/gateway --timeout=180s
 
             echo "✔ Shared infrastructure deployment to K3s completed successfully."
