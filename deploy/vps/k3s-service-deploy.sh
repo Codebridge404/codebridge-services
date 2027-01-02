@@ -333,6 +333,31 @@ else
         WARMED_COUNT=$((WARMED_COUNT + 1))
     done
     echo "✔ Multi-replica cache warming complete across ${WARMED_COUNT} active pod(s)."
+
+    # Run idempotent catalog / add-on seeders on the first active pod
+    FIRST_POD="${ACTIVE_PODS[0]}"
+    if [ "${SERVICE}" = "auth" ] && [ -f "${ROOT_DIR}/auth-service/database/seeders/SubscriptionAddonSeeder.php" ]; then
+        echo "Seeding idempotent SubscriptionAddonSeeder on pod ${FIRST_POD}..."
+        kubectl -n "${NAMESPACE}" exec "${FIRST_POD}" -c "${CONTAINER_API}" -- php artisan db:seed --class=SubscriptionAddonSeeder --force 2>&1 || true
+    elif [ "${SERVICE}" = "operations" ] && [ -f "${ROOT_DIR}/operations-service/database/seeders/IndustryCatalogSeeder.php" ]; then
+        echo "Seeding idempotent IndustryCatalogSeeder on pod ${FIRST_POD}..."
+        kubectl -n "${NAMESPACE}" exec "${FIRST_POD}" -c "${CONTAINER_API}" -- php artisan db:seed --class=IndustryCatalogSeeder --force 2>&1 || true
+    fi
+fi
+
+# ------------------------------------------------------------------------------
+# 8B. SYNC K3S GATEWAY CONFIGMAP & RELOAD NGINX GATEWAY
+# ------------------------------------------------------------------------------
+if [ -f "${ROOT_DIR}/k8s/staging/configmaps.yaml" ]; then
+    echo ""
+    echo ">>> Syncing K3s gateway ConfigMap (k8s/staging/configmaps.yaml) <<<"
+    if kubectl apply -f "${ROOT_DIR}/k8s/staging/configmaps.yaml"; then
+        kubectl -n "${NAMESPACE}" rollout restart deployment/gateway || true
+        kubectl -n "${NAMESPACE}" rollout status deployment/gateway --timeout=120s || true
+        echo "✔ K3s gateway ConfigMap synced and gateway reloaded."
+    else
+        echo "Warning: Could not apply k8s/staging/configmaps.yaml (non-fatal)."
+    fi
 fi
 
 # ------------------------------------------------------------------------------
