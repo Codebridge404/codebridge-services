@@ -121,4 +121,45 @@ class IndustryCatalogTemplatesTest extends TestCase
         $latte->update(['name' => 'Master Latte Renamed']);
         $this->assertSame('Iced Latte', DB::table('products')->where('id', $productAId)->value('name'));
     }
+
+    public function test_super_admin_catalog_template_updates_accept_uuid_only(): void
+    {
+        $this->seed(IndustryCatalogSeeder::class);
+
+        $superAdmin = new User([
+            'id' => 1,
+            'tenant_id' => 1,
+            'role' => 'super_admin',
+            'name' => 'CodeBridges',
+            'email' => 'admin@codebridge.test',
+        ]);
+        $superAdmin->id = 1;
+        Sanctum::actingAs($superAdmin, ['*']);
+
+        $product = ProductTemplate::firstOrFail();
+        $category = CategoryTemplate::firstOrFail();
+
+        // Numeric ID is rejected (404) — UUID only
+        $this->putJson("/api/v1/catalog/admin/products/{$product->id}", ['is_active' => false])
+            ->assertStatus(404);
+        $this->putJson("/api/v1/catalog/admin/categories/{$category->id}", ['is_active' => false])
+            ->assertStatus(404);
+
+        // Valid UUID succeeds and records audit log with UUID
+        $this->putJson("/api/v1/catalog/admin/products/{$product->uuid}", ['is_active' => false])
+            ->assertOk()
+            ->assertJsonPath('data.uuid', $product->uuid)
+            ->assertJsonPath('data.is_active', false);
+
+        $this->putJson("/api/v1/catalog/admin/categories/{$category->uuid}", ['is_active' => false])
+            ->assertOk()
+            ->assertJsonPath('data.uuid', $category->uuid)
+            ->assertJsonPath('data.is_active', false);
+
+        $this->assertDatabaseHas('audit_logs', [
+            'action' => 'catalog.admin.product_template.updated',
+            'auditable_type' => 'ProductTemplate',
+            'auditable_id' => $product->uuid,
+        ]);
+    }
 }

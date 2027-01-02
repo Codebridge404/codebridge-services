@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Catalog\CategoryTemplate;
 use App\Models\Catalog\ProductTemplate;
 use App\Services\Catalog\IndustryCatalogService;
+use App\Services\OperationsAuditService;
 use App\Traits\ResolvesTenantContext;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
@@ -113,6 +114,21 @@ class IndustryCatalogController extends Controller
             return response()->json(['status' => 'error', 'message' => $e->getMessage()], 404);
         }
 
+        OperationsAuditService::record(
+            request: $request,
+            action: 'catalog.template.enabled',
+            module: 'catalog',
+            auditableType: 'Product',
+            auditableId: $result['product']->id ?? null,
+            newValues: [
+                'product_template_id' => $validated['product_template_id'],
+                'name' => $result['product']->name ?? null,
+                'selling_price' => $result['product']->selling_price ?? null,
+                'created' => $result['created'],
+            ],
+            tenantId: (int) $tenantId
+        );
+
         return response()->json([
             'status' => 'success',
             'message' => $result['created']
@@ -151,6 +167,19 @@ class IndustryCatalogController extends Controller
             return response()->json(['status' => 'error', 'message' => $e->getMessage()], 404);
         }
 
+        OperationsAuditService::record(
+            request: $request,
+            action: 'catalog.templates.bulk_enabled',
+            module: 'catalog',
+            auditableType: 'ProductTemplate',
+            newValues: [
+                'enabled_count' => $result['enabled_count'],
+                'existing_count' => $result['existing_count'],
+                'requested_count' => count($validated['items']),
+            ],
+            tenantId: (int) $tenantId
+        );
+
         return response()->json([
             'status' => 'success',
             'message' => "{$result['enabled_count']} item(s) enabled in your catalog.",
@@ -184,15 +213,24 @@ class IndustryCatalogController extends Controller
             'sort_order' => $validated['sort_order'] ?? 0,
         ]);
 
+        OperationsAuditService::record(
+            request: $request,
+            action: 'catalog.admin.category_template.created',
+            module: 'catalog',
+            auditableType: 'CategoryTemplate',
+            auditableId: $template->uuid,
+            newValues: ['name' => $template->name, 'industry_type_id' => $template->industry_type_id]
+        );
+
         return response()->json(['status' => 'success', 'data' => $template], 201);
     }
 
     /**
-     * Super Admin: PUT /api/v1/catalog/admin/categories/{id}
+     * Super Admin: PUT /api/v1/catalog/admin/categories/{uuid}
      */
-    public function updateCategoryTemplate(Request $request, int $id): JsonResponse
+    public function updateCategoryTemplate(Request $request, string $uuid): JsonResponse
     {
-        $template = CategoryTemplate::find($id);
+        $template = CategoryTemplate::where('uuid', $uuid)->first();
         if (! $template) {
             return response()->json(['status' => 'error', 'message' => 'Category template not found.'], 404);
         }
@@ -204,7 +242,18 @@ class IndustryCatalogController extends Controller
             'sort_order' => ['sometimes', 'integer'],
         ]);
 
+        $oldValues = $template->only(array_keys($validated));
         $template->update($validated);
+
+        OperationsAuditService::record(
+            request: $request,
+            action: 'catalog.admin.category_template.updated',
+            module: 'catalog',
+            auditableType: 'CategoryTemplate',
+            auditableId: $template->uuid,
+            oldValues: $oldValues,
+            newValues: array_merge(['name' => $template->name], $validated)
+        );
 
         return response()->json(['status' => 'success', 'data' => $template->fresh()]);
     }
@@ -243,15 +292,24 @@ class IndustryCatalogController extends Controller
             'sort_order' => $validated['sort_order'] ?? 0,
         ]);
 
+        OperationsAuditService::record(
+            request: $request,
+            action: 'catalog.admin.product_template.created',
+            module: 'catalog',
+            auditableType: 'ProductTemplate',
+            auditableId: $template->uuid,
+            newValues: ['name' => $template->name, 'item_type' => $template->item_type]
+        );
+
         return response()->json(['status' => 'success', 'data' => $template], 201);
     }
 
     /**
-     * Super Admin: PUT /api/v1/catalog/admin/products/{id}
+     * Super Admin: PUT /api/v1/catalog/admin/products/{uuid}
      */
-    public function updateProductTemplate(Request $request, int $id): JsonResponse
+    public function updateProductTemplate(Request $request, string $uuid): JsonResponse
     {
-        $template = ProductTemplate::find($id);
+        $template = ProductTemplate::where('uuid', $uuid)->first();
         if (! $template) {
             return response()->json(['status' => 'error', 'message' => 'Product template not found.'], 404);
         }
@@ -268,7 +326,18 @@ class IndustryCatalogController extends Controller
             'sort_order' => ['sometimes', 'integer'],
         ]);
 
+        $oldValues = $template->only(array_keys($validated));
         $template->update($validated);
+
+        OperationsAuditService::record(
+            request: $request,
+            action: 'catalog.admin.product_template.updated',
+            module: 'catalog',
+            auditableType: 'ProductTemplate',
+            auditableId: $template->uuid,
+            oldValues: $oldValues,
+            newValues: array_merge(['name' => $template->name], $validated)
+        );
 
         return response()->json(['status' => 'success', 'data' => $template->fresh()]);
     }

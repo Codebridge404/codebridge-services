@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Security;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\AuditLog\AuditLogResource;
 use App\Models\Security\AuditLog;
+use App\Services\InternalOperationsService;
 use App\Services\UserAuthorizationService;
 use App\Support\SchemaGuard;
 use Carbon\Carbon;
@@ -112,14 +113,59 @@ class AuditLogController extends Controller
             ->orderBy('a.id', 'desc')
             ->paginate($perPage);
 
+        $authItems = AuditLogResource::collection($paginator->items())->resolve($request);
+        $opsItems = [];
+        $opsTotal = 0;
+
+        // Merge operations-service audit logs on page 1 (with graceful degradation if unavailable)
+        if ($paginator->currentPage() === 1) {
+            try {
+                $opsClient = app(InternalOperationsService::class);
+                $opsQuery = array_filter([
+                    'tenant_id' => ! $isPlatformSuperAdmin
+                        ? $tenantId
+                        : ($request->filled('tenant_id') ? $request->integer('tenant_id') : null),
+                    'module' => (! empty($module) && $module !== 'all') ? $module : null,
+                    'action' => $request->filled('action') ? $request->input('action') : null,
+                    'from_date' => $request->filled('from_date') ? $request->input('from_date') : null,
+                    'to_date' => $request->filled('to_date') ? $request->input('to_date') : null,
+                    'search' => $request->filled('search') ? $request->input('search') : null,
+                    'limit' => $perPage,
+                ], static fn ($v) => $v !== null && $v !== '');
+
+                $opsResponse = $opsClient->get('internal/audit-logs', $opsQuery);
+                if ($opsResponse && $opsResponse->successful()) {
+                    $json = $opsResponse->json();
+                    $rawOps = is_array($json['data'] ?? null) ? $json['data'] : [];
+                    $opsTotal = (int) ($json['meta']['total'] ?? count($rawOps));
+                    $opsItems = AuditLogResource::collection($rawOps)->resolve($request);
+                }
+            } catch (\Throwable) {
+                // Keep auth-service audit logs available even when operations-service is unreachable
+            }
+        }
+
+        $merged = array_merge($authItems, $opsItems);
+        usort($merged, static function (array $a, array $b): int {
+            $timeCmp = strcmp((string) ($b['created_at'] ?? ''), (string) ($a['created_at'] ?? ''));
+            if ($timeCmp !== 0) {
+                return $timeCmp;
+            }
+
+            return strcmp((string) ($b['id'] ?? ''), (string) ($a['id'] ?? ''));
+        });
+
+        $pageItems = array_slice($merged, 0, $perPage);
+        $combinedTotal = $paginator->total() + $opsTotal;
+
         return response()->json([
             'status' => 'success',
-            'data' => AuditLogResource::collection($paginator->items()),
+            'data' => $pageItems,
             'meta' => [
                 'current_page' => $paginator->currentPage(),
-                'last_page' => $paginator->lastPage(),
+                'last_page' => max(1, (int) ceil($combinedTotal / $perPage)),
                 'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
+                'total' => $combinedTotal,
             ],
             'message' => 'Audit logs retrieved successfully.',
         ]);

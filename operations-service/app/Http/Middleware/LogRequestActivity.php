@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Services\OperationsAuditService;
 use App\Support\LogRedactor;
 use App\Support\TelemetryEmitter;
 use Closure;
@@ -27,12 +28,12 @@ class LogRequestActivity
     {
         $startTime = microtime(true);
 
-        if (!$request->headers->has('X-Request-ID')) {
+        if (! $request->headers->has('X-Request-ID')) {
             $request->headers->set('X-Request-ID', (string) Str::uuid());
         }
         $requestId = (string) $request->header('X-Request-ID');
 
-        if (!$request->headers->has('X-Trace-ID')) {
+        if (! $request->headers->has('X-Trace-ID')) {
             $request->headers->set('X-Trace-ID', substr(md5($requestId), 0, 32));
         }
         $traceId = (string) $request->header('X-Trace-ID');
@@ -51,7 +52,7 @@ class LogRequestActivity
         $redactedTarget = LogRedactor::sanitizePathAndQuery($request);
 
         $user = $request->user();
-        $userInfo = $user ? "User #{$user->id} [{$user->role}]" : "Guest";
+        $userInfo = $user ? "User #{$user->id} [{$user->role}]" : 'Guest';
         $tenantId = $request->attributes->get('auth_tenant_id')
             ?? $user?->tenant_id
             ?? ($request->header('X-Tenant-ID') ?: null);
@@ -72,6 +73,78 @@ class LogRequestActivity
             traceId: $traceId
         );
 
+        if (
+            in_array($request->method(), ['POST', 'PUT', 'PATCH', 'DELETE'], true)
+            && $statusCode >= 200
+            && $statusCode < 400
+            && ! $request->is('api/v1/internal/*')
+            && ! $request->attributes->get('_ops_audit_recorded')
+        ) {
+            $path = ltrim($request->path(), '/');
+            $module = self::resolveModule($path);
+            OperationsAuditService::record(
+                request: $request,
+                action: strtolower($request->method()).' '.$path,
+                module: $module,
+                auditableType: $module,
+                auditableId: null,
+                oldValues: null,
+                newValues: [
+                    'status_code' => $statusCode,
+                    'input' => count($sanitizedInput) > 0 ? $sanitizedInput : null,
+                ],
+                tenantId: is_numeric($tenantId) ? (int) $tenantId : null
+            );
+        }
+
         return $response;
+    }
+
+    private static function resolveModule(string $path): string
+    {
+        $normalized = strtolower($path);
+
+        if (str_contains($normalized, '/catalog')
+            || str_contains($normalized, '/products')
+            || str_contains($normalized, '/categories')
+            || str_contains($normalized, '/brands')
+            || str_contains($normalized, '/barcodes')
+            || str_contains($normalized, '/coupons')
+            || str_contains($normalized, '/discounts')) {
+            return 'catalog';
+        }
+
+        if (str_contains($normalized, '/inventory')
+            || str_contains($normalized, '/purchases')
+            || str_contains($normalized, '/purchase-orders')
+            || str_contains($normalized, '/suppliers')
+            || str_contains($normalized, '/warehouses')
+            || str_contains($normalized, '/stock')) {
+            return 'inventory';
+        }
+
+        if (str_contains($normalized, '/shifts')
+            || str_contains($normalized, '/registers')
+            || str_contains($normalized, '/cash-drawer')) {
+            return 'shifts';
+        }
+
+        if (str_contains($normalized, '/sales')
+            || str_contains($normalized, '/orders')
+            || str_contains($normalized, '/pos')
+            || str_contains($normalized, '/payments')
+            || str_contains($normalized, '/refunds')
+            || str_contains($normalized, '/cart')) {
+            return 'sales';
+        }
+
+        if (str_contains($normalized, '/finance')
+            || str_contains($normalized, '/accounting')
+            || str_contains($normalized, '/expenses')
+            || str_contains($normalized, '/reconciliation')) {
+            return 'finance';
+        }
+
+        return 'operations';
     }
 }

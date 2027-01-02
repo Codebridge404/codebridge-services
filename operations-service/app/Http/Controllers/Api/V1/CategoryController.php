@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Services\OperationsAuditService;
 use App\Services\TenantAuthorizationService;
 use App\Support\TenantCatalogCache;
 use App\Traits\ResolvesTenantContext;
@@ -230,6 +231,17 @@ class CategoryController extends Controller
         }
 
         TenantCatalogCache::invalidate($category->tenant_id !== null ? (string) $category->tenant_id : null, ['categories', 'products']);
+
+        OperationsAuditService::record(
+            request: $request,
+            action: $validated['is_active'] ? 'category.enabled' : 'category.disabled',
+            module: 'catalog',
+            auditableType: 'Category',
+            auditableId: (int) $id,
+            oldValues: ['is_active' => (bool) ($category->is_active ?? true)],
+            newValues: ['name' => $category->name ?? null, 'is_active' => (bool) $validated['is_active']],
+            tenantId: $category->tenant_id !== null ? (int) $category->tenant_id : null
+        );
 
         return response()->json([
             'status' => 'success',
