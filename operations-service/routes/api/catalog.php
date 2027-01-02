@@ -66,10 +66,10 @@ Route::get('/catalog/industries', [IndustryCatalogController::class, 'listIndust
 Route::get('/catalog/templates/categories', [IndustryCatalogController::class, 'listCategoryTemplates']);
 Route::get('/catalog/templates/products', [IndustryCatalogController::class, 'listProductTemplates']);
 
-// Super Admin Master Catalog Management
+// Super Admin Master Catalog Management (UUID-only resource identifiers)
 Route::middleware(['auth:sanctum', 'role:super_admin'])->prefix('catalog/admin')->group(function () {
     Route::post('/categories', [IndustryCatalogController::class, 'storeCategoryTemplate']);
-    Route::put('/categories/{id}', [IndustryCatalogController::class, 'updateCategoryTemplate'])->whereNumber('id');
+    Route::put('/categories/{uuid}', [IndustryCatalogController::class, 'updateCategoryTemplate'])->whereUuid('uuid');
     Route::post('/products', [IndustryCatalogController::class, 'storeProductTemplate']);
-    Route::put('/products/{id}', [IndustryCatalogController::class, 'updateProductTemplate'])->whereNumber('id');
+    Route::put('/products/{uuid}', [IndustryCatalogController::class, 'updateProductTemplate'])->whereUuid('uuid');
 });

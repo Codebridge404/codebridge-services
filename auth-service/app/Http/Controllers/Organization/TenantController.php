@@ -349,10 +349,59 @@ class TenantController extends Controller
 
         if ($request->filled('q')) {
             $q = SchemaGuard::escapeLike(trim((string) $request->q));
-            $query->where(function ($sub) use ($q) {
-                $sub->where('name', 'like', "%$q%")
-                    ->orWhere('email', 'like', "%$q%")
-                    ->orWhere('slug', 'like', "%$q%");
+            $like = "%$q%";
+            $hasCompanyCode = SchemaGuard::hasColumn('tenants', 'company_code');
+            $hasPhone = SchemaGuard::hasColumn('tenants', 'phone');
+            $hasBusinessType = SchemaGuard::hasColumn('tenants', 'business_type');
+            $hasOwnerUserId = SchemaGuard::hasColumn('tenants', 'owner_user_id');
+            $hasOutlets = SchemaGuard::hasTable('outlets');
+            $hasSubs = SchemaGuard::hasTable('tenant_subscriptions');
+
+            $query->where(function ($sub) use ($like, $hasCompanyCode, $hasPhone, $hasBusinessType, $hasOwnerUserId, $hasOutlets, $hasSubs) {
+                $sub->where('tenants.name', 'like', $like)
+                    ->orWhere('tenants.email', 'like', $like)
+                    ->orWhere('tenants.slug', 'like', $like);
+
+                if ($hasCompanyCode) {
+                    $sub->orWhere('tenants.company_code', 'like', $like);
+                }
+                if ($hasPhone) {
+                    $sub->orWhere('tenants.phone', 'like', $like);
+                }
+                if ($hasBusinessType) {
+                    $sub->orWhere('tenants.business_type', 'like', $like);
+                }
+                if ($hasOwnerUserId) {
+                    $sub->orWhereExists(function ($ownerQuery) use ($like) {
+                        $ownerQuery->select(DB::raw(1))
+                            ->from('users')
+                            ->whereColumn('users.id', 'tenants.owner_user_id')
+                            ->where(function ($uq) use ($like) {
+                                $uq->where('users.name', 'like', $like)
+                                    ->orWhere('users.email', 'like', $like)
+                                    ->orWhere('users.phone', 'like', $like);
+                            });
+                    });
+                }
+                if ($hasOutlets) {
+                    $sub->orWhereExists(function ($outletQuery) use ($like) {
+                        $outletQuery->select(DB::raw(1))
+                            ->from('outlets')
+                            ->whereColumn('outlets.tenant_id', 'tenants.id')
+                            ->where(function ($oq) use ($like) {
+                                $oq->where('outlets.name', 'like', $like)
+                                    ->orWhere('outlets.code', 'like', $like);
+                            });
+                    });
+                }
+                if ($hasSubs) {
+                    $sub->orWhereExists(function ($subQuery) use ($like) {
+                        $subQuery->select(DB::raw(1))
+                            ->from('tenant_subscriptions')
+                            ->whereColumn('tenant_subscriptions.tenant_id', 'tenants.id')
+                            ->where('tenant_subscriptions.plan_name', 'like', $like);
+                    });
+                }
             });
         }
 

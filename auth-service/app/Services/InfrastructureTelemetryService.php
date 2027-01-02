@@ -549,6 +549,7 @@ class InfrastructureTelemetryService
                 'sizeMb' => 0.0,
                 'threadsConnected' => 0,
                 'threadsRunning' => 0,
+                'connectionsAvailable' => false,
                 'uptimeSeconds' => null,
                 'uptime' => 'Offline',
                 'cpu' => 'N/A',
@@ -559,8 +560,9 @@ class InfrastructureTelemetryService
 
         $version = $driver;
         $sizeMb = 0.0;
-        $threadsConnected = 1;
-        $threadsRunning = 1;
+        $threadsConnected = 0;
+        $threadsRunning = 0;
+        $connectionsAvailable = false;
         $uptimeSeconds = null;
         $tables = [];
 
@@ -604,12 +606,17 @@ class InfrastructureTelemetryService
                 $statusRows = $conn->select("SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime', 'Threads_connected', 'Threads_running')");
                 foreach ($statusRows as $row) {
                     $var = $row->Variable_name ?? '';
-                    $val = (int) ($row->Value ?? 0);
-                    if ($var === 'Uptime') {
+                    $rawVal = $row->Value ?? null;
+                    if (! is_numeric($rawVal)) {
+                        continue;
+                    }
+                    $val = (int) $rawVal;
+                    if ($var === 'Uptime' && $val >= 0) {
                         $uptimeSeconds = $val;
-                    } elseif ($var === 'Threads_connected') {
+                    } elseif ($var === 'Threads_connected' && $val >= 0) {
                         $threadsConnected = $val;
-                    } elseif ($var === 'Threads_running') {
+                        $connectionsAvailable = true;
+                    } elseif ($var === 'Threads_running' && $val >= 0) {
                         $threadsRunning = $val;
                     }
                 }
@@ -647,9 +654,10 @@ class InfrastructureTelemetryService
             'sizeMb' => $sizeMb,
             'threadsConnected' => $threadsConnected,
             'threadsRunning' => $threadsRunning,
+            'connectionsAvailable' => $connectionsAvailable,
             'uptimeSeconds' => $uptimeSeconds,
             'uptime' => $this->formatUptime($uptimeSeconds),
-            'cpu' => $threadsRunning.' active threads',
+            'cpu' => 'N/A',
             'memory' => $sizeMb.' MB ('.count($tables).' tables)',
             'tables' => $tables,
         ];
@@ -1334,6 +1342,26 @@ class InfrastructureTelemetryService
     }
 
     /**
+     * Read the aggregate PHP-FPM worker count for this auth-service pod (busy + idle).
+     * Never exposes individual process details, request URIs, or query strings.
+     */
+    protected function readLocalFpmWorkerCount(): ?int
+    {
+        $status = function_exists('fpm_get_status') ? fpm_get_status() : false;
+        $total = is_array($status) ? ($status['total-processes'] ?? null) : null;
+
+        return is_int($total) && $total >= 0 ? $total : null;
+    }
+
+    /**
+     * Validate a remote nonnegative integer FPM worker count without coercing invalid values.
+     */
+    protected function parseFpmWorkerCount(mixed $raw): ?int
+    {
+        return is_int($raw) && $raw >= 0 ? $raw : null;
+    }
+
+    /**
      * Collect full real-time infrastructure telemetry across all services and databases.
      *
      * @return array<string, mixed>
@@ -1381,6 +1409,12 @@ class InfrastructureTelemetryService
         $opsDbSizeMb = (float) ($rawOpsDb['sizeMb'] ?? 0.0);
         $opsDbUptimeSec = isset($rawOpsDb['uptimeSeconds']) ? (int) $rawOpsDb['uptimeSeconds'] : null;
         $opsThreadsRunning = (int) ($rawOpsDb['threadsRunning'] ?? 0);
+        $opsDbConnectionsAvailable = $opsDbConnected
+            && is_array($rawOpsDb)
+            && ($rawOpsDb['connectionsAvailable'] ?? false) === true
+            && is_numeric($rawOpsDb['threadsConnected'] ?? null)
+            && (int) $rawOpsDb['threadsConnected'] >= 0;
+        $opsDbThreadsConnected = $opsDbConnectionsAvailable ? (int) $rawOpsDb['threadsConnected'] : 0;
 
         $opsDb = [
             'name' => (string) ($rawOpsDb['name'] ?? 'codebridge_operations'),
@@ -1389,11 +1423,12 @@ class InfrastructureTelemetryService
             'version' => $opsDbConnected ? (string) ($rawOpsDb['version'] ?? 'MySQL') : 'Unavailable',
             'latency' => $opsDbConnected ? (float) ($rawOpsDb['latency'] ?? 0.0) : 0.0,
             'sizeMb' => $opsDbSizeMb,
-            'threadsConnected' => $opsDbConnected ? (int) ($rawOpsDb['threadsConnected'] ?? 0) : 0,
+            'threadsConnected' => $opsDbThreadsConnected,
             'threadsRunning' => $opsThreadsRunning,
+            'connectionsAvailable' => $opsDbConnectionsAvailable,
             'uptimeSeconds' => $opsDbUptimeSec,
             'uptime' => $opsDbConnected ? $this->formatUptime($opsDbUptimeSec) : 'Offline',
-            'cpu' => $opsDbConnected ? $opsThreadsRunning.' active threads' : 'N/A',
+            'cpu' => 'N/A',
             'memory' => $opsDbConnected ? $opsDbSizeMb.' MB ('.count($opsDbTables).' tables)' : 'Unavailable',
             'tables' => $opsDbTables,
         ];
@@ -1487,6 +1522,10 @@ class InfrastructureTelemetryService
             ? 'Laravel '.$opsRt['laravel_version'].' (PHP '.($opsRt['php_version'] ?? '?').')'
             : ($opsServiceProbe['status'] !== 'offline' ? 'PHP-FPM (Port 9000)' : 'Unavailable');
 
+        $authFpmWorkers = $this->readLocalFpmWorkerCount();
+        $opsFpmWorkers = is_array($opsRt) ? $this->parseFpmWorkerCount($opsRt['fpm_workers'] ?? null) : null;
+        $authDbConnectionsAvailable = (bool) ($authDb['connectionsAvailable'] ?? false);
+
         // 7. 8-Node Live Infrastructure Topology (100% real live metrics across all 8 containers)
         $services = [
             [
@@ -1502,6 +1541,7 @@ class InfrastructureTelemetryService
                 'memory' => $gwDocker && $gwDocker['running'] ? $gwDocker['memory_label'] : ($gwProbe['status'] === 'healthy' ? 'N/A (Remote)' : 'Unavailable'),
                 'cpu' => $gwDocker && $gwDocker['running'] && $gwDocker['cpu_percent'] !== null ? $gwDocker['cpu_percent'].'%' : ($gwProbe['status'] === 'healthy' ? 'N/A (Remote)' : 'N/A'),
                 'connections' => $gwNginxStatus['available'] ? $gwNginxStatus['active_connections'] : 0,
+                'connectionsAvailable' => (bool) ($gwNginxStatus['available'] ?? false),
                 'requestsTotal' => $gwNginxStatus['available'] ? $gwNginxStatus['requests'] : 0,
                 'version' => $gwProbe['server'] ?? ($gwProbe['status'] === 'healthy' ? 'Nginx' : 'Unavailable'),
             ],
@@ -1517,7 +1557,9 @@ class InfrastructureTelemetryService
                 'uptime' => $hostMetrics['uptime_human'],
                 'memory' => $authMemLabel,
                 'cpu' => $hostMetrics['container_cpu_percent'].'% (Host '.$hostMetrics['cpu_percent'].'%)',
+                'fpmWorkers' => $authFpmWorkers,
                 'connections' => $authDb['threadsConnected'],
+                'connectionsAvailable' => $authDbConnectionsAvailable,
                 'version' => 'Laravel '.app()->version().' (PHP '.PHP_VERSION.')',
             ],
             [
@@ -1532,7 +1574,9 @@ class InfrastructureTelemetryService
                 'uptime' => $opsUptimeLabel,
                 'memory' => $opsMemLabel,
                 'cpu' => $opsCpuLabel,
+                'fpmWorkers' => $opsFpmWorkers,
                 'connections' => $opsDb['threadsConnected'],
+                'connectionsAvailable' => $opsDbConnectionsAvailable,
                 'version' => $opsVersionLabel,
             ],
             [
@@ -1552,6 +1596,7 @@ class InfrastructureTelemetryService
                     ? $authDbDocker['cpu_percent'].'%'
                     : $authDb['cpu'],
                 'connections' => $authDb['threadsConnected'],
+                'connectionsAvailable' => $authDbConnectionsAvailable,
                 'version' => $authDb['version'],
             ],
             [
@@ -1571,6 +1616,7 @@ class InfrastructureTelemetryService
                     ? $opsDbDocker['cpu_percent'].'%'
                     : $opsDb['cpu'],
                 'connections' => $opsDb['threadsConnected'],
+                'connectionsAvailable' => $opsDbConnectionsAvailable,
                 'version' => $opsDb['version'],
             ],
             [
@@ -1588,6 +1634,7 @@ class InfrastructureTelemetryService
                     ? $authRedisDocker['cpu_percent'].'%'
                     : $authRedis['cpu'],
                 'connections' => $authRedis['connections'],
+                'connectionsAvailable' => ($authRedis['status'] ?? 'offline') === 'healthy',
                 'version' => $authRedis['version'],
             ],
             [
@@ -1605,6 +1652,7 @@ class InfrastructureTelemetryService
                     ? $opsRedisDocker['cpu_percent'].'%'
                     : $opsRedis['cpu'],
                 'connections' => $opsRedis['connections'],
+                'connectionsAvailable' => ($opsRedis['status'] ?? 'offline') === 'healthy',
                 'version' => $opsRedis['version'],
             ],
             [
@@ -1628,6 +1676,7 @@ class InfrastructureTelemetryService
                     ? $minioDocker['cpu_percent'].'%'
                     : ($storage['status'] === 'healthy' ? 'N/A (Remote)' : 'N/A'),
                 'connections' => 0,
+                'connectionsAvailable' => false,
                 'version' => $storage['server'],
             ],
         ];
@@ -1644,6 +1693,7 @@ class InfrastructureTelemetryService
                 'latency' => $authDb['latency'],
                 'sizeMb' => $authDb['sizeMb'],
                 'threadsConnected' => $authDb['threadsConnected'],
+                'connectionsAvailable' => $authDbConnectionsAvailable,
                 'tables' => $authDb['tables'],
             ],
             'operationsDb' => [
@@ -1653,6 +1703,7 @@ class InfrastructureTelemetryService
                 'latency' => $opsDb['latency'],
                 'sizeMb' => $opsDb['sizeMb'],
                 'threadsConnected' => $opsDb['threadsConnected'],
+                'connectionsAvailable' => $opsDbConnectionsAvailable,
                 'tables' => $opsDb['tables'],
             ],
             // Backward-compatible fields

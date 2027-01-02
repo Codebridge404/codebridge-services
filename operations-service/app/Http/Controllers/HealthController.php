@@ -35,12 +35,12 @@ class HealthController extends Controller
             $dbLatencyMs = max(0.01, round((microtime(true) - $dbStart) * 1000, 2));
             $checks['database'] = true;
 
-            $probeKey = 'health:' . Str::uuid();
+            $probeKey = 'health:'.Str::uuid();
             Cache::put($probeKey, 'ready', 10);
             $cacheReady = Cache::get($probeKey) === 'ready';
             Cache::forget($probeKey);
 
-            if (!$cacheReady) {
+            if (! $cacheReady) {
                 throw new \RuntimeException('Cache unavailable');
             }
             $checks['cache'] = true;
@@ -101,24 +101,25 @@ class HealthController extends Controller
 
         $version = $driver;
         $sizeMb = 0.0;
-        $threadsConnected = 1;
-        $threadsRunning = 1;
+        $threadsConnected = 0;
+        $threadsRunning = 0;
+        $connectionsAvailable = false;
         $uptimeSeconds = null;
         $tables = [];
 
         if ($driver === 'sqlite') {
             try {
                 $row = $conn->select('SELECT sqlite_version() as v');
-                if (!empty($row)) {
-                    $version = 'SQLite ' . ($row[0]->v ?? '');
+                if (! empty($row)) {
+                    $version = 'SQLite '.($row[0]->v ?? '');
                 }
             } catch (\Throwable) {
             }
         } else {
             try {
                 $verRow = $conn->select('SELECT VERSION() as v');
-                if (!empty($verRow)) {
-                    $version = 'MySQL ' . ($verRow[0]->v ?? '');
+                if (! empty($verRow)) {
+                    $version = 'MySQL '.($verRow[0]->v ?? '');
                 }
             } catch (\Throwable) {
             }
@@ -127,12 +128,17 @@ class HealthController extends Controller
                 $statusRows = $conn->select("SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime', 'Threads_connected', 'Threads_running')");
                 foreach ($statusRows as $row) {
                     $var = $row->Variable_name ?? '';
-                    $val = (int) ($row->Value ?? 0);
-                    if ($var === 'Uptime') {
+                    $rawVal = $row->Value ?? null;
+                    if (! is_numeric($rawVal)) {
+                        continue;
+                    }
+                    $val = (int) $rawVal;
+                    if ($var === 'Uptime' && $val >= 0) {
                         $uptimeSeconds = $val;
-                    } elseif ($var === 'Threads_connected') {
+                    } elseif ($var === 'Threads_connected' && $val >= 0) {
                         $threadsConnected = $val;
-                    } elseif ($var === 'Threads_running') {
+                        $connectionsAvailable = true;
+                    } elseif ($var === 'Threads_running' && $val >= 0) {
                         $threadsRunning = $val;
                     }
                 }
@@ -141,7 +147,7 @@ class HealthController extends Controller
 
             try {
                 $sizeRow = $conn->select('SELECT ROUND(SUM(data_length + index_length) / 1024 / 1024, 2) AS size_mb FROM information_schema.TABLES WHERE table_schema = DATABASE()');
-                if (!empty($sizeRow)) {
+                if (! empty($sizeRow)) {
                     $sizeMb = (float) ($sizeRow[0]->size_mb ?? 0);
                 }
             } catch (\Throwable) {
@@ -169,6 +175,7 @@ class HealthController extends Controller
             'sizeMb' => $sizeMb,
             'threadsConnected' => $threadsConnected,
             'threadsRunning' => $threadsRunning,
+            'connectionsAvailable' => $connectionsAvailable,
             'uptimeSeconds' => $uptimeSeconds,
             'tables' => $tables,
         ];
@@ -187,6 +194,7 @@ class HealthController extends Controller
             'sizeMb' => 0.0,
             'threadsConnected' => 0,
             'threadsRunning' => 0,
+            'connectionsAvailable' => false,
             'uptimeSeconds' => null,
             'tables' => [],
         ];
@@ -327,7 +335,19 @@ class HealthController extends Controller
             'memory_limit_mb' => $memLimitMb,
             'php_memory_mb' => round(memory_get_usage(true) / 1048576, 2),
             'uptime_seconds' => $uptimeSeconds,
+            'fpm_workers' => $this->readFpmWorkerCount(),
         ];
     }
-}
 
+    /**
+     * Read the aggregate PHP-FPM worker count for the responding pod (busy + idle).
+     * Never exposes individual process details, request URIs, or query strings.
+     */
+    protected function readFpmWorkerCount(): ?int
+    {
+        $status = function_exists('fpm_get_status') ? fpm_get_status() : false;
+        $total = is_array($status) ? ($status['total-processes'] ?? null) : null;
+
+        return is_int($total) && $total >= 0 ? $total : null;
+    }
+}

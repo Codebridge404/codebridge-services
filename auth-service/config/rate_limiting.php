@@ -22,16 +22,16 @@ return [
 
     'decay_seconds' => (int) env('RATE_LIMIT_DECAY_SECONDS', 60),
 
-    'per_user_per_minute' => (int) env('RATE_LIMIT_USER_PER_MINUTE', 120),
+    'per_user_per_minute' => (int) env('RATE_LIMIT_USER_PER_MINUTE', 240),
 
     'per_guest_ip_per_minute' => (int) env('RATE_LIMIT_GUEST_IP_PER_MINUTE', 60),
 
     'expensive_per_minute' => (int) env('RATE_LIMIT_EXPENSIVE_PER_MINUTE', 15),
 
     'tenant_tiers' => [
-        'free_personal' => (int) env('RATE_LIMIT_TENANT_FREE_PER_MINUTE', 120),
-        'business_runner' => (int) env('RATE_LIMIT_TENANT_PRO_PER_MINUTE', 300),
+        'free_personal' => (int) env('RATE_LIMIT_TENANT_FREE_PER_MINUTE', 240),
+        'business_runner' => (int) env('RATE_LIMIT_TENANT_PRO_PER_MINUTE', 600),
         'enterprise_org' => (int) env('RATE_LIMIT_TENANT_ENTERPRISE_PER_MINUTE', 1000),
-        'default' => (int) env('RATE_LIMIT_TENANT_DEFAULT_PER_MINUTE', 240),
+        'default' => (int) env('RATE_LIMIT_TENANT_DEFAULT_PER_MINUTE', 480),
     ],
 ];

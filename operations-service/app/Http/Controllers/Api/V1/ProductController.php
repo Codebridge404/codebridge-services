@@ -8,6 +8,7 @@ use App\Http\Requests\Product\StoreProductRequest;
 use App\Http\Requests\Product\UpdateProductRequest;
 use App\Http\Requests\Product\UploadProductImageRequest;
 use App\Services\CloudinaryService;
+use App\Services\OperationsAuditService;
 use App\Services\TenantAuthorizationService;
 use App\Support\TenantCatalogCache;
 use App\Traits\ResolvesTenantContext;
@@ -713,6 +714,17 @@ class ProductController extends Controller
             ]);
 
         TenantCatalogCache::invalidate($product->tenant_id !== null ? (string) $product->tenant_id : null, 'products');
+
+        OperationsAuditService::record(
+            request: $request,
+            action: $validated['is_active'] ? 'product.enabled' : 'product.disabled',
+            module: 'catalog',
+            auditableType: 'Product',
+            auditableId: (int) $id,
+            oldValues: ['is_active' => (bool) ($product->is_active ?? true)],
+            newValues: ['name' => $product->name ?? null, 'is_active' => (bool) $validated['is_active']],
+            tenantId: $product->tenant_id !== null ? (int) $product->tenant_id : null
+        );
 
         return response()->json([
             'status' => 'success',

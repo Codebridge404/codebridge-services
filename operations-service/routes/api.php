@@ -30,6 +30,7 @@ Route::prefix('v1')->group(function () {
             Route::get('/deliveries', [InternalOperationsSyncController::class, 'deliveries']);
             Route::get('/deliveries/{id}', [InternalOperationsSyncController::class, 'deliveries'])->whereNumber('id');
             Route::post('/deliveries/{id}/replay', [InternalOperationsSyncController::class, 'replayDelivery']);
+            Route::get('/audit-logs', [InternalOperationsSyncController::class, 'auditLogs']);
             Route::get('/hrm/pos-commissions', [InternalHrmSyncController::class, 'posCommissions']);
             Route::post('/hrm/payroll-expense', [InternalHrmSyncController::class, 'recordPayrollExpense']);
             Route::get('/hrm/employees/{userId}/inventory-actions', [InternalHrmSyncController::class, 'inventoryActions'])->whereNumber('userId');

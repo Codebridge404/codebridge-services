@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\V1\PaymentController;
 use App\Http\Controllers\Controller;
 use App\Support\LogRedactor;
 use App\Support\SchemaGuard;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -208,6 +209,215 @@ class InternalOperationsSyncController extends Controller
         return response()->json([
             'status' => 'success',
             'data' => ['id' => 'ops-'.$id, 'status' => $result['applied'] ? 'replayed' : 'duplicate', 'applied' => $result['applied']],
+        ]);
+    }
+
+    /**
+     * List normalized operations-service audit logs (catalog, inventory, finance, general operations)
+     * for unified Super Admin & Tenant Security Governance inspection.
+     * GET /api/v1/internal/audit-logs
+     */
+    public function auditLogs(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'tenant_id' => ['nullable', 'integer', 'min:1'],
+            'module' => ['nullable', 'string', 'max:64'],
+            'action' => ['nullable', 'string', 'max:100'],
+            'from_date' => ['nullable', 'date'],
+            'to_date' => ['nullable', 'date'],
+            'search' => ['nullable', 'string', 'max:200'],
+            'limit' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+
+        $tenantFilter = isset($validated['tenant_id']) ? (int) $validated['tenant_id'] : null;
+        $moduleFilter = isset($validated['module']) && $validated['module'] !== 'all'
+            ? strtolower(trim((string) $validated['module']))
+            : null;
+        $actionFilter = isset($validated['action']) ? trim((string) $validated['action']) : null;
+        $fromDate = isset($validated['from_date']) ? Carbon::parse($validated['from_date'])->startOfDay() : null;
+        $toDate = isset($validated['to_date']) ? Carbon::parse($validated['to_date'])->endOfDay() : null;
+        $search = isset($validated['search']) ? strtolower(trim((string) $validated['search'])) : null;
+        $limit = (int) ($validated['limit'] ?? 50);
+        $fetchLimit = min($limit * 3, 300);
+
+        $items = [];
+
+        // 1. General operations audit_logs (Catalog, Products, Categories, POS, etc.)
+        if (SchemaGuard::hasTable('audit_logs')) {
+            $q = DB::table('audit_logs')->orderByDesc('created_at')->orderByDesc('id');
+            if ($actionFilter) {
+                $q->where('action', $actionFilter);
+            }
+            if ($fromDate) {
+                $q->where('created_at', '>=', $fromDate);
+            }
+            if ($toDate) {
+                $q->where('created_at', '<=', $toDate);
+            }
+
+            foreach ($q->limit($fetchLimit)->get() as $row) {
+                $newValues = is_string($row->new_values)
+                    ? (json_decode($row->new_values, true) ?: [])
+                    : (is_array($row->new_values) ? $row->new_values : []);
+                $oldValues = is_string($row->old_values)
+                    ? (json_decode($row->old_values, true) ?: null)
+                    : (is_array($row->old_values) ? $row->old_values : null);
+
+                $rowTenantId = isset($newValues['tenant_id']) && is_numeric($newValues['tenant_id'])
+                    ? (int) $newValues['tenant_id']
+                    : null;
+                $rowModule = strtolower((string) ($newValues['module'] ?? 'operations'));
+                $rowUserName = (string) ($newValues['user_name'] ?? 'Operations User');
+
+                $payload = LogRedactor::sanitizeArray(array_filter([
+                    'auditable_type' => $row->auditable_type,
+                    'auditable_id' => $row->auditable_id,
+                    'outlet_id' => $row->outlet_id,
+                    'old_values' => $oldValues,
+                    'new_values' => $newValues,
+                    'source' => 'operations-service',
+                ], static fn ($v) => $v !== null));
+
+                $items[] = [
+                    'id' => 'ops-'.$row->id,
+                    'user_id' => $row->user_id !== null ? (int) $row->user_id : null,
+                    'user_name' => $rowUserName,
+                    'tenant_id' => $rowTenantId,
+                    'action' => (string) $row->action,
+                    'module' => $rowModule,
+                    'ip_address' => (string) ($row->ip_address ?: '127.0.0.1'),
+                    'payload' => $payload,
+                    'created_at' => (string) $row->created_at,
+                    'source' => 'operations-service',
+                ];
+            }
+        }
+
+        // 2. Inventory governance audit logs
+        if (($moduleFilter === null || $moduleFilter === 'inventory') && SchemaGuard::hasTable('inventory_master_audit_logs')) {
+            $q = DB::table('inventory_master_audit_logs')->orderByDesc('created_at')->orderByDesc('id');
+            if ($tenantFilter !== null) {
+                $q->where('tenant_id', $tenantFilter);
+            }
+            if ($actionFilter) {
+                $q->where('action', $actionFilter);
+            }
+            if ($fromDate) {
+                $q->where('created_at', '>=', $fromDate);
+            }
+            if ($toDate) {
+                $q->where('created_at', '<=', $toDate);
+            }
+
+            foreach ($q->limit($limit)->get() as $row) {
+                $changes = is_string($row->changes)
+                    ? (json_decode($row->changes, true) ?: [])
+                    : (is_array($row->changes) ? $row->changes : []);
+
+                $items[] = [
+                    'id' => 'ops-inv-'.$row->id,
+                    'user_id' => $row->user_id !== null ? (int) $row->user_id : null,
+                    'user_name' => (string) ($row->user_name ?: 'Inventory Operator'),
+                    'tenant_id' => $row->tenant_id !== null ? (int) $row->tenant_id : null,
+                    'action' => (string) $row->action,
+                    'module' => 'inventory',
+                    'ip_address' => (string) ($row->ip_address ?: '127.0.0.1'),
+                    'payload' => LogRedactor::sanitizeArray([
+                        'entity_type' => $row->entity_type,
+                        'entity_id' => $row->entity_id,
+                        'changes' => $changes,
+                        'source' => 'operations-service',
+                    ]),
+                    'created_at' => (string) $row->created_at,
+                    'source' => 'operations-service',
+                ];
+            }
+        }
+
+        // 3. Finance audit logs
+        if (($moduleFilter === null || $moduleFilter === 'finance') && SchemaGuard::hasTable('finance_audit_logs')) {
+            $q = DB::table('finance_audit_logs')->orderByDesc('created_at')->orderByDesc('id');
+            if ($tenantFilter !== null) {
+                $q->where('tenant_id', $tenantFilter);
+            }
+            if ($actionFilter) {
+                $q->where('action', $actionFilter);
+            }
+            if ($fromDate) {
+                $q->where('created_at', '>=', $fromDate);
+            }
+            if ($toDate) {
+                $q->where('created_at', '<=', $toDate);
+            }
+
+            foreach ($q->limit($limit)->get() as $row) {
+                $payloadData = is_string($row->payload)
+                    ? (json_decode($row->payload, true) ?: [])
+                    : (is_array($row->payload) ? $row->payload : []);
+
+                $items[] = [
+                    'id' => 'ops-fin-'.$row->id,
+                    'user_id' => $row->user_id !== null ? (int) $row->user_id : null,
+                    'user_name' => (string) ($row->user_name ?: 'Finance Operator'),
+                    'tenant_id' => $row->tenant_id !== null ? (int) $row->tenant_id : null,
+                    'action' => (string) $row->action,
+                    'module' => 'finance',
+                    'ip_address' => '127.0.0.1',
+                    'payload' => LogRedactor::sanitizeArray([
+                        'entity_type' => $row->entity_type,
+                        'entity_id' => $row->entity_id,
+                        'details' => $payloadData,
+                        'source' => 'operations-service',
+                    ]),
+                    'created_at' => (string) $row->created_at,
+                    'source' => 'operations-service',
+                ];
+            }
+        }
+
+        // Apply uniform in-memory filtering (covers JSON-extracted tenant_id/module and free-text search)
+        $filtered = array_values(array_filter($items, static function (array $item) use ($tenantFilter, $moduleFilter, $actionFilter, $search): bool {
+            if ($tenantFilter !== null && $item['tenant_id'] !== $tenantFilter) {
+                return false;
+            }
+            if ($moduleFilter !== null && strtolower((string) $item['module']) !== $moduleFilter) {
+                return false;
+            }
+            if ($actionFilter !== null && $item['action'] !== $actionFilter) {
+                return false;
+            }
+            if ($search !== null && $search !== '') {
+                $haystack = strtolower(
+                    ($item['action'] ?? '').' '.
+                    ($item['module'] ?? '').' '.
+                    ($item['user_name'] ?? '').' '.
+                    ($item['ip_address'] ?? '')
+                );
+                if (! str_contains($haystack, $search)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }));
+
+        usort($filtered, static function (array $a, array $b): int {
+            $timeCmp = strcmp((string) ($b['created_at'] ?? ''), (string) ($a['created_at'] ?? ''));
+            if ($timeCmp !== 0) {
+                return $timeCmp;
+            }
+
+            return strcmp((string) ($b['id'] ?? ''), (string) ($a['id'] ?? ''));
+        });
+
+        $sliced = array_slice($filtered, 0, $limit);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $sliced,
+            'meta' => [
+                'total' => count($filtered),
+            ],
         ]);
     }
 }
