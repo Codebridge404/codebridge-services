@@ -1269,7 +1269,15 @@ class InfrastructureTelemetryService
         // 3. Redis Clusters (live INFO)
         $authRedis = $this->probeAuthRedis();
         $opsRedisHost = (string) env('OPERATIONS_REDIS_HOST', 'operations-redis');
-        $opsRedisPort = (int) env('OPERATIONS_REDIS_PORT', 6379);
+        $rawOpsRedisPort = env('OPERATIONS_REDIS_PORT', env('OPERATIONS_REDIS_PORT_6379_TCP_PORT', 6379));
+        if (is_numeric($rawOpsRedisPort) && (int) $rawOpsRedisPort > 0) {
+            $opsRedisPort = (int) $rawOpsRedisPort;
+        } elseif (is_string($rawOpsRedisPort) && str_contains($rawOpsRedisPort, '://')) {
+            $parsedPort = parse_url($rawOpsRedisPort, PHP_URL_PORT);
+            $opsRedisPort = is_int($parsedPort) && $parsedPort > 0 ? $parsedPort : 6379;
+        } else {
+            $opsRedisPort = 6379;
+        }
         $opsRedisPassword = env('OPERATIONS_REDIS_PASSWORD') ? (string) env('OPERATIONS_REDIS_PASSWORD') : null;
         $opsRedis = $this->probeRemoteRedis($opsRedisHost, $opsRedisPort, 0.6, $opsRedisPassword);
 
