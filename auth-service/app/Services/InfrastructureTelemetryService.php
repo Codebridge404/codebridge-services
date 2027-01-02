@@ -1015,6 +1015,150 @@ class InfrastructureTelemetryService
     }
 
     /**
+     * Fallback for Kubernetes/K3s clusters: read live pod CPU & memory from metrics.k8s.io/v1beta1.
+     *
+     * @param  list<string>  $containerNames
+     * @return array<string, array{running: bool, uptime: string, cpu_percent: float|null, memory_mb: float|null, memory_limit_mb: float|null, memory_label: string}>
+     */
+    protected function collectKubernetesPodStats(array $containerNames): array
+    {
+        $tokenPath = '/var/run/secrets/kubernetes.io/serviceaccount/token';
+        $nsPath = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
+        $caPath = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';
+
+        if (! is_readable($tokenPath) || ! is_readable($nsPath) || ! is_readable($caPath)) {
+            return [];
+        }
+
+        $namespace = trim((string) @file_get_contents($nsPath));
+        $token = trim((string) @file_get_contents($tokenPath));
+        if ($namespace === '' || $token === '') {
+            return [];
+        }
+
+        $host = (string) env('KUBERNETES_SERVICE_HOST', 'kubernetes.default.svc');
+        $port = (string) env('KUBERNETES_SERVICE_PORT_HTTPS', '443');
+        $url = "https://{$host}:{$port}/apis/metrics.k8s.io/v1beta1/namespaces/{$namespace}/pods";
+
+        $ch = curl_init($url);
+        if ($ch === false) {
+            return [];
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 2,
+            CURLOPT_CONNECTTIMEOUT => 1,
+            CURLOPT_CAINFO => $caPath,
+            CURLOPT_HTTPHEADER => [
+                'Authorization: Bearer '.$token,
+                'Accept: application/json',
+            ],
+        ]);
+        $body = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($httpCode !== 200 || ! is_string($body) || $body === '') {
+            return [];
+        }
+
+        $decoded = json_decode($body, true);
+        $items = is_array($decoded['items'] ?? null) ? $decoded['items'] : [];
+        if (empty($items)) {
+            return [];
+        }
+
+        $prefixMap = [
+            'gateway-' => 'codebridge-api-gateway',
+            'auth-service-' => 'codebridge-auth-service',
+            'operations-service-' => 'codebridge-operations-service',
+            'auth-mysql-' => 'codebridge-auth-mysql',
+            'operations-mysql-' => 'codebridge-operations-mysql',
+            'auth-redis-' => 'codebridge-auth-redis',
+            'operations-redis-' => 'codebridge-operations-redis',
+            'minio-' => 'codebridge-minio',
+        ];
+        $wanted = array_flip($containerNames);
+        $results = [];
+
+        foreach ($items as $pod) {
+            $podName = (string) ($pod['metadata']['name'] ?? '');
+            $mappedName = null;
+            foreach ($prefixMap as $prefix => $logicalName) {
+                if (str_starts_with($podName, $prefix) && isset($wanted[$logicalName])) {
+                    $mappedName = $logicalName;
+                    break;
+                }
+            }
+            if ($mappedName === null) {
+                continue;
+            }
+
+            $cpuCores = 0.0;
+            $memBytes = 0.0;
+            foreach (($pod['containers'] ?? []) as $c) {
+                $cpuCores += $this->parseK8sCpuCores((string) ($c['usage']['cpu'] ?? '0'));
+                $memBytes += $this->parseK8sMemoryBytes((string) ($c['usage']['memory'] ?? '0'));
+            }
+
+            $cpuPercent = round($cpuCores * 100, 2);
+            $memMb = round($memBytes / (1024 * 1024), 1);
+
+            $results[$mappedName] = [
+                'running' => true,
+                'uptime' => 'Online (K3s)',
+                'cpu_percent' => $cpuPercent,
+                'memory_mb' => $memMb,
+                'memory_limit_mb' => null,
+                'memory_label' => $memMb.' MB',
+            ];
+        }
+
+        return $results;
+    }
+
+    private function parseK8sCpuCores(string $raw): float
+    {
+        $raw = trim($raw);
+        if ($raw === '' || $raw === '0') {
+            return 0.0;
+        }
+        if (str_ends_with($raw, 'n')) {
+            return ((float) substr($raw, 0, -1)) / 1_000_000_000;
+        }
+        if (str_ends_with($raw, 'u')) {
+            return ((float) substr($raw, 0, -1)) / 1_000_000;
+        }
+        if (str_ends_with($raw, 'm')) {
+            return ((float) substr($raw, 0, -1)) / 1_000;
+        }
+
+        return (float) $raw;
+    }
+
+    private function parseK8sMemoryBytes(string $raw): float
+    {
+        $raw = trim($raw);
+        if (! preg_match('/^([0-9.]+)\s*(Ki|Mi|Gi|Ti|K|M|G|T)?$/i', $raw, $m)) {
+            return 0.0;
+        }
+        $val = (float) $m[1];
+        $unit = $m[2] ?? '';
+
+        return match ($unit) {
+            'Ki' => $val * 1024,
+            'Mi' => $val * 1024 * 1024,
+            'Gi' => $val * 1024 * 1024 * 1024,
+            'Ti' => $val * 1024 * 1024 * 1024 * 1024,
+            'K', 'k' => $val * 1000,
+            'M' => $val * 1_000_000,
+            'G' => $val * 1_000_000_000,
+            'T' => $val * 1_000_000_000_000,
+            default => $val,
+        };
+    }
+
+    /**
      * Query the read-only Docker Telemetry Proxy for real CPU %, memory MB / limit, and uptime of all containers.
      * Uses parallel curl_multi with one-shot stats (~10-20ms total for all 8 containers).
      *
@@ -1030,7 +1174,7 @@ class InfrastructureTelemetryService
 
         $listProbe = $this->probeHttp($proxyUrl.'/containers/json?all=1', 0.5);
         if ($listProbe['status'] !== 'healthy' || empty($listProbe['body'])) {
-            return [];
+            return $this->collectKubernetesPodStats($containerNames);
         }
 
         $containers = json_decode($listProbe['body'], true);

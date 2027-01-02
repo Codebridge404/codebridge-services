@@ -46,6 +46,12 @@ spec:
                 name: operations-config
             - secretRef:
                 name: operations-secrets
+          env:
+            - name: REVOCATION_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: auth-secrets
+                  key: REDIS_PASSWORD
           readinessProbe:
             tcpSocket:
               port: 9000
@@ -128,6 +134,12 @@ spec:
                 name: operations-config
             - secretRef:
                 name: operations-secrets
+          env:
+            - name: REVOCATION_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: auth-secrets
+                  key: REDIS_PASSWORD
           resources:
             requests:
               cpu: 50m
