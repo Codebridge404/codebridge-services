@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: staging-k3s-deploy
+  group: staging-k3s-deploy-operations-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
