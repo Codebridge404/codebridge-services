@@ -74,6 +74,8 @@ data:
   GATEWAY_STUB_STATUS_URL: "http://gateway:8081/nginx_status"
   OPERATIONS_SERVICE_URL: "http://gateway/api/v1"
   OPERATIONS_INTERNAL_HEALTH_URL: "http://gateway:8081/operations/health"
+  OPERATIONS_REDIS_HOST: "operations-redis"
+  OPERATIONS_REDIS_PORT: "6379"
 
   REVERB_APP_ID: "codebridge-staging-app"
   REVERB_SERVER_HOST: "0.0.0.0"
@@ -279,6 +281,8 @@ data:
             default 0;
             ~*^/api/v1/health$ 1;
             ~*^/api/v1/maintenance/status$ 1;
+            ~*^/api/v1/public/status$ 1;
+            ~*^/api/v1/internal/ 1;
             ~*^/health$ 1;
             ~*^/up$ 1;
             ~*^/docs 1;
@@ -549,6 +553,15 @@ data:
             }
             location /api/v1/billing {
                 limit_req zone=api_limit burst=40 nodelay;
+                fastcgi_pass auth_service;
+                include /etc/nginx/fastcgi_php.conf;
+            }
+            location /api/v1/internal/ {
+                allow 10.0.0.0/8;
+                allow 172.16.0.0/12;
+                allow 192.168.0.0/16;
+                allow 127.0.0.1;
+                deny all;
                 fastcgi_pass auth_service;
                 include /etc/nginx/fastcgi_php.conf;
             }

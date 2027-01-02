@@ -346,15 +346,18 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 8B. SYNC K3S GATEWAY CONFIGMAP & RELOAD NGINX GATEWAY
+# 8B. SYNC K3S GATEWAY CONFIGMAP, SERVICE & RELOAD NGINX GATEWAY
 # ------------------------------------------------------------------------------
 if [ -f "${ROOT_DIR}/k8s/staging/configmaps.yaml" ]; then
     echo ""
-    echo ">>> Syncing K3s gateway ConfigMap (k8s/staging/configmaps.yaml) <<<"
+    echo ">>> Syncing K3s ConfigMaps & Gateway Service <<<"
     if kubectl apply -f "${ROOT_DIR}/k8s/staging/configmaps.yaml"; then
+        if [ -f "${ROOT_DIR}/k8s/staging/gateway.yaml" ]; then
+            kubectl apply -f "${ROOT_DIR}/k8s/staging/gateway.yaml" || true
+        fi
         kubectl -n "${NAMESPACE}" rollout restart deployment/gateway || true
         kubectl -n "${NAMESPACE}" rollout status deployment/gateway --timeout=120s || true
-        echo "✔ K3s gateway ConfigMap synced and gateway reloaded."
+        echo "✔ K3s ConfigMaps & gateway synced and reloaded."
     else
         echo "Warning: Could not apply k8s/staging/configmaps.yaml (non-fatal)."
     fi
